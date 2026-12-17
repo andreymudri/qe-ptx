@@ -53,24 +53,23 @@ is 1.66 s against a disk floor of 1.40 s (5.02 GB at 3.6 GB/s through LUKS).
 
 At stock settings the card runs at its 200 W cap even for single-stream decode. Locking the SM clock
 (`nvidia-smi -lgc 300,<MHz>`, root) or lowering the power limit trades a little speed for much less power.
-Memory stays at 6801 MHz in every row. The stock settings were restored after the sweep. Measured one build
-before the fused gate/up/silu/q8 kernel (single-stream ~1.6% slower than the main table).
+Memory stays at 6801 MHz in every row. The stock settings were restored after the sweep.
 
 | Setting | Single tok/s | W | tok/J | B=32 tok/s (128 tok) | W | tok/J |
 |---|---|---|---|---|---|---|
-| stock (~1860 MHz) | 77.54 | 199.1 | 0.390 | 1027.6 | 198.2 | 5.18 |
-| SM ≤ 1650 MHz | 76.54 | 155.5 | 0.492 | 1021.1 | 196.7 | 5.19 |
-| SM ≤ 1500 MHz | 75.48 | 136.7 | 0.552 | 936.0 | 158.8 | 5.89 |
-| SM ≤ 1350 MHz | 74.37 | 123.2 | 0.604 | 853.9 | 134.3 | 6.36 |
-| SM ≤ 1200 MHz | 72.99 | 113.4 | 0.643 | 768.0 | 116.8 | 6.58 |
-| SM ≤ 1000 MHz | 66.16 | 101.5 | **0.652** | 640.7 | 98.6 | 6.50 |
-| power limit 150 W | 76.30 | 149.3 | 0.511 | 903.2 | 147.3 | 6.13 |
-| power limit 125 W | 74.62 | 123.9 | 0.602 | 799.4 | 121.4 | **6.59** |
+| stock (~1875 MHz) | 79.06 | 197.1 | 0.401 | 1045.6 | 198.5 | 5.27 |
+| SM ≤ 1650 MHz | 78.05 | 152.2 | 0.513 | 1030.8 | 193.4 | 5.33 |
+| SM ≤ 1500 MHz | 77.12 | 135.9 | 0.568 | 948.6 | 159.4 | 5.95 |
+| SM ≤ 1350 MHz | 76.04 | 122.9 | 0.619 | 865.7 | 134.1 | 6.45 |
+| SM ≤ 1200 MHz | 74.68 | 112.6 | 0.663 | 780.0 | 116.8 | **6.68** |
+| SM ≤ 1000 MHz | 67.99 | 101.4 | **0.671** | 651.9 | 98.7 | 6.60 |
+| power limit 150 W | 77.94 | 149.5 | 0.521 | 915.6 | 147.9 | 6.19 |
+| power limit 125 W | 76.17 | 123.9 | 0.615 | 813.6 | 122.0 | 6.67 |
 
-SM ≤ 1500 MHz costs 2.7% single-stream speed for +42% tok/J. SM ≤ 1200 MHz costs 5.9% for +65% (0.643 tok/J,
-2.0× Ollama's stock 0.321); the best single-stream figure is 0.652 tok/J at ≤ 1000 MHz and the best B = 32 figure
-6.59 tok/J at 125 W. Ollama was not re-measured under these settings and would gain too. Single-stream decode is
-close to memory-bound down to ~1200 MHz (−5.9% speed for −35% clock); batched decode follows the core clock.
+SM ≤ 1500 MHz costs 2.5% single-stream speed for +42% tok/J. SM ≤ 1200 MHz costs 5.5% for +65% (0.663 tok/J,
+2.07× Ollama's stock 0.321); the best single-stream figure is 0.671 tok/J at ≤ 1000 MHz and the best B = 32 figure
+6.68 tok/J at ≤ 1200 MHz. Ollama was not re-measured under these settings and would gain too. Single-stream decode
+is close to memory-bound down to ~1200 MHz (−5.5% speed for −36% clock); batched decode follows the core clock.
 
 ## Where the ceilings come from
 
