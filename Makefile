@@ -16,6 +16,9 @@ build/test_tokenizer: tests/test_tokenizer.c src/gguf.c src/tokenizer.c
 build/test_ref: tests/test_ref.c src/gguf.c src/tokenizer.c src/quant.c src/ref.c
 	@mkdir -p build; $(CC) $(CFLAGS) -fopenmp $^ -o $@ -lm
 
+build/logit_gap: tests/logit_gap.c src/gguf.c src/quant.c src/ref.c
+	@mkdir -p build; $(CC) $(CFLAGS) -fopenmp $^ -o $@ -lm
+
 build/test_gemm: tests/test_gemm.c src/cu.c src/gguf.c src/quant.c src/ref.c
 	@mkdir -p build; $(CC) $(CFLAGS) -I$(CUDA)/include $^ -o $@ -lcuda -lm
 
