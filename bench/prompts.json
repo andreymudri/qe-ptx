@@ -1,0 +1,5 @@
+[
+ "Explain, step by step, how a CPU cache hierarchy reduces average memory access time. Use concrete numbers for latency at each level.",
+ "Write a Python function that parses a CSV file without using the csv module, handling quoted fields that contain commas and escaped quotes.",
+ "Olá! Descreva a história de Curitiba em três parágrafos, citando a imigração europeia e o planejamento urbano."
+]

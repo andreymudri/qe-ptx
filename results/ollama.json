@@ -1,0 +1,129 @@
+{
+ "date": "2026-12-17T14:29:47",
+ "uptime": " 14:29:47 up 6 days,  6:27,  1 user,  load average: 0.08, 0.09, 0.34",
+ "ollama_version": "ollama version is 0.40.19",
+ "n_predict": 256,
+ "settings": {
+  "flash_attention": true,
+  "kv_cache": "f16 (default)",
+  "num_ctx_per_slot": 512
+ },
+ "footprint": {
+  "ollama_bin_bytes": 41123760,
+  "ollama_libs_bytes": 662383402,
+  "rss_kb_server_and_runner": 1019144,
+  "procs": [
+   "ollama",
+   "llama-server"
+  ],
+  "vram_mib": 4744
+ },
+ "startup": {
+  "server_start_to_first_token_s": 4.358095169067383,
+  "request_to_first_token_s": 2.4592347145080566,
+  "load_duration_s": 2.398291686,
+  "page_cache": "warm (not dropped)"
+ },
+ "single": [
+  {
+   "prompt": 0,
+   "eval_count": 256,
+   "eval_tok_s": 64.11250141185245,
+   "prompt_tokens": 39,
+   "prompt_tok_s": 2340.5149132809215,
+   "decode_power_w": 198.9192105263158,
+   "decode_tok_per_j": 0.3223042255805148,
+   "power_samples": 38,
+   "response": "Certainly! Let's walk through how a **CPU cache hierarchy** reduces **average memory access time** using **concrete numbers** for **latency at each level**.\n\n---\n\n### \ud83e\udde0 **Step-by-Step Explanation: How CPU Cache Hierarchy Reduces Average Memory Access Time**\n\n#### **1. Understand the Memory Hierarchy**\nThe CPU accesses memory in a **hierarchy**, from fastest to slowest:\n\n- **Registers** (fastest)\n- **L1 Cache**\n- **L2 Cache**\n- **L3 Cache**\n- **Main Memory (RAM)**\n- **Secondary Storage (Disk)**\n\nEach level is **faster** than the one below it, but **smaller** in size.\n\n---\n\n### \ud83d\udcca **Step 1: Define Latency at Each Level**\n\nLet\u2019s assign **latency values** (in **cycles**) for each level:\n\n| Level | Latency (cycles) | Size (approx) |\n|-------|------------------|---------------|\n| **Registers** | 1 cycle | 100s of bytes |\n| **L1 Cache** | 3 cycles | 8 KB |\n| **L2 Cache** | 10 cycles | 256 KB |\n| **",
+   "context": null
+  },
+  {
+   "prompt": 1,
+   "eval_count": 256,
+   "eval_tok_s": 63.93015630423763,
+   "prompt_tokens": 37,
+   "prompt_tok_s": 2384.942632461003,
+   "decode_power_w": 199.26,
+   "decode_tok_per_j": 0.3208378837556623,
+   "power_samples": 39,
+   "response": "Sure! Here's a Python function that parses a CSV file **without using the `csv` module**, and it handles:\n\n- Quoted fields that contain commas\n- Escaped quotes (i.e., `\"` inside a quoted field)\n\nThis implementation reads the file line by line and processes each line using a state machine approach.\n\n---\n\n### \u2705 Python Function to Parse CSV\n\n```python\ndef parse_csv(file_path):\n    with open(file_path, 'r', encoding='utf-8') as file:\n        lines = file.readlines()\n\n    records = []\n    for line in lines:\n        line = line.strip()\n        if not line:\n            continue\n\n        record = []\n        field = ''\n        in_quotes = False\n        escape_next = False\n\n        for char in line:\n            if escape_next:\n                if char == '\"':\n                    field += '\"'\n                else:\n                    field += char\n                escape_next = False\n            elif char == '\"':\n                in_quotes = not in_quotes\n                field += char\n            elif char == ',' and not in_quotes:\n                record.append(field)\n                field = ''\n            else:\n                field += char\n\n        if field:\n            record.append(field)\n        records.append(record)\n\n    return records\n```\n\n---\n\n",
+   "context": null
+  },
+  {
+   "prompt": 2,
+   "eval_count": 256,
+   "eval_tok_s": 63.70873956987144,
+   "prompt_tokens": 48,
+   "prompt_tok_s": 3102.980153856099,
+   "decode_power_w": 198.98,
+   "decode_tok_per_j": 0.3201766030087548,
+   "power_samples": 39,
+   "response": "Ol\u00e1! Curitiba, capital do Paran\u00e1, tem uma rica hist\u00f3ria que se desenvolveu ao longo de s\u00e9culos. Fundada em 1554 por jesu\u00edtas, a cidade inicialmente era um pequeno povoado no rio Curitiba, com foco na agricultura e na pecu\u00e1ria. Durante o per\u00edodo colonial, a regi\u00e3o era pouco povoada, mas com o avan\u00e7o do com\u00e9rcio e a explora\u00e7\u00e3o do solo, a cidade come\u00e7ou a ganhar import\u00e2ncia. Foi somente no s\u00e9culo XIX, com a abertura da Estrada de Ferro Matarazzo, que Curitiba se transformou em um importante centro de com\u00e9rcio e transporte, atraiendo popula\u00e7\u00e3o e investimentos.\n\nA imigra\u00e7\u00e3o europeia foi um dos fatores mais importantes para o crescimento de Curitiba. No final do s\u00e9culo XIX e in\u00edcio do s\u00e9culo XX, a cidade recebeu um grande influxo de imigrantes alem\u00e3es, italianos, poloneses, eslovacos e outros. Esses grupos contribu\u00edram para a forma\u00e7\u00e3o da identidade cultural da cidade, trazendo suas tradi\u00e7\u00f5es, idiomas e costumes",
+   "context": null
+  }
+ ],
+ "single_eval_tok_s_median": 63.93015630423763,
+ "single_tok_per_j_median": 0.3208378837556623,
+ "batched": [
+  {
+   "n": 1,
+   "wall_s": 4.0360682010650635,
+   "tokens": 256,
+   "aggregate_tok_s": 63.42806594111692,
+   "per_stream_eval_tok_s_median": 63.71420991144223,
+   "power_w": 199.2374358974359,
+   "tok_per_j": 0.31835415696560476,
+   "vram_mib": 4744
+  },
+  {
+   "n": 2,
+   "wall_s": 4.733988523483276,
+   "tokens": 512,
+   "aggregate_tok_s": 108.15404335270115,
+   "per_stream_eval_tok_s_median": 54.74856928759891,
+   "power_w": 198.5768888888889,
+   "tok_per_j": 0.5446456733100363,
+   "vram_mib": 4816
+  },
+  {
+   "n": 4,
+   "wall_s": 7.299376487731934,
+   "tokens": 1024,
+   "aggregate_tok_s": 140.28595479641822,
+   "per_stream_eval_tok_s_median": 35.96363550096973,
+   "power_w": 198.48591549295776,
+   "tok_per_j": 0.7067804002516014,
+   "vram_mib": 4962
+  },
+  {
+   "n": 8,
+   "wall_s": 12.41597294807434,
+   "tokens": 2048,
+   "aggregate_tok_s": 164.94881299798863,
+   "per_stream_eval_tok_s_median": 21.192702107862956,
+   "power_w": 196.90675,
+   "tok_per_j": 0.8377001448553116,
+   "vram_mib": 5250
+  },
+  {
+   "n": 16,
+   "wall_s": 9.582863330841064,
+   "tokens": 4096,
+   "aggregate_tok_s": 427.4296584004923,
+   "per_stream_eval_tok_s_median": 28.534507301026007,
+   "power_w": 190.28,
+   "tok_per_j": 2.246319415600653,
+   "vram_mib": 5826
+  },
+  {
+   "n": 32,
+   "wall_s": 32.136115074157715,
+   "tokens": 8192,
+   "aggregate_tok_s": 254.91569161661374,
+   "per_stream_eval_tok_s_median": 8.484510069289199,
+   "power_w": 125.83357827476038,
+   "tok_per_j": 2.025816122466133,
+   "vram_mib": 6288
+  }
+ ]
+}
