@@ -8,10 +8,10 @@ Date: 2026-12-17. Raw data: `results/*.json`.
 
 1000× over Ollama is **not physically reachable on this GPU for any throughput or energy metric**.
 `proofs/Roofline.lean` proves this from constants measured on this machine (table below). The only
-metric that reaches 1000× is binary size: `qe` is 576,248 B (kernels embedded as cubins), against
-703,507,162 B for Ollama's binary and libraries (1,221×). The engine beats Ollama single-stream by 1.21×,
-batched by 2.14× (best vs best), starts 6.8× faster (0.64 s spawn → first token) and uses less VRAM
-(4,588 vs 4,744 MiB), reaching 80% of the bandwidth ceiling single-stream. Batched output is token-identical
+metric that reaches 1000× is binary size: `qe` is 604,920 B (kernels embedded as cubins), against
+703,507,162 B for Ollama's binary and libraries (1,163×). The engine beats Ollama single-stream by 1.23×,
+batched by 2.15× (best vs best), starts 6.8× faster (0.64 s spawn → first token) and uses less VRAM
+(4,588 vs 4,744 MiB), reaching 82% of the bandwidth ceiling single-stream. Batched output is token-identical
 to single-stream output at every batch size (32 prompts × 64 tokens, B = 2..64).
 
 ## Results per metric
@@ -20,27 +20,27 @@ Ceilings are the Lean theorems in `proofs/Roofline.lean`. "Needed" is 1000 × Ol
 
 | Metric | Ollama | qe | qe / Ollama | Proven ceiling | Ceiling / Ollama | 1000× reachable? | Theorem |
 |---|---|---|---|---|---|---|---|
-| Single-stream tok/s (one pass per token) | 63.93 | **77.39** | 1.21× | 96.26 | 1.51× | **No** (needs 63,930) | `single_ceiling`, `single_not_1000x` |
+| Single-stream tok/s (one pass per token) | 63.93 | **78.78** | 1.23× | 96.26 | 1.51× | **No** (needs 63,930) | `single_ceiling`, `single_not_1000x` |
 | Single-stream tok/s, any schedule (speculative decoding) | 63.93 | n/a | n/a | 9,661 | 151× | **No** | `compute_ceiling`, `single_not_1000x_any_schedule` |
-| Batched aggregate tok/s (best N) | 427.4 (N=16) | **914.7** (N=32) | 2.14× | 9,661 | 22.6× | **No** (needs 427,400) | `batched_not_1000x` |
-| Single-stream tok/J | 0.321 | **0.390** | 1.21× | 4.315 (one pass per token) | 13.4× | **No** (needs 320.8) | `single_energy_not_1000x` |
+| Batched aggregate tok/s (best N) | 427.4 (N=16) | **921.0** (N=32) | 2.15× | 9,661 | 22.6× | **No** (needs 427,400) | `batched_not_1000x` |
+| Single-stream tok/J | 0.321 | **0.397** | 1.24× | 4.315 (one pass per token) | 13.4× | **No** (needs 320.8) | `single_energy_not_1000x` |
 | Single-stream tok/J, any schedule | 0.321 | n/a | n/a | 161 | 502× | **No** | `single_energy_not_1000x_any_schedule` |
-| Batched tok/J (best N) | 2.246 (N=16) | **4.636** (N=32) | 2.06× | 161 | 72× | **No** (needs 2,246) | `batched_energy_not_1000x` |
+| Batched tok/J (best N) | 2.246 (N=16) | **4.665** (N=32) | 2.08× | 161 | 72× | **No** (needs 2,246) | `batched_energy_not_1000x` |
 | Start → first token (spawn, warm page cache) | 4.358 s | **0.639 s** | 6.8× faster | ≥ 46.6 ms | 94× | **No** (needs 4.4 ms) | `startup_floor`, `startup_not_1000x` |
 | VRAM (per process) | 4,744 MiB (ctx 512/slot) | **4,588 MiB** (ctx sized per request) | 0.97× | 1000× less forces ≤ 3.44 tok/s | n/a | **No** at ≥ 1/10 of Ollama's speed | `vram_1000x_ceiling`, `vram_not_1000x` |
 | Host RSS | 1.02 GB | **594 MB** (includes the 350 MB token_embd, kept in pinned host memory) | 1.8× smaller | no proof (mostly the CUDA driver context) | n/a | not decided | n/a |
-| Binary + libraries | 703.5 MB | **576.2 KB** | **1,221× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
+| Binary + libraries | 703.5 MB | **604.9 KB** | **1,163× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
 
 Batched sweep (aggregate tok/s and tok/J, same 3 prompts cycled, 256 tokens each):
 
 | N | Ollama tok/s | qe tok/s | ratio | Ollama tok/J | qe tok/J |
 |---|---|---|---|---|---|
-| 1 | 63.4 | 76.3 | 1.20 | 0.318 | 0.383 |
-| 2 | 108.2 | 131.2 | 1.21 | 0.545 | 0.659 |
-| 4 | 140.3 | 230.9 | 1.65 | 0.707 | 1.160 |
-| 8 | 164.9 | 421.6 | 2.56 | 0.838 | 2.133 |
-| 16 | 427.4 | 651.0 | 1.52 | 2.246 | 3.299 |
-| 32 | 254.9 | 914.7 | 3.59 | 2.026 | 4.636 |
+| 1 | 63.4 | 77.7 | 1.23 | 0.318 | 0.393 |
+| 2 | 108.2 | 134.6 | 1.24 | 0.545 | 0.680 |
+| 4 | 140.3 | 234.5 | 1.67 | 0.707 | 1.189 |
+| 8 | 164.9 | 425.9 | 2.58 | 0.838 | 2.142 |
+| 16 | 427.4 | 656.9 | 1.54 | 2.246 | 3.311 |
+| 32 | 254.9 | 921.0 | 3.61 | 2.026 | 4.665 |
 
 Startup detail (qe, `QE_TIMING=1`): file open + tokenizer 0.03 s, waiting for cuInit + context 0.07–0.16 s
 (runs on its own thread from t = 0), weight upload 0.42 s (4.32 GB at 10.2 GB/s, PCIe measured 13.14 GB/s),
@@ -53,7 +53,8 @@ is 1.66 s against a disk floor of 1.40 s (5.02 GB at 3.6 GB/s through LUKS).
 
 At stock settings the card runs at its 200 W cap even for single-stream decode. Locking the SM clock
 (`nvidia-smi -lgc 300,<MHz>`, root) or lowering the power limit trades a little speed for much less power.
-Memory stays at 6801 MHz in every row. The stock settings were restored after the sweep.
+Memory stays at 6801 MHz in every row. The stock settings were restored after the sweep. Measured one build
+before the fused gate/up/silu/q8 kernel (single-stream ~1.6% slower than the main table).
 
 | Setting | Single tok/s | W | tok/J | B=32 tok/s (128 tok) | W | tok/J |
 |---|---|---|---|---|---|---|
@@ -123,8 +124,8 @@ Changing the model would move W and P; the proofs are about this model's weights
   block stored chunk-major, so a warp's 16-byte loads cover 512 contiguous bytes in the matvec and an 8-row mma
   fragment 128 contiguous bytes in the GEMM. Same byte count; the repack runs on the GPU during the upload.
 - Batch < 8: fused RMSNorm→q8 activation quantization, then a lane-per-row `dp4a` matvec straight on the Q4_K /
-  Q6_K blocks (380–420 GB/s on large matrices; q, k and v in one launch, gate and up in one launch; split-K is
-  summed in order by the last CTA of each row block). After that come fused qk-norm + RoPE + KV write,
+  Q6_K blocks (380–420 GB/s on large matrices; q, k and v in one launch; gate, up, silu·up and the q8 of the result
+  in one launch, with a warp quantizing its 32 rows; split-K is summed in order by the last CTA of each row block). After that come fused qk-norm + RoPE + KV write,
   attention, and an on-GPU argmax that updates the sequence state. One step is a CUDA graph with no host round trip.
 - Batched: `mma.sync.m8n8k16` s8×u8 GEMMs on the quantized blocks. Activations are staged in shared
   memory with a conflict-free layout. Weights are software-pipelined through registers. The mma computes
@@ -193,5 +194,3 @@ cd proofs && lake build                       # Lean 4 theorems
   compares the engine's bulk upload (GPU repack, 1 and 2 threads) with the host repack byte for byte.
   `test_prefill.py` checks chunked prefill against one-token-per-step prefill for prompts of 1 to 150 tokens
   (every padded chunk size, two and three chunks); with the chunk offset removed from the positions it fails.
-- Single-stream is 1.3% below the previous build (78.39 tok/s), which used fused kernels summing in the old
-  order; this build's matvecs must use the GEMM's order.
