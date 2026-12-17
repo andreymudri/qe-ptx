@@ -23,6 +23,17 @@ OUT = os.environ.get("OUT") or os.path.join(os.path.dirname(os.path.dirname(os.p
 XS, QS, SS = 320, 80, 80        # x tile token stride, q-group stride, scale tile token stride (bytes)
 
 
+DB_TYPES = {"gemm_q6k"}   # kernels that may double-buffer; Q4_K measured no faster (B = 16 137 vs 143 us)
+CUR = [""]
+
+
+def nbuf(NT):
+    """2 = double-buffered tiles (one barrier per block) when two resident CTAs still fit in a 32 KB shared carveout
+    (NT <= 2). Larger tiles push Turing's unified L1 down to 32 KB, and the Q6_K weight loads, which re-hit L1 sectors,
+    get slower: ffn_down B = 16 266 -> 229 us with two buffers, but B = 32 246 -> 262-276 us (test_gemm)."""
+    return 2 if CUR[0] in DB_TYPES and 2 * 2 * 8 * NT * (XS + SS) <= 32 * 1024 else 1
+
+
 def i2f(dst, src):
     """Exact int32 -> f32 for |src| < 2^22 using full-rate IADD + FADD instead of quarter-rate I2F:
     as_float(src + 0x4B400000) = 12582912 + src."""
@@ -30,10 +41,12 @@ def i2f(dst, src):
 
 
 def header(name, NT, extra_regs):
+    CUR[0] = name
     L = [f".visible .entry {name}_nt{NT}(",
          "\t.param .u64 p_w, .param .u64 p_xq, .param .u64 p_xd, .param .u64 p_xs, .param .u64 p_y,",
          "\t.param .u32 p_rows, .param .u32 p_nb, .param .u32 p_acc, .param .u32 p_kc)", "{",
-         f"\t.shared .align 16 .b8 sx[{8*NT*XS}];", f"\t.shared .align 16 .b8 ss[{8*NT*SS}];",
+         f"\t.shared .align 16 .b8 sx[{nbuf(NT)*8*NT*XS}];", f"\t.shared .align 16 .b8 ss[{nbuf(NT)*8*NT*SS}];",
+         "\t.reg .b32 %bx, %bs, %sxc, %ssc;",
          "\t.reg .pred %pl, %pa, %pv;",
          "\t.reg .b64 %w, %xq, %xd, %xs, %y, %p0, %p1, %xg, %dg, %sg64;",
          "\t.reg .b32 %kc, %b0, %bend, %nsplit, %rows, %nb, %accf, %tx, %warp, %lane, %g, %q, %cta, %row, %K, %KS4,"
@@ -61,6 +74,7 @@ def prologue(L, NT):
           "\tmov.u32 %sxa, sx;", f"\tmul.lo.u32 %t0, %g, {XS};", "\tadd.u32 %sxa, %sxa, %t0;",
           f"\tmul.lo.u32 %t0, %q, {QS};", "\tadd.u32 %sxa, %sxa, %t0;",
           "\tmov.u32 %ssa, ss;", f"\tmul.lo.u32 %t0, %q, {2*SS};", "\tadd.u32 %ssa, %ssa, %t0;",
+          "\tmov.u32 %bx, 0;", "\tmov.u32 %bs, 0;",
           # global stage pointers advance with b: xg = xq + b0*256, dg = xd + b0*32, sg = xs + b0*32
           "\tmul.wide.u32 %p0, %b0, 256;", "\tadd.u64 %xg, %xq, %p0;",
           "\tmul.wide.u32 %p0, %b0, 32;", "\tadd.u64 %dg, %xd, %p0;", "\tadd.u64 %sg64, %xs, %p0;"]
@@ -85,17 +99,19 @@ def stage_load(L, NT, pred):
 
 
 def stage_commit(L, NT, v2w=False):
-    """bar; staging registers -> smem tiles; bar.
+    """staging registers -> smem tiles of the current buffer; bar. With two buffers (nbuf) the block written here
+    was last read two iterations ago, before every warp passed the previous barrier, so no leading barrier is needed;
+    with one buffer a leading bar.sync waits for the previous block's reads.
     v2w (Q4_K): the weights are loaded as 8 contiguous bytes per lane, so lane q's fragments of chunk pair
     (2s, 2s+1) cover x bytes 32*(s>>1)... : global chunk cg, word w goes to tile word (q*20 + c) with
     q = 2*(cg&1) + (w>>1), c = 4*(cg>>2) + 2*((cg>>1)&1) + (w&1). Integer dot products are order-free, so the
     result is bit-identical to the default layout."""
     NTOK = 8 * NT
-    L.append("\tbar.sync 0;")
+    if nbuf(NT) == 1: L.append("\tbar.sync 0;")
     for it in range((NTOK * 16 + 255) // 256):
         L += [f"\tadd.u32 %t0, %tx, {256*it};", f"\tsetp.lt.u32 %pv, %t0, {NTOK*16};",
               "\tshr.u32 %t1, %t0, 4;", "\tand.b32 %t2, %t0, 15;",
-              "\tmov.u32 %sxw, sx;", f"\tmul.lo.u32 %t1, %t1, {XS};", "\tadd.u32 %sxw, %sxw, %t1;"]
+              "\tmov.u32 %sxw, sx;", "\tadd.u32 %sxw, %sxw, %bx;", f"\tmul.lo.u32 %t1, %t1, {XS};", "\tadd.u32 %sxw, %sxw, %t1;"]
         if not v2w:
             L += ["\tshl.b32 %t2, %t2, 2;", "\tadd.u32 %sxw, %sxw, %t2;",
                   f"\t@%pv st.shared.u32 [%sxw], %X{4*it};", f"\t@%pv st.shared.u32 [%sxw+{QS}], %X{4*it+1};",
@@ -108,10 +124,11 @@ def stage_commit(L, NT, v2w=False):
                   f"\t@%pv st.shared.u32 [%sxw+{QS}], %X{4*it+2};", f"\t@%pv st.shared.u32 [%sxw+{QS+4}], %X{4*it+3};"]
     L += [f"\tsetp.lt.u32 %pv, %tx, {NTOK*4};",
           "\tshr.u32 %t1, %tx, 2;", "\tand.b32 %t2, %tx, 3;",
-          "\tmov.u32 %ssw, ss;", f"\tmul.lo.u32 %t1, %t1, {SS};", "\tadd.u32 %ssw, %ssw, %t1;",
+          "\tmov.u32 %ssw, ss;", "\tadd.u32 %ssw, %ssw, %bs;", f"\tmul.lo.u32 %t1, %t1, {SS};", "\tadd.u32 %ssw, %ssw, %t1;",
           "\tshl.b32 %t2, %t2, 4;", "\tadd.u32 %ssw, %ssw, %t2;",
           "\t@%pv st.shared.v4.f32 [%ssw], {%U0, %U1, %U2, %U3};",
-          "\tbar.sync 0;"]
+          "\tbar.sync 0;", "\tadd.u32 %sxc, %sxa, %bx;", "\tadd.u32 %ssc, %ssa, %bs;",
+          f"\txor.b32 %bx, %bx, {8*NT*XS*(nbuf(NT)-1)};", f"\txor.b32 %bs, %bs, {8*NT*SS*(nbuf(NT)-1)};"]
 
 
 def advance_act(L):
@@ -170,13 +187,13 @@ def gen_q4k(NT):
               f"\tshr.u32 %A2, %Wc{4+2*j}, 4;", "\tand.b32 %A2, %A2, 0x0F0F0F0F;",
               f"\tshr.u32 %A3, %Wc{5+2*j}, 4;", "\tand.b32 %A3, %A3, 0x0F0F0F0F;"]
         for t in range(NT):
-            L += [f"\tld.shared.v4.u32 {{%B0, %B1, %B2, %B3}}, [%sxa+{8*t*XS + 16*j}];",
+            L += [f"\tld.shared.v4.u32 {{%B0, %B1, %B2, %B3}}, [%sxc+{8*t*XS + 16*j}];",
                   "\tmma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%c0, %c1}, {%A0}, {%B0}, {%zero, %zero};",
                   "\tmma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%c0, %c1}, {%A1}, {%B1}, {%c0, %c1};",
                   "\tmma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%c2, %c3}, {%A2}, {%B2}, {%zero, %zero};",
                   "\tmma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%c2, %c3}, {%A3}, {%B3}, {%c2, %c3};"]
             for e in range(2):
-                L += [f"\tld.shared.v4.f32 {{%f4, %f5, %f6, %f7}}, [%ssa+{(8*t+e)*SS + 16*j}];",
+                L += [f"\tld.shared.v4.f32 {{%f4, %f5, %f6, %f7}}, [%ssc+{(8*t+e)*SS + 16*j}];",
                       *i2f("%f8", f"%c{e}"), *i2f("%f9", f"%c{2+e}"),
                       "\tmul.f32 %f4, %f4, %f0;", "\tmul.f32 %f5, %f5, %f1;",
                       f"\tfma.rn.f32 %a{t}_{e}, %f4, %f8, %a{t}_{e};", f"\tfma.rn.f32 %a{t}_{e}, %f5, %f9, %a{t}_{e};",
@@ -226,7 +243,7 @@ def gen_q6k(NT):
             sb = 4 * h + qd                     # 32-weight sub-block -> scale tile float 4*(sb>>1) + (sb&1)
             for t in range(NT):
                 for e in range(2):
-                    L.append(f"\tld.shared.f32 %dx{2*t+e}, [%ssa+{(8*t+e)*SS + 16*(sb >> 1) + 4*(sb & 1)}];")
+                    L.append(f"\tld.shared.f32 %dx{2*t+e}, [%ssc+{(8*t+e)*SS + 16*(sb >> 1) + 4*(sb & 1)}];")
             for s_ in range(2):
                 lo = qa[s_] if qd in (0, 2) else qb[s_]
                 hb = qh[s_]
@@ -246,7 +263,7 @@ def gen_q6k(NT):
                   f"\tbfe.s32 %t0, %Wc{1 + si1 // 4}, {8*(si1 % 4)}, 8;", "\tcvt.rn.f32.s32 %f1, %t0;", "\tmul.f32 %f1, %f1, %d;"]
             c0 = 8 * h + 2 * qd                 # 16-byte chunk of s=0 (s=1 is the next word)
             for t in range(NT):
-                L += [f"\tld.shared.v2.u32 {{%B0, %B1}}, [%sxa+{8*t*XS + 4*c0}];",
+                L += [f"\tld.shared.v2.u32 {{%B0, %B1}}, [%sxc+{8*t*XS + 4*c0}];",
                       "\tmma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%c0, %c1}, {%A0}, {%B0}, {%zero, %zero};",
                       "\tmma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%c2, %c3}, {%A1}, {%B1}, {%zero, %zero};"]
                 for e in range(2):
