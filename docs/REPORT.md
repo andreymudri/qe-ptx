@@ -95,7 +95,7 @@ Changing the model would move W and P; the proofs are about this model's weights
   deterministic split-K uses a workspace plus an ordered reduction instead of float atomics.
 - Correctness: greedy output equals llama.cpp's on 3 prompts until a near-tie. `tests/logit_gap.c` shows
   the prompt-1 divergence at token 37 is a 0.19-logit tie, and there qe picks the fp32 reference's
-  token while llama.cpp does not. Batched output is token-identical to single-stream at B = 8 and 32.
+  token while llama.cpp does not. Batched output is token-identical to single-stream for all 64 tokens at B = 2, 4, 8, 16 and 32 (`results/test_batch.txt`).
 
 ## Reproduce
 
@@ -125,3 +125,12 @@ cd proofs && lake build                       # Lean 4 theorems
 - Batched GEMMs reach 10–15% of int8 peak. There is no profiler on this machine (ncu/nsys are absent), so the
   remaining limit was found by ablation only.
 - Sampling is greedy only.
+- The greedy reference is llama.cpp's `llama-server` (the binary Ollama ships), not Ollama's API: Ollama
+  doesn't return token ids. Ollama's response text matches that reference up to tokens 47 / 37 / 56,
+  the same divergence points as qe.
+- Not every metric is measured the same way for both engines. qe's VRAM is device-wide used memory
+  (`cuMemGetInfo`, which includes the desktop's ~400 MiB); Ollama's is the sum over its own processes. qe's
+  startup is in-process (load + prefill) and excludes process exec (~0.1 s); Ollama's runs from spawning
+  `ollama serve` to first token. Both use a warm page cache.
+- Not covered by unit tests (only end-to-end by `test_engine.py`): Q4_K `ffn_down` (18 of 36 layers) and the
+  GEMM accumulate path (`acc = 1`).
