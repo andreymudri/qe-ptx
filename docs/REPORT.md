@@ -157,14 +157,11 @@ bench/hw.sh                                   # results/hw.json: bandwidth, tens
 python3 -I tools/model_counts.py <model>      # results/model_counts.json
 python3 -I bench/ollama_bench.py              # results/ollama.json (own ollama serve on :11500)
 bench/engine_bench.sh                         # results/engine.json
-cd proofs && lake build                       # Lean 4 theorems
+cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, pinned; checked, no sorry)
 ```
 
 ## Known limitations
 
-- **The Lean proofs have not been checked by `lake build` yet.** Installing Lean (elan) was blocked
-  by the session's permission check. The arithmetic of every bound was checked in exact rational
-  arithmetic in Python, but the Lean acceptance criterion is open until `lake build` runs.
 - B = 16 is 1.52× Ollama (Ollama's best point). The int8 tensor-core GEMM runs at B = 8, 16, 32 and 64 (other
   B use the matvec in groups of 4, 2 and 1 tokens). It reaches 8–20% of int8 peak: per 32-weight sub-block every
   output needs a float scale step (exact numerics), and its shared-memory scale loads and register pressure, not

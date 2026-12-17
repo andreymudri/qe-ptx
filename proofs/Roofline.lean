@@ -69,14 +69,32 @@ theorem emac_margin : 2469 / 3 = 823 := by decide
 
 theorem chain {a b c : Nat} (h₁ : a ≤ b) (h₂ : b ≤ c) : a ≤ c := Nat.le_trans h₁ h₂
 
+/-- Rescale a rate bound: from `n·a ≤ b·t` and the constant check `c·b ≤ a·d`, get `n·c ≤ d·t`.
+    (`omega` hits Lean's recursion limit on these 10-digit coefficients, so the step is explicit.) -/
+theorem scale {n t a b c d : Nat} (h : n * a ≤ b * t) (hk : c * b ≤ a * d) (hb : 0 < b) :
+    n * c ≤ d * t := by
+  apply Nat.le_of_mul_le_mul_left _ hb
+  calc b * (n * c) = n * (c * b) := by rw [Nat.mul_comm b, Nat.mul_assoc]
+    _ ≤ n * (a * d) := Nat.mul_le_mul_left n hk
+    _ = (n * a) * d := by rw [Nat.mul_assoc]
+    _ ≤ (b * t) * d := Nat.mul_le_mul_right d h
+    _ = b * (d * t) := by rw [Nat.mul_assoc, Nat.mul_comm t]
+
+/-- Compose a rate bound with a linear cost: `n·a ≤ b·t` and `c·t ≤ E` give `n·(a·c) ≤ b·E`. -/
+theorem compose {n t a b c E : Nat} (h₁ : n * a ≤ b * t) (h₂ : c * t ≤ E) :
+    n * (a * c) ≤ b * E :=
+  calc n * (a * c) = (n * a) * c := by rw [Nat.mul_assoc]
+    _ ≤ (b * t) * c := Nat.mul_le_mul_right c h₁
+    _ = b * (c * t) := by rw [Nat.mul_assoc, Nat.mul_comm t]
+    _ ≤ b * E := Nat.mul_le_mul_left b h₂
+
 /-! ## 1. Single-stream tok/s (one forward pass per token) -/
 
 /-- n tokens decoded one pass per token in t µs: at most 96.26 tok/s. -/
 theorem single_ceiling {n t D : Nat}
     (reads : n * 4655319296 ≤ D) (bw : D ≤ 448064 * t) :
-    n * 100000000 ≤ 9626 * t := by
-  have h := chain reads bw
-  omega
+    n * 100000000 ≤ 9626 * t :=
+  scale (chain reads bw) (by decide) (by decide)
 
 /-- 1000 × Ollama's 63.93 tok/s (= 63930 tok/s) is impossible one pass per token. -/
 theorem single_not_1000x {n t D : Nat} (hn : 0 < n)
@@ -90,9 +108,8 @@ theorem single_not_1000x {n t D : Nat} (hn : 0 < n)
 /-- Whatever the schedule, n exact tokens in t µs: at most 9661 tok/s on this GPU. -/
 theorem compute_ceiling {n t M : Nat}
     (work : n * 7568097280 ≤ M) (rate : M ≤ 73113600 * t) :
-    n * 1000000 ≤ 9661 * t := by
-  have h := chain work rate
-  omega
+    n * 1000000 ≤ 9661 * t :=
+  scale (chain work rate) (by decide) (by decide)
 
 /-- 1000 × Ollama single-stream (63930 tok/s) is impossible even with speculative decoding. -/
 theorem single_not_1000x_any_schedule {n t M : Nat} (hn : 0 < n)
@@ -113,9 +130,9 @@ theorem batched_not_1000x {n t M : Nat} (hn : 0 < n)
 /-- One pass per token at ≥ idle power: at most 4.315 tok/J. -/
 theorem single_energy_ceiling {n t D E : Nat}
     (reads : n * 4655319296 ≤ D) (bw : D ≤ 448064 * t) (floor : 22310000000 * t ≤ E) :
-    n * 1000000000000000000 ≤ 4315 * E := by
-  have h := single_ceiling reads bw
-  omega
+    n * 1000000000000000000 ≤ 4315 * E :=
+  scale (n := n) (a := 100000000 * 22310000000) (b := 9626)
+    (compose (single_ceiling reads bw) floor) (by decide) (by decide)
 
 /-- 1000 × Ollama's 0.3208 tok/J (= 320.8 tok/J) is impossible one pass per token. -/
 theorem single_energy_not_1000x {n t D E : Nat} (hn : 0 < n)
@@ -127,8 +144,9 @@ theorem single_energy_not_1000x {n t D E : Nat} (hn : 0 < n)
 /-- Any schedule, ≥ eMac fJ per MAC: at most 161 tok/J. -/
 theorem energy_ceiling {n M E : Nat}
     (work : n * 7568097280 ≤ M) (emac : 823 * M ≤ E) :
-    n * 1000000000000000 ≤ 161 * E := by
-  omega
+    n * 1000000000000000 ≤ 161 * E :=
+  scale (a := 7568097280 * 823) (b := 1)
+    (compose (b := 1) (by rw [Nat.one_mul]; exact work) emac) (by decide) (by decide)
 
 /-- 1000 × Ollama single-stream tok/J (320.8) is impossible with any schedule. -/
 theorem single_energy_not_1000x_any_schedule {n M E : Nat} (hn : 0 < n)
@@ -153,9 +171,7 @@ theorem vram_1000x_ceiling {n t V X : Nat} (hV : V ≤ 4974444)
     n * 1000000000 ≤ 3441 * t := by
   have h₁ : 4650344852 ≤ 4671768832 - V - 16449536 := by omega
   have h₂ : n * 4650344852 ≤ n * (4671768832 - V - 16449536) := Nat.mul_le_mul (Nat.le_refl n) h₁
-  have h₃ := chain h₂ (chain reads pcie)
-  clear h₂ reads  -- keep omega's input linear
-  omega
+  exact scale (chain h₂ (chain reads pcie)) (by decide) (by decide)
 
 /-- So 1000 × less VRAM than Ollama cannot keep even 1/10 of Ollama's speed (6.393 tok/s). -/
 theorem vram_not_1000x {n t V X : Nat} (hn : 0 < n) (hV : V ≤ 4974444)
