@@ -104,10 +104,10 @@ void k_gemm(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf
     int i = ntok == 8 ? 0 : ntok == 16 ? 1 : ntok == 32 ? 2 : ntok == 64 ? 3 : -1;
     if (i < 0 || rows % 64 || (type != GT_Q4_K && type != GT_Q6_K)) { fprintf(stderr, "k_gemm: bad shape/type\n"); exit(1); }
     unsigned r = rows, nb = cols / 256, a = acc;
-    // split-K so that every SM has enough warps in flight (>= 4 CTAs per SM). Partials go to a
+    // split-K so that every SM has enough warps in flight (>= 16 CTAs/SM for ntok<=8, >= 4 otherwise; tuned on test_gemm). Partials go to a
     // workspace and are summed in split order by splitk_reduce: deterministic, unlike float atomics.
     int ctas = rows / 64, split = 1;
-    while (ctas * split < 34 * 4 && split * 2 <= (int)nb) split *= 2;
+    while (ctas * split < 34 * (ntok <= 8 ? 16 : 4) && split * 2 <= (int)nb) split *= 2;
     unsigned kc = (nb + split - 1) / split;
     split = (nb + kc - 1) / kc;
     CUdeviceptr dst = y;
