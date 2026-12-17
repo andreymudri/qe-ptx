@@ -8,9 +8,9 @@ Date: 2026-12-17. Raw data: `results/*.json`.
 
 1000× over Ollama is **not physically reachable on this GPU for any throughput or energy metric**.
 `proofs/Roofline.lean` proves this from constants measured on this machine (table below). The only
-metric that reaches 1000× is binary size: `qe` is 649,976 B (kernels embedded as cubins), against
-703,507,162 B for Ollama's binary and libraries (1,082×). The engine beats Ollama single-stream by 1.24×,
-batched by 2.15× (best vs best), starts 6.9× faster (0.63 s spawn → first token) and uses less VRAM
+metric that reaches 1000× is binary size: `qe` is 666,360 B (kernels embedded as cubins), against
+703,507,162 B for Ollama's binary and libraries (1,056×). The engine beats Ollama single-stream by 1.24×,
+batched by 2.23× (best vs best), starts 7.6× faster (0.58 s spawn → first token) and uses less VRAM
 (4,586 vs 4,744 MiB), reaching 82% of the bandwidth ceiling single-stream. Batched output is token-identical
 to single-stream output at every batch size (32 prompts × 64 tokens, B = 2..64).
 
@@ -20,27 +20,27 @@ Ceilings are the Lean theorems in `proofs/Roofline.lean`. "Needed" is 1000 × Ol
 
 | Metric | Ollama | qe | qe / Ollama | Proven ceiling | Ceiling / Ollama | 1000× reachable? | Theorem |
 |---|---|---|---|---|---|---|---|
-| Single-stream tok/s (one pass per token) | 63.93 | **79.39** | 1.24× | 96.26 | 1.51× | **No** (needs 63,930) | `single_ceiling`, `single_not_1000x` |
+| Single-stream tok/s (one pass per token) | 63.93 | **79.51** | 1.24× | 96.26 | 1.51× | **No** (needs 63,930) | `single_ceiling`, `single_not_1000x` |
 | Single-stream tok/s, any schedule (speculative decoding) | 63.93 | n/a | n/a | 9,661 | 151× | **No** | `compute_ceiling`, `single_not_1000x_any_schedule` |
-| Batched aggregate tok/s (best N) | 427.4 (N=16) | **968.1** (N=32) | 2.27× | 9,661 | 22.6× | **No** (needs 427,400) | `batched_not_1000x` |
-| Single-stream tok/J | 0.321 | **0.402** | 1.25× | 4.315 (one pass per token) | 13.4× | **No** (needs 320.8) | `single_energy_not_1000x` |
+| Batched aggregate tok/s (best N) | 427.4 (N=16) | **953.6** (N=32) | 2.23× | 9,661 | 22.6× | **No** (needs 427,400) | `batched_not_1000x` |
+| Single-stream tok/J | 0.321 | **0.403** | 1.25× | 4.315 (one pass per token) | 13.4× | **No** (needs 320.8) | `single_energy_not_1000x` |
 | Single-stream tok/J, any schedule | 0.321 | n/a | n/a | 161 | 502× | **No** | `single_energy_not_1000x_any_schedule` |
-| Batched tok/J (best N) | 2.246 (N=16) | **4.879** (N=32) | 2.17× | 161 | 72× | **No** (needs 2,246) | `batched_energy_not_1000x` |
-| Start → first token (spawn, warm page cache) | 4.358 s | **0.573 s** | 7.6× faster | ≥ 46.6 ms | 94× | **No** (needs 4.4 ms) | `startup_floor`, `startup_not_1000x` |
+| Batched tok/J (best N) | 2.246 (N=16) | **4.844** (N=32) | 2.16× | 161 | 72× | **No** (needs 2,246) | `batched_energy_not_1000x` |
+| Start → first token (spawn, warm page cache) | 4.358 s | **0.576 s** | 7.6× faster | ≥ 46.6 ms | 94× | **No** (needs 4.4 ms) | `startup_floor`, `startup_not_1000x` |
 | VRAM (per process) | 4,744 MiB (ctx 512/slot) | **4,586 MiB** (ctx sized per request) | 0.97× | 1000× less forces ≤ 3.44 tok/s | n/a | **No** at ≥ 1/10 of Ollama's speed | `vram_1000x_ceiling`, `vram_not_1000x` |
 | Host RSS | 1.02 GB | **594 MB** (includes the 350 MB token_embd, kept in pinned host memory) | 1.8× smaller | no proof (mostly the CUDA driver context) | n/a | not decided | n/a |
-| Binary + libraries | 703.5 MB | **650.0 KB** | **1,082× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
+| Binary + libraries | 703.5 MB | **666.4 KB** | **1,056× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
 
-Batched sweep (aggregate tok/s and tok/J, same 3 prompts cycled, 256 tokens each):
+Batched sweep (aggregate tok/s and tok/J, same 3 prompts cycled, 256 tokens each; run-to-run spread ~1.5%):
 
 | N | Ollama tok/s | qe tok/s | ratio | Ollama tok/J | qe tok/J |
 |---|---|---|---|---|---|
-| 1 | 63.4 | 78.5 | 1.24 | 0.318 | 0.397 |
-| 2 | 108.2 | 151.1 | 1.40 | 0.545 | 0.764 |
-| 4 | 140.3 | 267.9 | 1.91 | 0.707 | 1.351 |
-| 8 | 164.9 | 475.8 | 2.89 | 0.838 | 2.409 |
-| 16 | 427.4 | 712.7 | 1.67 | 2.246 | 3.592 |
-| 32 | 254.9 | 968.1 | 3.80 | 2.026 | 4.879 |
+| 1 | 63.4 | 78.6 | 1.24 | 0.318 | 0.396 |
+| 2 | 108.2 | 150.8 | 1.39 | 0.545 | 0.764 |
+| 4 | 140.3 | 266.7 | 1.90 | 0.707 | 1.344 |
+| 8 | 164.9 | 473.6 | 2.87 | 0.838 | 2.405 |
+| 16 | 427.4 | 703.9 | 1.65 | 2.246 | 3.562 |
+| 32 | 254.9 | 953.6 | 3.74 | 2.026 | 4.844 |
 
 Startup detail (qe, `QE_TIMING=1`): cuInit 0.04 s + context 0.10 s run on their own thread from t = 0, overlapped
 with file open, tokenizer and the 350 MB token_embd read into host memory (pinned once the context exists);
@@ -163,7 +163,7 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
 
 ## Known limitations
 
-- B = 16 is 1.67× Ollama (Ollama's best point). The int8 tensor-core GEMM runs at B = 8, 16, 32 and 64 (other
+- B = 16 is 1.65× Ollama (Ollama's best point). The int8 tensor-core GEMM runs at B = 8, 16, 32 and 64 (other
   B use the matvec in groups of 4, 2 and 1 tokens). It reaches 8–20% of int8 peak: per 32-weight sub-block every
   output needs a float scale step (exact numerics), and its shared-memory scale loads and register pressure, not
   the tensor cores, set the speed (ablation in `tools/gen_mma.py`).

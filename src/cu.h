@@ -12,6 +12,7 @@ typedef struct {
     CUstream st;
     CUmodule mod, mod_mma, mod_mv;
     CUfunction embed_q4k, rmsnorm_q8, q8_act, qk_norm_rope, attn_decode, argmax_step;
+    CUfunction attn_rope;   // qk_norm_rope + attn_decode in one launch (B = 1 decode, f16 cache; tools/gen_fuse.py)
     CUfunction repack_il[2];  // GGML blocks -> interleaved weight layout (tools/gen_ord.py) [Q4_K, Q6_K]
     CUfunction qk_norm_rope_kv8, attn_decode_kv8;   // int8 KV cache variants (tools/gen_kv8.py)
     int kv8;                 // 1: the KV cache is int8 rows of n_kv*136 bytes (see tools/gen_kv8.py), 0: f16
@@ -45,6 +46,10 @@ void cu_upload_all(Cu *cu, int fd, const uint8_t *base, const UpJob *jobs, int n
 
 // launchers (all async on cu->st)
 // B = number of sequences (grid.y); per-sequence buffers are contiguous. ctx = KV/prompt slots per sequence.
+// k_qk_norm_rope + k_attn (q8 output) in one launch, bit-identical; decode only (rows in distinct slots), f16 cache
+void k_attn_rope(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr k, CUdeviceptr v, CUdeviceptr qn, CUdeviceptr kn,
+                 CUdeviceptr rope, CUdeviceptr state, CUdeviceptr kc, CUdeviceptr vc, float eps, int nh, int nkv, float scale,
+                 const Q8Buf *oq, CUdeviceptr out);
 void k_embed(Cu *cu, int B, CUdeviceptr w, int nb, CUdeviceptr state, CUdeviceptr y);
 void k_rmsnorm_q8(Cu *cu, int B, CUdeviceptr x, CUdeviceptr w, int n, float eps, Q8Buf o);
 void k_q8_act(Cu *cu, int B, int op, CUdeviceptr x, CUdeviceptr y, int n, Q8Buf o);

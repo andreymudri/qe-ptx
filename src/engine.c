@@ -109,6 +109,11 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int head) {
             mm(e, B, L->tv, L->v, KVD, D, e->v, 0);
             prof(e, "mm_v");
         }
+        if (head && B == 1 && !cu->kv8 && !getenv("QE_NOFUSE") && !getenv("QE_NOFUSE2")) {   // rope + attention, one launch
+            k_attn_rope(cu, B, ctx, e->q, e->k, e->v, L->q_norm, L->k_norm, e->rope, state, e->kc[l], e->vc[l], c->eps,
+                        c->n_head, c->n_kv, 1.0f / sqrtf((float)HD), &e->hq, e->att);
+            prof(e, "attn_rope");
+        } else {
         k_qk_norm_rope(cu, B, ctx, e->q, e->k, e->v, L->q_norm, L->k_norm, e->rope, state, e->kc[l], e->vc[l], c->eps, c->n_head, c->n_kv);
         prof(e, "qknorm_rope");
         if (!getenv("QE_NOFUSE")) {   // attention writes its output as q8 itself
@@ -119,6 +124,7 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int head) {
             prof(e, "attn");
             k_q8_act(cu, B, 0, e->att, 0, QD, e->hq);
             prof(e, "q8_act");
+        }
         }
         mm(e, B, L->to, L->o, D, QD, e->x, 1);
         prof(e, "mm_o");

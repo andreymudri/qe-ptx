@@ -195,11 +195,11 @@ theorem startup_not_1000x {t D : Nat} (reads : 4655319296 ≤ D) (bw : D ≤ 100
 
 /-- Binary size has no lower bound beyond the code: decided by a constructive witness.
     qe (results/engine.json `binary_bytes`) is ≥ 1000 × smaller than Ollama's binary + libraries. -/
-theorem binary_1000x_witness : 649976 * 1000 ≤ 41123760 + 662383402 := by decide
+theorem binary_1000x_witness : 666360 * 1000 ≤ 41123760 + 662383402 := by decide
 
 /-! ## 5. The measured engine is consistent with the ceilings -/
 
-/-- qe (results/engine.json): single-stream 79.39 tok/s ≤ 96.26; batched 968.1 tok/s ≤ 9661; 0.4019 tok/J ≤ 4.315. -/
-theorem measured_within : 7939 ≤ 9626 ∧ 9681 ≤ 96610 ∧ 4019 ≤ 43150 := by decide
+/-- qe (results/engine.json): single-stream 79.51 tok/s ≤ 96.26; batched 953.6 tok/s ≤ 9661; 0.4025 tok/J ≤ 4.315. -/
+theorem measured_within : 7951 ≤ 9626 ∧ 9536 ≤ 96610 ∧ 4025 ≤ 43150 := by decide
 
 end Roofline
