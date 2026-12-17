@@ -8,7 +8,7 @@ Date: 2026-12-17. Raw data: `results/*.json`.
 
 1000× over Ollama is **not physically reachable on this GPU for any throughput or energy metric**.
 `proofs/Roofline.lean` proves this from constants measured on this machine (table below). The only
-metric that reaches 1000× is binary size: `qe` is 666,360 B (kernels embedded as cubins), against
+metric that reaches 1000× is binary size: `qe` is 666,424 B (kernels embedded as cubins), against
 703,507,162 B for Ollama's binary and libraries (1,056×). The engine beats Ollama single-stream by 1.24×,
 batched by 2.23× (best vs best), starts 7.6× faster (0.58 s spawn → first token) and uses less VRAM
 (4,586 vs 4,744 MiB), reaching 82% of the bandwidth ceiling single-stream. Batched output is token-identical
