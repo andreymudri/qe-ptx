@@ -87,11 +87,11 @@ static void prof(Engine *e, const char *name) {
     prof_name[prof_n] = name; CK(cuEventRecord(prof_ev[prof_n++], e->cu.st));
 }
 
-// One forward step for B rows. state: [B][4] (tok, pos, ...). kvctx: KV slots per row's cache; 0 makes every
-// row use row 0's cache (prefill: the rows are consecutive positions of one sequence). head: output + argmax.
-static void enqueue_body(Engine *e, int B, CUdeviceptr state, int kvctx, int head) {
+// One forward step for B rows. state: [B][4] (tok, pos, cache slot, n_prompt); slot s's KV cache starts at s * ctx
+// rows (prefill rows of one sequence share a slot). head: output + argmax.
+static void enqueue_body(Engine *e, int B, CUdeviceptr state, int head) {
     Cu *cu = &e->cu; const Qwen3Cfg *c = &e->w.c;
-    const int D = c->dim, F = c->ffn, HD = c->head_dim, QD = c->n_head * HD, KVD = c->n_kv * HD, ctx = kvctx;
+    const int D = c->dim, F = c->ffn, HD = c->head_dim, QD = c->n_head * HD, KVD = c->n_kv * HD, ctx = e->ctx;
     k_embed(cu, B, e->embd, D / 256, state, e->x);
     prof(e, "embed");
     for (int l = 0; l < c->n_layer; l++) {
@@ -152,7 +152,7 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int kvctx, int hea
     k_argmax_step(cu, B, e->ctx, e->logits, c->vocab, state, e->prompt, e->hist);
     prof(e, "argmax");
 }
-static void enqueue_step(Engine *e, int B) { enqueue_body(e, B, e->state, e->ctx, 1); }
+static void enqueue_step(Engine *e, int B) { enqueue_body(e, B, e->state, 1); }
 
 // QE_PROFILE: one plain (un-captured) step from the current state, per-kernel times; the caller restores state
 static void prof_step(Engine *e, int B) {
@@ -177,7 +177,7 @@ static CUgraphExec prefill_graph(Engine *e, int B) {
     if (!e->pre[i]) {
         CUgraph graph;
         CK(cuStreamBeginCapture(e->cu.st, CU_STREAM_CAPTURE_MODE_GLOBAL));
-        enqueue_body(e, B, e->pstate, 0, 0);
+        enqueue_body(e, B, e->pstate, 0);
         CK(cuStreamEndCapture(e->cu.st, &graph));
         CK(cuGraphInstantiate(&e->pre[i], graph, 0));
         CK(cuGraphDestroy(graph));
@@ -185,16 +185,30 @@ static CUgraphExec prefill_graph(Engine *e, int B) {
     return e->pre[i];
 }
 
-// Writes the KV cache of positions 0..n-1 of sequence 0 from tokens p[0..n-1], up to 64 positions per graph.
-// Bit-identical to n single-token steps (every matmul sums in the same order at every B). Padding rows repeat the
+// Writes the KV cache of positions 0..np[s]-2 of sequences s = 0..ns-1 (tokens p[s][..], cache slot s), packed
+// sequence-major and position-ascending into graphs of up to PF_ROWS rows (state field 2 = a row's cache slot). A row's
+// K/V is written before any row of its graph attends, so every row sees positions 0..pos of its own sequence:
+// bit-identical to single-token steps (every matmul sums in the same order at every B). Padding rows repeat the
 // last real row (same slot, same values).
-static void prefill(Engine *e, const int *p, int n) {
-    int st[64 * 4];
-    for (int c0 = 0; c0 < n; c0 += 64) {
-        int m = n - c0 < 64 ? n - c0 : 64, B = prefill_rows(m);
-        for (int i = 0; i < B; i++) { int j = i < m ? i : m - 1; st[4 * i] = p[c0 + j]; st[4 * i + 1] = c0 + j; st[4 * i + 2] = 0; st[4 * i + 3] = 0; }
+// PF_ROWS: a 64-row step costs more than two 32-row steps (49.2 vs 2 x 22.8 ms at B = 64 / 32), and padding the
+// last chunk to a power of two costs less than splitting it (QE_PROFILE step totals)
+#define PF_ROWS 32
+// capture the prefill graphs that prefill() will use for npre rows, outside any timing
+static void prefill_capture(Engine *e, int npre) {
+    if (npre >= PF_ROWS) prefill_graph(e, PF_ROWS);
+    if (npre % PF_ROWS) prefill_graph(e, prefill_rows(npre % PF_ROWS));
+}
+static void prefill(Engine *e, int ns, const int *const *p, const int *np) {
+    int st[PF_ROWS * 4], m = 0, s = 0, j = 0;
+    for (;;) {
+        while (s < ns && j >= np[s] - 1) { s++; j = 0; }
+        if (s < ns && m < PF_ROWS) { st[4 * m] = p[s][j]; st[4 * m + 1] = j; st[4 * m + 2] = s; st[4 * m + 3] = 0; m++; j++; continue; }
+        if (!m) break;
+        int B = prefill_rows(m);
+        for (int i = m; i < B; i++) memcpy(st + 4 * i, st + 4 * (m - 1), 16);
         CK(cuMemcpyHtoDAsync(e->pstate, st, 16 * B, e->cu.st));   // pageable: staged before return, st reusable
         CK(cuGraphLaunch(prefill_graph(e, B), e->cu.st));
+        m = 0;
     }
 }
 
@@ -299,12 +313,12 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     if (getenv("QE_TIMING")) fprintf(stderr, "[load] upload_all %.3f  embd wait %.3f\n", tj - tu, now() - tj);
     CK(cuMemHostGetDevicePointer(&e->embd, e->embd_host, 0));
     double tc = now();
-    size_t B = bmax < 64 ? 64 : bmax;   // activation rows: prefill runs up to 64 positions at once
+    size_t B = bmax < PF_ROWS ? PF_ROWS : bmax;   // activation rows: prefill runs up to PF_ROWS positions at once
     e->x = cu_alloc(4 * B * D); e->q = cu_alloc(4 * B * QD); e->k = cu_alloc(4 * B * KVD); e->v = cu_alloc(4 * B * KVD);
     e->att = cu_alloc(4 * B * QD); e->gbuf = cu_alloc(4 * B * F); e->ubuf = cu_alloc(4 * B * F);
     e->logits = cu_alloc(4 * (size_t)bmax * c->vocab);
     e->hq = cu_q8_alloc((int)B * (F > QD ? F : QD));
-    e->state = cu_alloc(16 * (size_t)bmax); e->pstate = cu_alloc(16 * 64);
+    e->state = cu_alloc(16 * (size_t)bmax); e->pstate = cu_alloc(16 * PF_ROWS);
     double td = now();
     if (ctx > 0 && engine_ctx(e, ctx)) return -1;
     // weights live on the GPU and the tokenizer copied its strings: drop the 5 GB file mapping
@@ -324,11 +338,11 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
     int st[4] = {prompt[np - 1], np - 1, 0, np};
     cu_h2d(e->prompt, prompt, sizeof(int) * np);
     cu_h2d(e->state, st, 16);
-    if (np > 1) prefill_graph(e, prefill_rows(np - 1 < 64 ? np - 1 : 64));   // capture outside the timing
+    prefill_capture(e, np - 1);
     if (getenv("QE_PROFILE")) { cu_h2d(e->state, st, 16); prof_step(e, 1); cu_h2d(e->state, st, 16); }
     CUevent ev0, ev1, ev2; CK(cuEventCreate(&ev0, 0)); CK(cuEventCreate(&ev1, 0)); CK(cuEventCreate(&ev2, 0));
     CK(cuEventRecord(ev0, cu->st));
-    prefill(e, prompt, np - 1);                 // KV of positions 0..np-2
+    prefill(e, 1, &prompt, &np);                // KV of positions 0..np-2
     CK(cuGraphLaunch(g, cu->st));               // last prompt token -> hist[np] = first generated token
     CK(cuEventRecord(ev1, cu->st));
     CK(cuEventSynchronize(ev1));                // first token ready: wall-clock mark for startup measurements
@@ -362,17 +376,22 @@ void engine_generate_batch(Engine *e, int B, const int *const *prompts, const in
     if (Bg > e->bmax) { fprintf(stderr, "batch %d > bmax %d\n", B, e->bmax); exit(1); }
     int maxnp = 0;
     for (int s = 0; s < B; s++) if (np[s] > maxnp) maxnp = np[s];
-    int steps = maxnp + n_gen - 1;
-    if (steps + 1 > e->ctx) { fprintf(stderr, "prompt+gen exceeds ctx %d\n", e->ctx); exit(1); }
-    int *st = calloc(4 * Bg, sizeof(int)), *pr = calloc((size_t)Bg * e->ctx, sizeof(int));
+    if (maxnp + n_gen > e->ctx) { fprintf(stderr, "prompt+gen exceeds ctx %d\n", e->ctx); exit(1); }
+    int *st = calloc(4 * Bg, sizeof(int)), *pr = calloc((size_t)Bg * e->ctx, sizeof(int)), *pn = malloc(sizeof(int) * Bg), npre = 0;
+    const int **pp = malloc(sizeof(int *) * Bg);
+    // prompt positions 0..np-2 by prefill, then every row steps from its last prompt token. QE_STEPWISE (tests): no
+    // prefill, every row starts at position 0 and takes its prompt one token per step (maxnp - 1 extra steps)
+    int stepwise = getenv("QE_STEPWISE") != NULL, steps = stepwise ? maxnp + n_gen - 1 : n_gen;
     for (int s = 0; s < Bg; s++) {
-        int src = s < B ? s : 0;
+        int src = s < B ? s : 0, j = stepwise ? 0 : np[src] - 1;
         memcpy(pr + (size_t)s * e->ctx, prompts[src], sizeof(int) * np[src]);
-        st[4 * s] = prompts[src][0]; st[4 * s + 3] = np[src];
+        pp[s] = prompts[src]; pn[s] = np[src]; npre += j;
+        st[4 * s] = prompts[src][j]; st[4 * s + 1] = j; st[4 * s + 2] = s; st[4 * s + 3] = np[src];
     }
     cu_h2d(e->prompt, pr, sizeof(int) * (size_t)Bg * e->ctx);
     cu_h2d(e->state, st, 16 * Bg);
     CUgraphExec g = graph_for(e, Bg);
+    prefill_capture(e, npre);
     if (getenv("QE_PROFILE")) {   // one step with every row at position QE_PROFILE_POS (default 128)
         int *ps = malloc(16 * Bg); memcpy(ps, st, 16 * Bg);
         int pos = getenv("QE_PROFILE_POS") ? atoi(getenv("QE_PROFILE_POS")) : 128;
@@ -381,6 +400,7 @@ void engine_generate_batch(Engine *e, int B, const int *const *prompts, const in
     }
     CUevent ev0, ev1; CK(cuEventCreate(&ev0, 0)); CK(cuEventCreate(&ev1, 0));
     CK(cuEventRecord(ev0, e->cu.st));
+    if (!stepwise) prefill(e, Bg, pp, pn);
     for (int i = 0; i < steps; i++) CK(cuGraphLaunch(g, e->cu.st));
     CK(cuEventRecord(ev1, e->cu.st));
     CK(cuEventSynchronize(ev1));
@@ -388,6 +408,6 @@ void engine_generate_batch(Engine *e, int B, const int *const *prompts, const in
     int *hist = malloc(sizeof(int) * (size_t)Bg * e->ctx);
     cu_d2h(hist, e->hist, sizeof(int) * (size_t)Bg * e->ctx);
     for (int s = 0; s < B; s++) memcpy(out + (size_t)s * n_gen, hist + (size_t)s * e->ctx + np[s], sizeof(int) * n_gen);
-    free(st); free(pr); free(hist);
+    free(st); free(pr); free(hist); free(pp); free(pn);
     cuEventDestroy(ev0); cuEventDestroy(ev1);
 }

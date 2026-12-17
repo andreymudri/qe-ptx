@@ -451,7 +451,8 @@ DONE:
 	add.u64 %rd7, %rd7, %rd21;
 	shl.b32 %r34, %r2, 8;                   // nkv*128*2 bytes per cache row
 	mul.lo.u32 %r35, %r32, %r34;            // bytes per sequence
-	mul.wide.u32 %rd21, %r33, %r35;
+	ld.global.u32 %r36, [%rd7+8];           // cache slot (state field 2)
+	mul.wide.u32 %rd21, %r36, %r35;
 	add.u64 %rd8, %rd8, %rd21;
 	add.u64 %rd9, %rd9, %rd21;
 	mov.u32 %r3, %ctaid.x;
@@ -592,7 +593,8 @@ WRITEK:
 	add.u64 %rd4, %rd4, %rd21;
 	shl.b32 %r43, %r1, 8;
 	mul.lo.u32 %r44, %r40, %r43;
-	mul.wide.u32 %rd21, %r41, %r44;
+	ld.global.u32 %r45, [%rd4+8];           // cache slot (state field 2)
+	mul.wide.u32 %rd21, %r45, %r44;
 	add.u64 %rd2, %rd2, %rd21;
 	add.u64 %rd3, %rd3, %rd21;
 	ld.global.u32 %r3, [%rd4+4];
@@ -951,7 +953,8 @@ EXIT:
 	add.u64 %rd7, %rd7, %rd21;
 	mul.lo.u32 %r34, %r2, 136;              // KV8: nkv*136 bytes per cache row
 	mul.lo.u32 %r35, %r32, %r34;            // bytes per sequence
-	mul.wide.u32 %rd21, %r33, %r35;
+	ld.global.u32 %r36, [%rd7+8];           // cache slot (state field 2)
+	mul.wide.u32 %rd21, %r36, %r35;
 	add.u64 %rd8, %rd8, %rd21;
 	add.u64 %rd9, %rd9, %rd21;
 	mov.u32 %r3, %ctaid.x;
@@ -1229,7 +1232,8 @@ WRITEK:
 	add.u64 %rd4, %rd4, %rd21;
 	mul.lo.u32 %r43, %r1, 136;
 	mul.lo.u32 %r44, %r40, %r43;
-	mul.wide.u32 %rd21, %r41, %r44;
+	ld.global.u32 %r45, [%rd4+8];           // cache slot (state field 2)
+	mul.wide.u32 %rd21, %r45, %r44;
 	add.u64 %rd2, %rd2, %rd21;
 	add.u64 %rd3, %rd3, %rd21;
 	ld.global.u32 %r3, [%rd4+4];
