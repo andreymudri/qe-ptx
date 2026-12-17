@@ -40,9 +40,15 @@ def i2f(dst, src):
     return [f"\tadd.s32 %cv, {src}, 0x4B400000;", f"\tmov.b32 {dst}, %cv;", f"\tsub.f32 {dst}, {dst}, 0f4B400000;"]
 
 
-def header(name, NT, extra_regs):
+def acc(r, t, e):
+    """accumulator of row group r, token tile t, column e"""
+    return f"%a{t}_{e}" + (f"_{r}" if r else "")
+
+
+def header(name, NT, extra_regs, RG=1):
     CUR[0] = name
-    L = [f".visible .entry {name}_nt{NT}(",
+    L = [f"// rows per CTA, read by cu_init (k_gemm grid = rows / this)", f".visible .global .u32 {name}_nt{NT}_rows = {64*RG};",
+         f".visible .entry {name}_nt{NT}(",
          "\t.param .u64 p_w, .param .u64 p_xq, .param .u64 p_xd, .param .u64 p_xs, .param .u64 p_y,",
          "\t.param .u32 p_rows, .param .u32 p_nb, .param .u32 p_acc, .param .u32 p_kc)", "{",
          f"\t.shared .align 16 .b8 sx[{nbuf(NT)*8*NT*XS}];", f"\t.shared .align 16 .b8 ss[{nbuf(NT)*8*NT*SS}];",
@@ -51,18 +57,18 @@ def header(name, NT, extra_regs):
          "\t.reg .b64 %w, %xq, %xd, %xs, %y, %p0, %p1, %xg, %dg, %sg64;",
          "\t.reg .b32 %kc, %b0, %bend, %nsplit, %rows, %nb, %accf, %tx, %warp, %lane, %g, %q, %cta, %row, %K, %KS4,"
          " %zero, %b, %t0, %t1, %t2, %sxa, %ssa, %sxw, %ssw, %cv;",
-         "\t.reg .b32 %h<4>, %qs<2>, %A<4>, %B<4>, %c<4>, %sc<2>, %m<2>, %by<3>, %v<4>;",
+         "\t.reg .b32 %h<4>, %qs<2>, %A<8>, %B<4>, %c<4>, %sc<2>, %m<2>, %by<3>, %v<4>;",
          "\t.reg .f32 %d, %dmin, %f<12>, %u<4>;",
          "\t.reg .b16 %hl, %hh;",
          f"\t.reg .b32 %X<{max(4, 4*((8*NT*16 + 255)//256))}>;", "\t.reg .f32 %U<4>;", "\t.reg .pred %pn;"] + extra_regs
-    L.append("\t.reg .f32 " + ", ".join(f"%a{t}_{e}" for t in range(NT) for e in range(2)) + ";")
+    L.append("\t.reg .f32 " + ", ".join(acc(r, t, e) for r in range(RG) for t in range(NT) for e in range(2)) + ";")
     return L
 
 
 SWAP = os.environ.get("QE_NOSWAP") is None   # Q4_K: activations as mma A, weights as B (see gen_q4k)
 
 
-def prologue(L, NT, swap=False):
+def prologue(L, NT, swap=False, RG=1):
     L += ["\tld.param.u64 %w, [p_w];", "\tld.param.u64 %xq, [p_xq];", "\tld.param.u64 %xd, [p_xd];",
           "\tld.param.u64 %xs, [p_xs];", "\tld.param.u64 %y, [p_y];", "\tld.param.u32 %rows, [p_rows];",
           "\tld.param.u32 %nb, [p_nb];", "\tld.param.u32 %accf, [p_acc];", "\tld.param.u32 %kc, [p_kc];",
@@ -70,7 +76,7 @@ def prologue(L, NT, swap=False):
           "\tadd.u32 %bend, %b0, %kc;", "\tmin.u32 %bend, %bend, %nb;",
           "\tmov.u32 %tx, %tid.x;", "\tshr.u32 %warp, %tx, 5;", "\tand.b32 %lane, %tx, 31;",
           "\tshr.u32 %g, %lane, 2;", "\tand.b32 %q, %lane, 3;",
-          "\tmov.u32 %cta, %ctaid.x;", "\tshl.b32 %row, %cta, 6;", "\tshl.b32 %t0, %warp, 3;",
+          "\tmov.u32 %cta, %ctaid.x;", f"\tmul.lo.u32 %row, %cta, {64*RG};", f"\tmul.lo.u32 %t0, %warp, {8*RG};",
           "\tadd.u32 %row, %row, %t0;", "\tadd.u32 %row, %row, %g;",
           "\tshl.b32 %K, %nb, 8;", "\tshl.b32 %KS4, %nb, 5;", "\tmov.b32 %zero, 0;",
           # this lane's read addresses in the tiles
@@ -82,9 +88,10 @@ def prologue(L, NT, swap=False):
           # global stage pointers advance with b: xg = xq + b0*256, dg = xd + b0*32, sg = xs + b0*32
           "\tmul.wide.u32 %p0, %b0, 256;", "\tadd.u64 %xg, %xq, %p0;",
           "\tmul.wide.u32 %p0, %b0, 32;", "\tadd.u64 %dg, %xd, %p0;", "\tadd.u64 %sg64, %xs, %p0;"]
-    for t in range(NT):
-        for e in range(2):
-            L.append(f"\tmov.f32 %a{t}_{e}, 0f00000000;")
+    for r in range(RG):
+        for t in range(NT):
+            for e in range(2):
+                L.append(f"\tmov.f32 {acc(r, t, e)}, 0f00000000;")
 
 
 def stage_load(L, NT, pred):
@@ -139,21 +146,23 @@ def advance_act(L):
     L += ["\tadd.u64 %xg, %xg, 256;", "\tadd.u64 %dg, %dg, 32;", "\tadd.u64 %sg64, %sg64, 32;"]
 
 
-def epilogue(L, NT, swap=False):
+def epilogue(L, NT, swap=False, RG=1):
     # split-K: partial sums go to workspace slice ctaid.y (y = workspace), reduced in order by splitk_reduce
     L += ["DONE:", "\tsetp.gt.u32 %pl, %nsplit, 1;", "\t@!%pl bra.uni EPI;", "\tmov.u32 %t1, %ctaid.y;",
           f"\tmul.lo.u32 %t1, %t1, {8*NT};", "\tmul.wide.u32 %p1, %t1, %rows;", "\tshl.b64 %p1, %p1, 2;",
           "\tadd.u64 %y, %y, %p1;", "EPI:"]
-    for t in range(NT):
-        for e in range(2):
-            if swap:   # lane holds Y[token 8t + g][row rowq + e]
-                L += [f"\tadd.u32 %t0, %g, {8*t};", "\tmad.lo.u32 %t0, %t0, %rows, %rowq;", f"\tadd.u32 %t0, %t0, {e};"]
-            else:      # lane holds Y[token 8t + 2q + e][row]
-                L += ["\tshl.b32 %t0, %q, 1;", f"\tadd.u32 %t0, %t0, {8*t+e};", "\tmad.lo.u32 %t0, %t0, %rows, %row;"]
-            L += ["\tmul.wide.u32 %p0, %t0, 4;", "\tadd.u64 %p0, %y, %p0;",
-                  "\tsetp.gt.u32 %pl, %nsplit, 1;", f"\t@%pl st.global.f32 [%p0], %a{t}_{e};", f"\t@%pl bra.uni NEXT{t}_{e};",
-                  "\tsetp.ne.u32 %pa, %accf, 0;", "\t@%pa ld.global.f32 %f0, [%p0];",
-                  f"\t@%pa add.f32 %a{t}_{e}, %a{t}_{e}, %f0;", f"\tst.global.f32 [%p0], %a{t}_{e};", f"NEXT{t}_{e}:"]
+    for r in range(RG):
+        for t in range(NT):
+            for e in range(2):
+                a, lab = acc(r, t, e), f"NEXT{t}_{e}_{r}"
+                if swap:   # lane holds Y[token 8t + g][row rowq + 8r + e]
+                    L += [f"\tadd.u32 %t0, %g, {8*t};", "\tmad.lo.u32 %t0, %t0, %rows, %rowq;", f"\tadd.u32 %t0, %t0, {8*r+e};"]
+                else:      # lane holds Y[token 8t + 2q + e][row]
+                    L += ["\tshl.b32 %t0, %q, 1;", f"\tadd.u32 %t0, %t0, {8*t+e};", "\tmad.lo.u32 %t0, %t0, %rows, %row;"]
+                L += ["\tmul.wide.u32 %p0, %t0, 4;", "\tadd.u64 %p0, %y, %p0;",
+                      "\tsetp.gt.u32 %pl, %nsplit, 1;", f"\t@%pl st.global.f32 [%p0], {a};", f"\t@%pl bra.uni {lab};",
+                      "\tsetp.ne.u32 %pa, %accf, 0;", "\t@%pa ld.global.f32 %f0, [%p0];",
+                      f"\t@%pa add.f32 {a}, {a}, %f0;", f"\tst.global.f32 [%p0], {a};", f"{lab}:"]
     L += ["\tret;", "}", ""]
 
 
@@ -170,84 +179,83 @@ def q4k_scales(L, H, k_out):
                   f"\tshr.u32 %m{k}, %by0, 4;", "\tshl.b32 %by2, %by2, 4;", f"\tor.b32 %m{k}, %m{k}, %by2;"]
 
 
-def gen_q4k(NT):
-    """swap (default): the mma computes Y^T tiles, activations as A (s8, row = token) and weights as B (u8, col = row),
-    so lane (g,q) accumulates Y[token 8t+g][rows 2q, 2q+1]. Its activation scales (one token) are then loaded once per
-    (t, j) for both rows instead of once per (t, j, e) with an 8-way broadcast (shared-memory wavefronts were the
-    limit: dropping the scale loads alone cut ffn_up B = 32 236 -> 147 us); the two rows' header words come from
-    lanes 8q and 8q+4 by shfl, once per block. Every output gets the same float operations in the same order."""
-    swap = SWAP
-    L = header("gemm_q4k", NT, ["\t.reg .b64 %hdr, %qo, %qa;", "\t.reg .b32 %W<12>, %Wc<4>, %Hd<8>, %sl<2>, %rowq;",
-                                "\t.reg .f32 %fr<8>, %de<2>, %dm<2>;"])
-    prologue(L, NT, swap)
-    L += ["\tmul.lo.u32 %t0, %row, %nb;", "\tadd.u32 %t0, %t0, %b0;", "\tmul.wide.u32 %p0, %t0, 144;", "\tadd.u64 %hdr, %w, %p0;",
-          "\tshl.b32 %t1, %q, 3;", "\tadd.u32 %t1, %t1, 16;", "\tcvt.u64.u32 %qo, %t1;",
+Q4K_RG = {4: int(os.environ.get("QE_Q4K_RG", "2"))}   # NT -> 8-row groups per warp in gemm_q4k (CTA = 64 * RG rows)
+
+
+def gen_q4k(NT, RG=None):
+    """The mma computes Y^T tiles: activations as A (s8, row = token), weights as B (u8, col = row), so lane (g,q)
+    accumulates Y[token 8t+g][rows 2q, 2q+1] of each of its warp's RG 8-row groups. The activation fragment and the
+    token's scales are loaded from shared memory once per (t, j) and used for all RG groups (shared-memory wavefronts
+    were the limit: dropping the scale loads alone cut ffn_up B = 32 236 -> 147 us); each group's header words for
+    rows 2q, 2q+1 come from lanes 8q and 8q+4 by shfl, once per block. Every output gets the same float operations
+    in the same order as a one-row-per-lane layout."""
+    RG = RG or Q4K_RG.get(NT, 1)
+    L = header("gemm_q4k", NT, ["\t.reg .b64 %qo" + "".join(f", %hdr{r}, %qa{r}" for r in range(RG)) + ";",
+                                f"\t.reg .b32 %W<{12*RG}>, %Hd<{8*RG}>, %sl<2>, %rowq;",
+                                f"\t.reg .f32 %fr<{8*RG}>, %de<{2*RG}>, %dm<{2*RG}>;"], RG)
+    if RG > 1:   # two CTAs per SM (65536 / 256 threads); costs 16 bytes of spill at NT = 4
+        L.insert(L.index("{"), ".maxnreg 128")
+    prologue(L, NT, True, RG)
+    L += ["\tshl.b32 %t1, %q, 3;", "\tadd.u32 %t1, %t1, 16;", "\tcvt.u64.u32 %qo, %t1;",
           "\tsetp.lt.u32 %pn, %b0, %bend;",
           "\tsub.u32 %rowq, %row, %g;", "\tshl.b32 %t1, %q, 1;", "\tadd.u32 %rowq, %rowq, %t1;",
           "\tshl.b32 %sl0, %q, 3;", "\tadd.u32 %sl1, %sl0, 4;"]
-    def wload_hdr():   # header v4 of the block at %hdr (predicated on %pn); %qa = its qs words for this lane
-        return ["\t@%pn ld.global.nc.v4.u32 {%W0, %W1, %W2, %W3}, [%hdr];", "\tadd.u64 %qa, %hdr, %qo;"]
-    def wload_qs(j):   # 8 contiguous bytes: low/high nibbles of x elements 64j + 8q .. +7 and 64j + 32 + 8q .. +7
-        return [f"\t@%pn ld.global.nc.v2.u32 {{%W{4+2*j}, %W{5+2*j}}}, [%qa+{32*j}];"]
-    L += wload_hdr() + sum((wload_qs(j) for j in range(4)), [])
+    for r in range(RG):   # group r: rows row + 8r
+        L += [f"\tadd.u32 %t0, %row, {8*r};", "\tmul.lo.u32 %t0, %t0, %nb;", "\tadd.u32 %t0, %t0, %b0;",
+              "\tmul.wide.u32 %p0, %t0, 144;", f"\tadd.u64 %hdr{r}, %w, %p0;"]
+    W = lambda r, i: f"%W{12*r+i}"
+    def wload_hdr(r):   # header v4 of group r's block at %hdr{r} (predicated on %pn); %qa{r} = its qs words for this lane
+        return [f"\t@%pn ld.global.nc.v4.u32 {{{W(r,0)}, {W(r,1)}, {W(r,2)}, {W(r,3)}}}, [%hdr{r}];", f"\tadd.u64 %qa{r}, %hdr{r}, %qo;"]
+    def wload_qs(r, j):   # 8 contiguous bytes: low/high nibbles of x elements 64j + 8q .. +7 and 64j + 32 + 8q .. +7
+        return [f"\t@%pn ld.global.nc.v2.u32 {{{W(r,4+2*j)}, {W(r,5+2*j)}}}, [%qa{r}+{32*j}];"]
+    for r in range(RG):
+        L += wload_hdr(r) + sum((wload_qs(r, j) for j in range(4)), [])
     stage_load(L, NT, "%pn")
     L += ["\tmov.u32 %b, %b0;", "LOOP:", "\tsetp.ge.u32 %pl, %b, %bend;", "\t@%pl bra DONE;"]
     stage_commit(L, NT, v2w=True)
-    if swap:   # header words of rows 2q (lane 8q) and 2q+1 (lane 8q+4)
-        L += [f"\tshfl.sync.idx.b32 %Hd{4*e+i}, %W{i}, %sl{e}, 0x1f, 0xffffffff;" for e in range(2) for i in range(4)]
-    else:
-        L += [f"\tmov.b32 %Wc{i}, %W{i};" for i in range(4)]
-    # prefetch block b+1 while computing block b: the header now, each qs pair right after it is unpacked below
-    L += ["\tadd.u32 %t0, %b, 1;", "\tsetp.lt.u32 %pn, %t0, %bend;", "\tadd.u64 %hdr, %hdr, 144;"]
+    # header words of rows 2q (lane 8q) and 2q+1 (lane 8q+4) of each group
+    L += [f"\tshfl.sync.idx.b32 %Hd{8*r+4*e+i}, {W(r,i)}, %sl{e}, 0x1f, 0xffffffff;" for r in range(RG) for e in range(2) for i in range(4)]
+    # prefetch block b+1 while computing block b: the headers now, each qs pair right after it is unpacked below
+    L += ["\tadd.u32 %t0, %b, 1;", "\tsetp.lt.u32 %pn, %t0, %bend;"] + [f"\tadd.u64 %hdr{r}, %hdr{r}, 144;" for r in range(RG)]
     advance_act(L)
-    L += wload_hdr()
+    for r in range(RG):
+        L += wload_hdr(r)
     stage_load(L, NT, "%pn")
-    if swap:
+    for r in range(RG):
         for e in range(2):
-            L += [f"\tmov.b32 {{%hl, %hh}}, %Hd{4*e};", f"\tcvt.f32.f16 %de{e}, %hl;", f"\tcvt.f32.f16 %dm{e}, %hh;", f"\tneg.f32 %dm{e}, %dm{e};"]
-    else:
-        L += ["\tmov.b32 {%hl, %hh}, %Wc0;", "\tcvt.f32.f16 %d, %hl;", "\tcvt.f32.f16 %dmin, %hh;", "\tneg.f32 %dmin, %dmin;"]
+            k = 2 * r + e
+            L += [f"\tmov.b32 {{%hl, %hh}}, %Hd{4*k};", f"\tcvt.f32.f16 %de{k}, %hl;", f"\tcvt.f32.f16 %dm{k}, %hh;", f"\tneg.f32 %dm{k}, %dm{k};"]
     for j in range(4):
-        if swap:
-            for e in range(2):   # %fr{4e..4e+3} = d*sc0, d*sc1, -dmin*m0, -dmin*m1 of row 2q+e
-                q4k_scales(L, [f"%Hd{4*e+i}" for i in range(4)], j)
-                f = [f"%fr{4*e+k}" for k in range(4)]
-                L += [f"\tcvt.rn.f32.u32 {f[0]}, %sc0;", f"\tmul.f32 {f[0]}, {f[0]}, %de{e};",
-                      f"\tcvt.rn.f32.u32 {f[1]}, %sc1;", f"\tmul.f32 {f[1]}, {f[1]}, %de{e};",
-                      f"\tcvt.rn.f32.u32 {f[2]}, %m0;", f"\tmul.f32 {f[2]}, {f[2]}, %dm{e};",
-                      f"\tcvt.rn.f32.u32 {f[3]}, %m1;", f"\tmul.f32 {f[3]}, {f[3]}, %dm{e};"]
-        else:
-            q4k_scales(L, ["%Wc0", "%Wc1", "%Wc2", "%Wc3"], j)
-            L += ["\tcvt.rn.f32.u32 %f0, %sc0;", "\tmul.f32 %f0, %f0, %d;", "\tcvt.rn.f32.u32 %f1, %sc1;", "\tmul.f32 %f1, %f1, %d;",
-                  "\tcvt.rn.f32.u32 %f2, %m0;", "\tmul.f32 %f2, %f2, %dmin;", "\tcvt.rn.f32.u32 %f3, %m1;", "\tmul.f32 %f3, %f3, %dmin;"]
-        L += [f"\tand.b32 %A0, %W{4+2*j}, 0x0F0F0F0F;", f"\tand.b32 %A1, %W{5+2*j}, 0x0F0F0F0F;",
-              f"\tshr.u32 %A2, %W{4+2*j}, 4;", "\tand.b32 %A2, %A2, 0x0F0F0F0F;",
-              f"\tshr.u32 %A3, %W{5+2*j}, 4;", "\tand.b32 %A3, %A3, 0x0F0F0F0F;"] + wload_qs(j)
+        for r in range(RG):
+            for e in range(2):   # %fr{4k..4k+3} = d*sc0, d*sc1, -dmin*m0, -dmin*m1 of row 8r + 2q + e
+                k = 2 * r + e
+                q4k_scales(L, [f"%Hd{4*k+i}" for i in range(4)], j)
+                f = [f"%fr{4*k+i}" for i in range(4)]
+                L += [f"\tcvt.rn.f32.u32 {f[0]}, %sc0;", f"\tmul.f32 {f[0]}, {f[0]}, %de{k};",
+                      f"\tcvt.rn.f32.u32 {f[1]}, %sc1;", f"\tmul.f32 {f[1]}, {f[1]}, %de{k};",
+                      f"\tcvt.rn.f32.u32 {f[2]}, %m0;", f"\tmul.f32 {f[2]}, {f[2]}, %dm{k};",
+                      f"\tcvt.rn.f32.u32 {f[3]}, %m1;", f"\tmul.f32 {f[3]}, {f[3]}, %dm{k};"]
+        A = lambda r, i: f"%A{4*r+i}"
+        for r in range(RG):
+            L += [f"\tand.b32 {A(r,0)}, {W(r,4+2*j)}, 0x0F0F0F0F;", f"\tand.b32 {A(r,1)}, {W(r,5+2*j)}, 0x0F0F0F0F;",
+                  f"\tshr.u32 {A(r,2)}, {W(r,4+2*j)}, 4;", f"\tand.b32 {A(r,2)}, {A(r,2)}, 0x0F0F0F0F;",
+                  f"\tshr.u32 {A(r,3)}, {W(r,5+2*j)}, 4;", f"\tand.b32 {A(r,3)}, {A(r,3)}, 0x0F0F0F0F;"] + wload_qs(r, j)
         for t in range(NT):
-            L += [f"\tld.shared.v4.u32 {{%B0, %B1, %B2, %B3}}, [%sxc+{8*t*XS + 16*j}];"]
-            if swap:
-                mm = "\tmma.sync.aligned.m8n8k16.row.col.s32.s8.u8.s32 {{{c}}}, {{%B{k}}}, {{%A{k}}}, {{{a}}};"
-            else:
-                mm = "\tmma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {{{c}}}, {{%A{k}}}, {{%B{k}}}, {{{a}}};"
-            L += [mm.format(c="%c0, %c1", k=0, a="%zero, %zero"), mm.format(c="%c0, %c1", k=1, a="%c0, %c1"),
-                  mm.format(c="%c2, %c3", k=2, a="%zero, %zero"), mm.format(c="%c2, %c3", k=3, a="%c2, %c3")]
-            if swap:
-                L += [f"\tld.shared.v4.f32 {{%f4, %f5, %f6, %f7}}, [%ssc+{8*t*SS + 16*j}];"]
-            for e in range(2):
-                if swap:
-                    f0, f1, f2, f3 = (f"%fr{4*e+k}" for k in range(4))
+            L += [f"\tld.shared.v4.u32 {{%B0, %B1, %B2, %B3}}, [%sxc+{8*t*XS + 16*j}];",
+                  f"\tld.shared.v4.f32 {{%f4, %f5, %f6, %f7}}, [%ssc+{8*t*SS + 16*j}];"]
+            mm = "\tmma.sync.aligned.m8n8k16.row.col.s32.s8.u8.s32 {{{c}}}, {{%B{k}}}, {{{a}}}, {{{z}}};"
+            for r in range(RG):
+                L += [mm.format(c="%c0, %c1", k=0, a=A(r,0), z="%zero, %zero"), mm.format(c="%c0, %c1", k=1, a=A(r,1), z="%c0, %c1"),
+                      mm.format(c="%c2, %c3", k=2, a=A(r,2), z="%zero, %zero"), mm.format(c="%c2, %c3", k=3, a=A(r,3), z="%c2, %c3")]
+                for e in range(2):
+                    f0, f1, f2, f3 = (f"%fr{4*(2*r+e)+i}" for i in range(4))
+                    a = acc(r, t, e)
                     L += [*i2f("%f8", f"%c{e}"), *i2f("%f9", f"%c{2+e}"),
                           f"\tmul.f32 %f10, %f4, {f0};", f"\tmul.f32 %f11, %f5, {f1};",
-                          f"\tfma.rn.f32 %a{t}_{e}, %f10, %f8, %a{t}_{e};", f"\tfma.rn.f32 %a{t}_{e}, %f11, %f9, %a{t}_{e};",
-                          f"\tfma.rn.f32 %a{t}_{e}, {f2}, %f6, %a{t}_{e};", f"\tfma.rn.f32 %a{t}_{e}, {f3}, %f7, %a{t}_{e};"]
-                else:
-                    L += [f"\tld.shared.v4.f32 {{%f4, %f5, %f6, %f7}}, [%ssc+{(8*t+e)*SS + 16*j}];",
-                          *i2f("%f8", f"%c{e}"), *i2f("%f9", f"%c{2+e}"),
-                          "\tmul.f32 %f4, %f4, %f0;", "\tmul.f32 %f5, %f5, %f1;",
-                          f"\tfma.rn.f32 %a{t}_{e}, %f4, %f8, %a{t}_{e};", f"\tfma.rn.f32 %a{t}_{e}, %f5, %f9, %a{t}_{e};",
-                          f"\tfma.rn.f32 %a{t}_{e}, %f2, %f6, %a{t}_{e};", f"\tfma.rn.f32 %a{t}_{e}, %f3, %f7, %a{t}_{e};"]
+                          f"\tfma.rn.f32 {a}, %f10, %f8, {a};", f"\tfma.rn.f32 {a}, %f11, %f9, {a};",
+                          f"\tfma.rn.f32 {a}, {f2}, %f6, {a};", f"\tfma.rn.f32 {a}, {f3}, %f7, {a};"]
     L += ["\tadd.u32 %b, %b, 1;", "\tbra.uni LOOP;"]
-    epilogue(L, NT, swap)
+    epilogue(L, NT, True, RG)
     return L
 
 

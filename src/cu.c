@@ -44,8 +44,11 @@ void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
     const int nts[4] = {1, 2, 4, 8};
     for (int i = 0; i < 4; i++) {
         char n[32];
-        snprintf(n, sizeof n, "gemm_q4k_nt%d", nts[i]); CK(cuModuleGetFunction(&cu->gemm[0][i], cu->mod_mma, n));
-        snprintf(n, sizeof n, "gemm_q6k_nt%d", nts[i]); CK(cuModuleGetFunction(&cu->gemm[1][i], cu->mod_mma, n));
+        for (int k = 0; k < 2; k++) {
+            snprintf(n, sizeof n, "gemm_q%dk_nt%d", k ? 6 : 4, nts[i]); CK(cuModuleGetFunction(&cu->gemm[k][i], cu->mod_mma, n));
+            CUdeviceptr g; size_t gs; strcat(n, "_rows");
+            CK(cuModuleGetGlobal(&g, &gs, cu->mod_mma, n)); CK(cuMemcpyDtoH(&cu->gemm_rows[k][i], g, sizeof(unsigned)));
+        }
     }
     CK(cuModuleGetFunction(&cu->splitk_reduce, cu->mod_mma, "splitk_reduce"));
     r = cuModuleLoadDataEx(&cu->mod_mv, ptx_mv, 3, o, v);
@@ -150,11 +153,12 @@ void k_matvec_nt(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, 
 }
 void k_gemm(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf x, CUdeviceptr y, int acc) {
     int i = ntok == 8 ? 0 : ntok == 16 ? 1 : ntok == 32 ? 2 : ntok == 64 ? 3 : -1;
-    if (i < 0 || rows % 64 || (type != GT_Q4_K && type != GT_Q6_K)) { fprintf(stderr, "k_gemm: bad shape/type\n"); exit(1); }
+    int rc = (int)cu->gemm_rows[type == GT_Q6_K][i < 0 ? 0 : i];
+    if (i < 0 || rows % rc || (type != GT_Q4_K && type != GT_Q6_K)) { fprintf(stderr, "k_gemm: bad shape/type\n"); exit(1); }
     unsigned r = rows, nb = cols / 256, a = acc;
     // split-K so that every SM has enough warps in flight (>= 16 CTAs/SM for ntok<=8, >= 4 otherwise; tuned on test_gemm). Partials go to a
     // workspace and are summed in split order by splitk_reduce: deterministic, unlike float atomics.
-    int ctas = rows / 64, split = 1;
+    int ctas = rows / rc, split = 1;
     while (ctas * split < 34 * (ntok <= 8 ? 16 : 4) && split * 2 <= (int)nb) split *= 2;
     unsigned kc = (nb + split - 1) / split;
     split = (nb + kc - 1) / kc;
@@ -164,7 +168,7 @@ void k_gemm(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf
         dst = cu->ws;
     }
     void *args[] = {&w, &x.q, &x.d, &x.s, &dst, &r, &nb, &a, &kc};
-    CK(cuLaunchKernel(cu->gemm[type == GT_Q6_K][i], rows / 64, split, 1, 256, 1, 1, 0, cu->st, args, NULL));
+    CK(cuLaunchKernel(cu->gemm[type == GT_Q6_K][i], rows / rc, split, 1, 256, 1, 1, 0, cu->st, args, NULL));
     if (split > 1) {
         unsigned n = ntok * rows, ns = split;
         void *ra[] = {&cu->ws, &y, &n, &ns, &a};

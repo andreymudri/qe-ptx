@@ -15,6 +15,7 @@ typedef struct {
     CUfunction qk_norm_rope_kv8, attn_decode_kv8;   // int8 KV cache variants (tools/gen_kv8.py)
     int kv8;                 // 1: the KV cache is int8 rows of n_kv*136 bytes (see tools/gen_kv8.py), 0: f16
     CUfunction gemm[2][4];   // [0]=Q4_K [1]=Q6_K ; tiles of 8,16,32,64 tokens
+    unsigned gemm_rows[2][4];   // weight rows per CTA of each gemm kernel (its <name>_rows global)
     CUfunction splitk_reduce;
     CUfunction ffn_gu;       // fused gate/up matvec + silu*up + q8 (single token, Q4_K gate and up)
     CUfunction mv3[2];       // q/k/v matvecs in one launch, single token: [v is Q4_K, v is Q6_K]
