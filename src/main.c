@@ -1,19 +1,51 @@
 // qe: qwen3 inference with hand-written PTX kernels.
 //   qe [-m model.gguf] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8] [--exact]
+//      [--eco[=MHz]]
 // Batched decode is token-identical to single-stream: every matmul sums in the same fp32 order at every B
 // (--exact is accepted and ignored, for scripts written when it was not).
 // --kv8: int8 KV cache (per-32 f16 scales, ~47% less KV memory; attention numerics differ slightly from f16)
 // With --batch B, sequence s uses prompt s % (number of -p) and all B run in lock-step.
+// --eco[=MHz]: lock the GPU core clock to <= MHz (default 1350) for this run with `sudo -n nvidia-smi -lgc 300,MHz`
+// and reset it with `nvidia-smi -rgc` on exit or on a fatal signal. Decode is DRAM-bound, so the lower clock costs
+// little speed and saves a lot of power (results/power.json: 1350 MHz single 76.0 tok/s at 0.619 tok/J vs 79.1 at
+// 0.401 stock). Without passwordless sudo it warns and runs at stock clocks. -rgc resets to the driver default, so a
+// clock lock set before the run is not kept.
 #include "engine.h"
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <fcntl.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #define DEFAULT_MODEL "/var/lib/ollama/blobs/sha256-d3d1f4bba1791055f8906f95aa63fc80d03ddde9ae2ef8a78f46654892a8720b"
 
 static void print_tok(Engine *e, int t) {
     if (tok_is_special(e->tok, t)) return;
     int l; const char *p = tok_piece(e->tok, t, &l); fwrite(p, 1, l, stdout); fflush(stdout);
+}
+
+// sudo -n nvidia-smi a b, output discarded; 0 on success. Only fork/exec/waitpid: usable from a signal handler.
+static int smi(const char *a, const char *b) {
+    pid_t pid = fork();
+    if (pid == 0) {
+        int fd = open("/dev/null", O_WRONLY); if (fd >= 0) { dup2(fd, 1); dup2(fd, 2); }
+        execlp("sudo", "sudo", "-n", "nvidia-smi", a, b, (char *)NULL); _exit(127);
+    }
+    int st = 1; if (pid > 0) waitpid(pid, &st, 0);
+    return pid > 0 && WIFEXITED(st) && WEXITSTATUS(st) == 0 ? 0 : -1;
+}
+static volatile sig_atomic_t eco_locked;
+static void eco_off(void) { if (eco_locked) { eco_locked = 0; smi("-rgc", NULL); } }
+static void eco_sig(int sig) { eco_off(); signal(sig, SIG_DFL); raise(sig); }
+static void eco_on(int mhz) {
+    char a[32]; snprintf(a, sizeof a, "300,%d", mhz);
+    if (smi("-lgc", a)) { fprintf(stderr, "[qe] --eco: could not lock clocks (needs passwordless sudo for nvidia-smi); running at stock clocks\n"); return; }
+    eco_locked = 1; atexit(eco_off);
+    int sigs[] = {SIGINT, SIGTERM, SIGHUP, SIGQUIT, SIGSEGV, SIGABRT, SIGBUS, SIGFPE};
+    for (unsigned i = 0; i < sizeof sigs / sizeof *sigs; i++) signal(sigs[i], eco_sig);
+    fprintf(stderr, "[qe] --eco: GPU core clock locked to <= %d MHz for this run\n", mhz);
 }
 
 static long rss_kb(void) {
@@ -33,7 +65,7 @@ static char *chat(const char *p, int raw) {
 
 int main(int argc, char **argv) {
     const char *model = DEFAULT_MODEL, *prompts[64]; int nprompts = 0;
-    int n = 256, ctx = 0, raw = 0, bench = 0, ids = 0, json = 0, batch = 1, kv8 = 0, exact = 0;
+    int n = 256, ctx = 0, raw = 0, bench = 0, ids = 0, json = 0, batch = 1, kv8 = 0, exact = 0, eco = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-m") && i + 1 < argc) model = argv[++i];
         else if (!strcmp(argv[i], "-p") && i + 1 < argc && nprompts < 64) prompts[nprompts++] = argv[++i];
@@ -46,13 +78,16 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--json")) json = 1;
         else if (!strcmp(argv[i], "--kv8")) kv8 = 1;
         else if (!strcmp(argv[i], "--exact")) exact = 1;
+        else if (!strcmp(argv[i], "--eco")) eco = 1350;
+        else if (!strncmp(argv[i], "--eco=", 6) && atoi(argv[i] + 6) >= 300) eco = atoi(argv[i] + 6);
         else {
-            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8] [--exact]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8] [--exact] [--eco[=MHz]]\n", argv[0]);
             return 2;
         }
     }
     if (!nprompts) prompts[nprompts++] = "Hello! Who are you?";
     if (batch < 1 || batch > 64) { fprintf(stderr, "--batch must be 1..64\n"); return 2; }
+    if (eco) eco_on(eco);   // before the load: the upload and the first token run at the locked clock too
     // KV slots per sequence: --ctx, else exactly what the request needs (longest prompt + n), set after tokenizing
     Engine e;
     if (engine_load(&e, model, 0, batch)) return 1;

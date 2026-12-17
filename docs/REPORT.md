@@ -72,6 +72,11 @@ SM ≤ 1500 MHz costs 2.5% single-stream speed for +42% tok/J. SM ≤ 1200 MHz c
 6.68 tok/J at ≤ 1200 MHz. Ollama was not re-measured under these settings and would gain too. Single-stream decode
 is close to memory-bound down to ~1200 MHz (−5.5% speed for −36% clock); batched decode follows the core clock.
 
+`qe --eco[=MHz]` applies this per run: it locks the SM clock to ≤ 1350 MHz (or the given value) with
+`sudo -n nvidia-smi -lgc 300,<MHz>` before loading and resets it (`-rgc`) on exit and on fatal signals (checked:
+clocks back to 1875 MHz after a normal exit and after SIGINT; without passwordless sudo it warns and runs at stock
+clocks). Measured: 75.6 tok/s single-stream at ~119 W (≈ 0.63 tok/J), against 79.5 tok/s at ~196 W stock.
+
 ## Where the ceilings come from
 
 All constants are integers in the theorems, with their sources:
