@@ -47,6 +47,28 @@ graph capture < 1 ms, prefill of the prompt in 64-token exact chunks (~300 tok/s
 4.32 GB / 13.14 GB/s = 0.45 s. With a cold page cache (model evicted with `posix_fadvise(DONTNEED)`) load
 is 1.66 s against a disk floor of 1.40 s (5.02 GB at 3.6 GB/s through LUKS).
 
+## Energy: clocks and power limits (`bench/power_sweep.sh`, `results/power.json`)
+
+At stock settings the card runs at its 200 W cap even for single-stream decode. Locking the SM clock
+(`nvidia-smi -lgc 300,<MHz>`, root) or lowering the power limit trades a little speed for much less power.
+Memory stays at 6801 MHz in every row. The stock settings were restored after the sweep.
+
+| Setting | Single tok/s | W | tok/J | B=32 tok/s (128 tok) | W | tok/J |
+|---|---|---|---|---|---|---|
+| stock (~1800 MHz) | 78.65 | 199.3 | 0.395 | 616.8 | 199.0 | 3.10 |
+| SM ≤ 1650 MHz | 77.81 | 175.6 | 0.443 | 569.9 | 159.1 | 3.58 |
+| SM ≤ 1500 MHz | 76.09 | 152.7 | 0.498 | 520.8 | 133.0 | 3.92 |
+| SM ≤ 1350 MHz | 73.09 | 135.6 | 0.539 | 473.5 | 114.3 | 4.14 |
+| SM ≤ 1200 MHz | 68.40 | 122.4 | 0.559 | 422.3 | 99.9 | **4.23** |
+| SM ≤ 1000 MHz | 58.51 | 106.4 | 0.550 | 349.9 | 86.5 | 4.05 |
+| power limit 150 W | 75.68 | 148.6 | 0.509 | 554.2 | 148.4 | 3.73 |
+| power limit 125 W | 68.82 | 122.5 | **0.562** | 497.8 | 122.8 | 4.05 |
+
+SM ≤ 1500 MHz costs 3.3% single-stream speed for +26% tok/J. The best single-stream tok/J (0.562 at 125 W)
+is 1.75× Ollama's stock 0.321; Ollama was not re-measured under these settings and would gain too. Decode
+speed follows the core clock below ~1500 MHz, so it is not purely memory-bound: the small kernels and the
+matvec tails are clock-bound.
+
 ## Where the ceilings come from
 
 All constants are integers in the theorems, with their sources:
@@ -130,8 +152,7 @@ cd proofs && lake build                       # Lean 4 theorems
 - Batched mode prefills in lock-step (one prompt token per step); single-stream prefill is exact and chunked.
 - The attention kernel keeps all scores in shared memory: ctx ≤ 4096. The KV cache is f16, so B = 64 with
   256-token generations does not fit in 8 GiB (2.87 GB of KV); an int8 KV cache would halve it.
-- Decode draws ~199 W, the board's power cap, even though batch 1 is memory-bound. A lower power limit or
-  locked clocks (`nvidia-smi -pl` / `-lgc`, root) would likely raise tok/J; not changed here.
+- The tok/J rows of the main table are at stock clocks (200 W cap); see the energy section for locked clocks.
 - Batched GEMMs reach 10–15% of int8 peak. There is no profiler on this machine (ncu/nsys are absent), so the
   remaining limit was found by ablation only.
 - Sampling is greedy only.
