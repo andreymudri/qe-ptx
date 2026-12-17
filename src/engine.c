@@ -123,20 +123,29 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int kvctx, int hea
         }
         mm(e, B, L->to, L->o, D, QD, e->x, 1);
         prof(e, "mm_o");
-        k_rmsnorm_q8(cu, B, e->x, L->ffn_norm, D, c->eps, e->hq);
-        prof(e, "rmsnorm");
-        if (B < 8 && !getenv("QE_NOMULTI")) {   // gate and up in one launch
-            CUdeviceptr ww[2] = {L->gate, L->up}, yy[2] = {e->gbuf, e->ubuf}; int rr[2] = {F, F}, ty[2] = {L->tg, L->tu};
-            k_matvec_multi(cu, 2, B, D, e->hq, ty, ww, rr, yy);
-            prof(e, "mm_gate_up");
+        if (B < 8 && L->tg == GT_Q4_K && L->tu == GT_Q4_K && !getenv("QE_NOMULTI")) {
+            // gate, up, silu*up and q8 in one launch; the normed x goes to a second q8 view of hq (after 8 * F)
+            Q8Buf hx = {e->hq.q + (size_t)8 * F, e->hq.d + (size_t)F, e->hq.s + (size_t)F};
+            k_rmsnorm_q8(cu, B, e->x, L->ffn_norm, D, c->eps, hx);
+            prof(e, "rmsnorm");
+            k_ffn_gu(cu, B, L->gate, L->up, F, D, hx, e->hq);
+            prof(e, "ffn_gu");
         } else {
-            mm(e, B, L->tg, L->gate, F, D, e->gbuf, 0);
-            prof(e, "mm_gate");
-            mm(e, B, L->tu, L->up, F, D, e->ubuf, 0);
-            prof(e, "mm_up");
+            k_rmsnorm_q8(cu, B, e->x, L->ffn_norm, D, c->eps, e->hq);
+            prof(e, "rmsnorm");
+            if (B < 8 && !getenv("QE_NOMULTI")) {   // gate and up in one launch
+                CUdeviceptr ww[2] = {L->gate, L->up}, yy[2] = {e->gbuf, e->ubuf}; int rr[2] = {F, F}, ty[2] = {L->tg, L->tu};
+                k_matvec_multi(cu, 2, B, D, e->hq, ty, ww, rr, yy);
+                prof(e, "mm_gate_up");
+            } else {
+                mm(e, B, L->tg, L->gate, F, D, e->gbuf, 0);
+                prof(e, "mm_gate");
+                mm(e, B, L->tu, L->up, F, D, e->ubuf, 0);
+                prof(e, "mm_up");
+            }
+            k_q8_act(cu, B, 1, e->gbuf, e->ubuf, F, e->hq);
+            prof(e, "silu_q8");
         }
-        k_q8_act(cu, B, 1, e->gbuf, e->ubuf, F, e->hq);
-        prof(e, "silu_q8");
         mm(e, B, L->td, L->down, D, F, e->x, 1);
         prof(e, "mm_down");
     }

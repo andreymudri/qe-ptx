@@ -55,6 +55,7 @@ void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
             char n[32]; snprintf(n, sizeof n, "ordmv_q%dk_t%d", k ? 6 : 4, 1 << i); CK(cuModuleGetFunction(&cu->ordmv[k][i], cu->mod_mv, n));
             if (!k) { snprintf(n, sizeof n, "ordmv_q4k_m_t%d", 1 << i); CK(cuModuleGetFunction(&cu->ordmv_m[i], cu->mod_mv, n)); }
             if (!k) { snprintf(n, sizeof n, "ordmv_mix_t%d", 1 << i); CK(cuModuleGetFunction(&cu->ordmv_mix[i], cu->mod_mv, n)); }
+            if (!k) { snprintf(n, sizeof n, "ordmv_gu_t%d", 1 << i); CK(cuModuleGetFunction(&cu->ordmv_gu[i], cu->mod_mv, n)); }
         }
     }
     cu->ws_bytes = (size_t)4 << 20;    // split-K partials: split * ntok * rows floats; max over the model's shapes = 4 MiB
@@ -192,6 +193,18 @@ void k_matvec_multi(Cu *cu, int n, int ntok, int cols, Q8Buf x, const int *type,
             if (mix) p[8] = &sg[g].ty;
         }
         CK(cuLaunchKernel(mix ? cu->ordmv_mix[i] : cu->ordmv_m[i], ctas, 1, 1, 128, 1, 1, 0, cu->st, args, NULL));
+        t0 += T;
+    }
+}
+// h = q8(silu(Wg x) * (Wu x)) for ntok tokens (ordmv_gu); bit-identical to two k_matvec_nt + k_q8_act op 1
+void k_ffn_gu(Cu *cu, int ntok, CUdeviceptr wg, CUdeviceptr wu, int F, int D, Q8Buf x, Q8Buf h) {
+    unsigned nb = D / 256, r = F, z = 0; CUdeviceptr nul = 0;
+    if (F % 128 || D % 256 || split_for(F, nb) != 1) { fprintf(stderr, "k_ffn_gu: bad shape\n"); exit(1); }
+    for (int t0 = 0; t0 < ntok;) {
+        int T = ntok - t0 >= 4 ? 4 : ntok - t0 >= 2 ? 2 : 1, i = T == 4 ? 2 : T == 2 ? 1 : 0;
+        Q8Buf xt = q8_at(x, D, t0), ht = q8_at(h, F, t0);
+        void *args[] = {&wg, &xt.q, &xt.d, &xt.s, &ht.q, &r, &nb, &z, &nb, &nul, &nul, &wu, &ht.d, &ht.s};
+        CK(cuLaunchKernel(cu->ordmv_gu[i], F / 128, 1, 1, 128, 1, 1, 0, cu->st, args, NULL));
         t0 += T;
     }
 }

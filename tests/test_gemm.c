@@ -104,6 +104,29 @@ static void run_multi(Cu *cu, int n, const GTensor *const *t, int ntok) {
     fails += !ok;
     cuMemFree(xd); cuMemFree(q.q); cuMemFree(q.d); cuMemFree(q.s); free(x);
 }
+// k_ffn_gu (gate, up, silu*up, q8 in one launch) vs two k_matvec_nt + k_q8_act op 1: q, d and s bit for bit
+static void run_gu(Cu *cu, const GTensor *g, const GTensor *u, int ntok) {
+    int F = (int)g->dims[1], D = (int)g->dims[0], ok = 1;
+    float *x = malloc(sizeof(float) * ntok * D);
+    for (int i = 0; i < ntok * D; i++) x[i] = (float)rand() / RAND_MAX * 2 - 1;
+    CUdeviceptr xd = cu_alloc(sizeof(float) * ntok * D); cu_h2d(xd, x, sizeof(float) * ntok * D);
+    Q8Buf q = cu_q8_alloc(ntok * D), h0 = cu_q8_alloc(ntok * F), h1 = cu_q8_alloc(ntok * F);
+    k_q8_act(cu, ntok, 0, xd, 0, D, q);
+    CUdeviceptr wg = cu_upload_weight(g), wu = cu_upload_weight(u), yg = cu_alloc(4 * (size_t)ntok * F), yu = cu_alloc(4 * (size_t)ntok * F);
+    k_matvec_nt(cu, g->type, wg, F, D, ntok, q, yg, 0); k_matvec_nt(cu, u->type, wu, F, D, ntok, q, yu, 0);
+    k_q8_act(cu, ntok, 1, yg, yu, F, h0);
+    k_ffn_gu(cu, ntok, wg, wu, F, D, q, h1);
+    CK(cuStreamSynchronize(cu->st));
+    size_t n = (size_t)ntok * F; uint8_t *a = malloc(n), *b = malloc(n);
+    cu_d2h(a, h0.q, n); cu_d2h(b, h1.q, n); ok &= !memcmp(a, b, n);
+    cu_d2h(a, h0.d, n / 8); cu_d2h(b, h1.d, n / 8); ok &= !memcmp(a, b, n / 8);
+    cu_d2h(a, h0.s, n / 8); cu_d2h(b, h1.s, n / 8); ok &= !memcmp(a, b, n / 8);
+    printf("ffn_gu B=%d %dx%d bit-identical to 2x matvec + q8_act: %s\n", ntok, F, D, ok ? "yes ok" : "NO FAIL");
+    fails += !ok;
+    free(a); free(b); free(x);
+    cuMemFree(xd); cuMemFree(wg); cuMemFree(wu); cuMemFree(yg); cuMemFree(yu);
+    Q8Buf all[3] = {q, h0, h1}; for (int i = 0; i < 3; i++) { cuMemFree(all[i].q); cuMemFree(all[i].d); cuMemFree(all[i].s); }
+}
 // the engine's bulk upload (pread chunks + GPU repack_q{4,6}k_il) vs the host repack of cu_upload_weight: every byte
 static void run_upload(Cu *cu, const GGUF *g, const GTensor *const *t, int n) {
     UpJob jobs[8]; CUdeviceptr ref[8];
@@ -178,6 +201,7 @@ int main(int argc, char **argv) {
     const GTensor *qkv[3] = {w.L[lv4].q, w.L[lv4].k, w.L[lv4].v}, *gu[2] = {w.L[0].gate, w.L[0].up};
     int lv6 = 0; while (lv6 < w.c.n_layer && w.L[lv6].v->type != 14) lv6++;   // a layer whose attn_v is Q6_K
     const GTensor *qkv6[3] = {w.L[lv6].q, w.L[lv6].k, w.L[lv6].v}, *mix[3] = {w.L[lv6].v, w.L[lv6].q, w.L[lv6].v};
+    for (int b = 1; b <= 7; b++) run_gu(&cu, w.L[0].gate, w.L[0].up, b);
     for (int b = 1; b <= 5; b++) { run_multi(&cu, 3, qkv, b); run_multi(&cu, 3, qkv6, b); run_multi(&cu, 3, mix, b); run_multi(&cu, 2, gu, b); }
     int ms[] = {1, 2, 3, 4, 7, 16};
     for (int i = 0; i < 6; i++) {

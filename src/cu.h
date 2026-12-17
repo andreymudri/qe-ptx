@@ -18,7 +18,7 @@ typedef struct {
     CUfunction gemm[2][4];   // [0]=Q4_K [1]=Q6_K ; tiles of 8,16,32,64 tokens
     unsigned gemm_rows[2][4];   // weight rows per CTA of each gemm kernel (its <name>_rows global)
     CUfunction splitk_reduce;
-    CUfunction ordmv_m[3], ordmv_mix[3];   // up to 3 Q4_K (or Q4_K/Q6_K: mix) matrices on the same x in one launch [1,2,4 tokens]
+    CUfunction ordmv_m[3], ordmv_mix[3], ordmv_gu[3];   // up to 3 Q4_K (or Q4_K/Q6_K: mix) matrices on the same x in one launch [1,2,4 tokens]
     CUfunction ordmv[2][3];  // matvecs in the GEMM's float order [Q4_K,Q6_K][1,2,4 tokens per lane]
     CUdeviceptr ws; size_t ws_bytes;
     CUdeviceptr cnt;   // ordmv split-K arrival counters, one per row block (rows / 128 <= QE_NCNT); each launch leaves them 0
@@ -56,6 +56,9 @@ void k_matvec_nt(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, 
 // n <= 3 Q4_K / Q6_K k_matvec_nt (acc = 0) on the same x in one launch, bit-identical to separate calls
 void k_matvec_multi(Cu *cu, int n, int ntok, int cols, Q8Buf x, const int *type, const CUdeviceptr *w, const int *rows, const CUdeviceptr *y);
 void k_gemm(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf x, CUdeviceptr y, int acc);
+// h = q8(silu(Wg x) * (Wu x)), Q4_K Wg/Wu with split_for(F) == 1, x must not alias h; bit-identical to two
+// k_matvec_nt + k_q8_act op 1
+void k_ffn_gu(Cu *cu, int ntok, CUdeviceptr wg, CUdeviceptr wu, int F, int D, Q8Buf x, Q8Buf h);
 int split_for(int rows, int nb);   // split-K slices of a (rows x nb*256) matrix; a function of the shape only
 // Q8Buf view of token t of a token-major q8 buffer with n values per token
 Q8Buf q8_at(Q8Buf b, int n, int t);
