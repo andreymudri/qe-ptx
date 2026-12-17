@@ -1,0 +1,109 @@
+// Hand-written PTX: compute-peak probes.
+// mma_peak(iters, out): each warp runs iters x 8 independent mma.sync m16n8k8 (fp16 in, fp32 acc).
+//   FLOPs per mma per warp = 2*16*8*8 = 2048.
+// fma_peak(iters, out): each thread runs iters x 8 independent fma.rn.f32 chains x 4. FLOPs = 2 per fma.
+.version 8.0
+.target sm_75
+.address_size 64
+
+.visible .entry mma_peak(
+	.param .u32 p_iters,
+	.param .u64 p_out)
+{
+	.reg .pred  %p<2>;
+	.reg .b32   %r<8>;
+	.reg .b32   %a<2>;
+	.reg .b32   %b<1>;
+	.reg .b16   %h;
+	.reg .f32   %c<32>;
+	.reg .f32   %f<4>;
+	.reg .b64   %rd<4>;
+
+	ld.param.u32    %r1, [p_iters];
+	mov.u32         %r2, %tid.x;
+	cvt.rn.f32.u32  %f1, %r2;
+	mul.f32         %f1, %f1, 0f3A800000;      // tid / 1024
+	cvt.rn.f16.f32  %h, %f1;
+	mov.b32         %a0, {%h, %h};
+	mov.b32         %a1, {%h, %h};
+	mov.b32         %b0, {%h, %h};
+	mov.f32 %c0, 0f00000000;  mov.f32 %c1, 0f00000000;  mov.f32 %c2, 0f00000000;  mov.f32 %c3, 0f00000000;
+	mov.f32 %c4, 0f00000000;  mov.f32 %c5, 0f00000000;  mov.f32 %c6, 0f00000000;  mov.f32 %c7, 0f00000000;
+	mov.f32 %c8, 0f00000000;  mov.f32 %c9, 0f00000000;  mov.f32 %c10, 0f00000000; mov.f32 %c11, 0f00000000;
+	mov.f32 %c12, 0f00000000; mov.f32 %c13, 0f00000000; mov.f32 %c14, 0f00000000; mov.f32 %c15, 0f00000000;
+	mov.f32 %c16, 0f00000000; mov.f32 %c17, 0f00000000; mov.f32 %c18, 0f00000000; mov.f32 %c19, 0f00000000;
+	mov.f32 %c20, 0f00000000; mov.f32 %c21, 0f00000000; mov.f32 %c22, 0f00000000; mov.f32 %c23, 0f00000000;
+	mov.f32 %c24, 0f00000000; mov.f32 %c25, 0f00000000; mov.f32 %c26, 0f00000000; mov.f32 %c27, 0f00000000;
+	mov.f32 %c28, 0f00000000; mov.f32 %c29, 0f00000000; mov.f32 %c30, 0f00000000; mov.f32 %c31, 0f00000000;
+	mov.u32         %r3, 0;
+LOOP:
+	mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%c0,%c1,%c2,%c3}, {%a0,%a1}, {%b0}, {%c0,%c1,%c2,%c3};
+	mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%c4,%c5,%c6,%c7}, {%a0,%a1}, {%b0}, {%c4,%c5,%c6,%c7};
+	mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%c8,%c9,%c10,%c11}, {%a0,%a1}, {%b0}, {%c8,%c9,%c10,%c11};
+	mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%c12,%c13,%c14,%c15}, {%a0,%a1}, {%b0}, {%c12,%c13,%c14,%c15};
+	mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%c16,%c17,%c18,%c19}, {%a0,%a1}, {%b0}, {%c16,%c17,%c18,%c19};
+	mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%c20,%c21,%c22,%c23}, {%a0,%a1}, {%b0}, {%c20,%c21,%c22,%c23};
+	mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%c24,%c25,%c26,%c27}, {%a0,%a1}, {%b0}, {%c24,%c25,%c26,%c27};
+	mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%c28,%c29,%c30,%c31}, {%a0,%a1}, {%b0}, {%c28,%c29,%c30,%c31};
+	add.u32         %r3, %r3, 1;
+	setp.lt.u32     %p1, %r3, %r1;
+	@%p1 bra        LOOP;
+
+	add.f32 %f2, %c0, %c4;   add.f32 %f2, %f2, %c8;  add.f32 %f2, %f2, %c12;
+	add.f32 %f2, %f2, %c16;  add.f32 %f2, %f2, %c20; add.f32 %f2, %f2, %c24; add.f32 %f2, %f2, %c28;
+	add.f32 %f2, %f2, %c1;   add.f32 %f2, %f2, %c5;  add.f32 %f2, %f2, %c9;  add.f32 %f2, %f2, %c13;
+	add.f32 %f2, %f2, %c17;  add.f32 %f2, %f2, %c21; add.f32 %f2, %f2, %c25; add.f32 %f2, %f2, %c29;
+	add.f32 %f2, %f2, %c2;   add.f32 %f2, %f2, %c6;  add.f32 %f2, %f2, %c10; add.f32 %f2, %f2, %c14;
+	add.f32 %f2, %f2, %c18;  add.f32 %f2, %f2, %c22; add.f32 %f2, %f2, %c26; add.f32 %f2, %f2, %c30;
+	add.f32 %f2, %f2, %c3;   add.f32 %f2, %f2, %c7;  add.f32 %f2, %f2, %c11; add.f32 %f2, %f2, %c15;
+	add.f32 %f2, %f2, %c19;  add.f32 %f2, %f2, %c23; add.f32 %f2, %f2, %c27; add.f32 %f2, %f2, %c31;
+	ld.param.u64    %rd1, [p_out];
+	mov.u32         %r4, %ctaid.x;
+	mov.u32         %r5, %ntid.x;
+	mad.lo.u32      %r6, %r4, %r5, %r2;
+	mul.wide.u32    %rd2, %r6, 4;
+	add.u64         %rd3, %rd1, %rd2;
+	st.global.f32   [%rd3], %f2;
+	ret;
+}
+
+.visible .entry fma_peak(
+	.param .u32 p_iters,
+	.param .u64 p_out)
+{
+	.reg .pred  %p<2>;
+	.reg .b32   %r<8>;
+	.reg .f32   %x<9>;
+	.reg .f32   %m;
+	.reg .b64   %rd<4>;
+
+	ld.param.u32    %r1, [p_iters];
+	mov.u32         %r2, %tid.x;
+	cvt.rn.f32.u32  %m, %r2;
+	mul.f32         %m, %m, 0f2F800000;        // tiny multiplier, keeps values finite
+	mov.f32 %x0, 0f3F800000; mov.f32 %x1, 0f3F800000; mov.f32 %x2, 0f3F800000; mov.f32 %x3, 0f3F800000;
+	mov.f32 %x4, 0f3F800000; mov.f32 %x5, 0f3F800000; mov.f32 %x6, 0f3F800000; mov.f32 %x7, 0f3F800000;
+	mov.u32         %r3, 0;
+LOOP:
+	fma.rn.f32 %x0, %x0, %m, %x0; fma.rn.f32 %x1, %x1, %m, %x1; fma.rn.f32 %x2, %x2, %m, %x2; fma.rn.f32 %x3, %x3, %m, %x3;
+	fma.rn.f32 %x4, %x4, %m, %x4; fma.rn.f32 %x5, %x5, %m, %x5; fma.rn.f32 %x6, %x6, %m, %x6; fma.rn.f32 %x7, %x7, %m, %x7;
+	fma.rn.f32 %x0, %x0, %m, %x0; fma.rn.f32 %x1, %x1, %m, %x1; fma.rn.f32 %x2, %x2, %m, %x2; fma.rn.f32 %x3, %x3, %m, %x3;
+	fma.rn.f32 %x4, %x4, %m, %x4; fma.rn.f32 %x5, %x5, %m, %x5; fma.rn.f32 %x6, %x6, %m, %x6; fma.rn.f32 %x7, %x7, %m, %x7;
+	fma.rn.f32 %x0, %x0, %m, %x0; fma.rn.f32 %x1, %x1, %m, %x1; fma.rn.f32 %x2, %x2, %m, %x2; fma.rn.f32 %x3, %x3, %m, %x3;
+	fma.rn.f32 %x4, %x4, %m, %x4; fma.rn.f32 %x5, %x5, %m, %x5; fma.rn.f32 %x6, %x6, %m, %x6; fma.rn.f32 %x7, %x7, %m, %x7;
+	fma.rn.f32 %x0, %x0, %m, %x0; fma.rn.f32 %x1, %x1, %m, %x1; fma.rn.f32 %x2, %x2, %m, %x2; fma.rn.f32 %x3, %x3, %m, %x3;
+	fma.rn.f32 %x4, %x4, %m, %x4; fma.rn.f32 %x5, %x5, %m, %x5; fma.rn.f32 %x6, %x6, %m, %x6; fma.rn.f32 %x7, %x7, %m, %x7;
+	add.u32         %r3, %r3, 1;
+	setp.lt.u32     %p1, %r3, %r1;
+	@%p1 bra        LOOP;
+	add.f32 %x8, %x0, %x1; add.f32 %x8, %x8, %x2; add.f32 %x8, %x8, %x3;
+	add.f32 %x8, %x8, %x4; add.f32 %x8, %x8, %x5; add.f32 %x8, %x8, %x6; add.f32 %x8, %x8, %x7;
+	ld.param.u64    %rd1, [p_out];
+	mov.u32         %r4, %ctaid.x;
+	mov.u32         %r5, %ntid.x;
+	mad.lo.u32      %r6, %r4, %r5, %r2;
+	mul.wide.u32    %rd2, %r6, 4;
+	add.u64         %rd3, %rd1, %rd2;
+	st.global.f32   [%rd3], %x8;
+	ret;
+}

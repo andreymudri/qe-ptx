@@ -1,0 +1,4 @@
+.fleetmates/
+build/
+*.o
+qe

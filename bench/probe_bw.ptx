@@ -1,0 +1,90 @@
+// Hand-written PTX: streaming-read bandwidth probe.
+// bw_read(src, nvec, out): every thread XORs 16-byte vectors at i, i+S, i+2S, i+3S ... (S = grid stride)
+// and stores its XOR to out[tid], so the loads cannot be eliminated.
+.version 8.0
+.target sm_75
+.address_size 64
+
+.visible .entry bw_read(
+	.param .u64 p_src,
+	.param .u64 p_nvec,
+	.param .u64 p_out)
+{
+	.reg .pred  %p<4>;
+	.reg .b32   %r<32>;
+	.reg .b64   %rd<24>;
+
+	ld.param.u64    %rd1, [p_src];
+	ld.param.u64    %rd2, [p_nvec];
+	ld.param.u64    %rd3, [p_out];
+	mov.u32         %r1, %ctaid.x;
+	mov.u32         %r2, %ntid.x;
+	mov.u32         %r3, %tid.x;
+	mov.u32         %r4, %nctaid.x;
+	mul.wide.u32    %rd4, %r1, %r2;
+	cvt.u64.u32     %rd5, %r3;
+	add.u64         %rd4, %rd4, %rd5;          // i = global thread id
+	mov.u64         %rd20, %rd4;               // keep tid for the store
+	mul.wide.u32    %rd6, %r4, %r2;            // S = total threads
+	shl.b64         %rd7, %rd6, 4;             // S in bytes
+	mul.lo.u64      %rd8, %rd6, 3;             // 3S
+	mov.u32         %r20, 0;
+	mov.u32         %r21, 0;
+	mov.u32         %r22, 0;
+	mov.u32         %r23, 0;
+
+UNROLLED:
+	add.u64         %rd9, %rd4, %rd8;          // i + 3S
+	setp.ge.u64     %p1, %rd9, %rd2;
+	@%p1 bra        TAIL;
+	shl.b64         %rd10, %rd4, 4;
+	add.u64         %rd10, %rd1, %rd10;
+	ld.global.nc.v4.u32 {%r5, %r6, %r7, %r8}, [%rd10];
+	add.u64         %rd11, %rd10, %rd7;
+	ld.global.nc.v4.u32 {%r9, %r10, %r11, %r12}, [%rd11];
+	add.u64         %rd12, %rd11, %rd7;
+	ld.global.nc.v4.u32 {%r13, %r14, %r15, %r16}, [%rd12];
+	add.u64         %rd13, %rd12, %rd7;
+	ld.global.nc.v4.u32 {%r24, %r25, %r26, %r27}, [%rd13];
+	xor.b32         %r20, %r20, %r5;
+	xor.b32         %r21, %r21, %r6;
+	xor.b32         %r22, %r22, %r7;
+	xor.b32         %r23, %r23, %r8;
+	xor.b32         %r20, %r20, %r9;
+	xor.b32         %r21, %r21, %r10;
+	xor.b32         %r22, %r22, %r11;
+	xor.b32         %r23, %r23, %r12;
+	xor.b32         %r20, %r20, %r13;
+	xor.b32         %r21, %r21, %r14;
+	xor.b32         %r22, %r22, %r15;
+	xor.b32         %r23, %r23, %r16;
+	xor.b32         %r20, %r20, %r24;
+	xor.b32         %r21, %r21, %r25;
+	xor.b32         %r22, %r22, %r26;
+	xor.b32         %r23, %r23, %r27;
+	shl.b64         %rd14, %rd6, 2;
+	add.u64         %rd4, %rd4, %rd14;         // i += 4S
+	bra             UNROLLED;
+
+TAIL:
+	setp.ge.u64     %p2, %rd4, %rd2;
+	@%p2 bra        DONE;
+	shl.b64         %rd10, %rd4, 4;
+	add.u64         %rd10, %rd1, %rd10;
+	ld.global.nc.v4.u32 {%r5, %r6, %r7, %r8}, [%rd10];
+	xor.b32         %r20, %r20, %r5;
+	xor.b32         %r21, %r21, %r6;
+	xor.b32         %r22, %r22, %r7;
+	xor.b32         %r23, %r23, %r8;
+	add.u64         %rd4, %rd4, %rd6;
+	bra             TAIL;
+
+DONE:
+	xor.b32         %r20, %r20, %r21;
+	xor.b32         %r22, %r22, %r23;
+	xor.b32         %r20, %r20, %r22;
+	shl.b64         %rd15, %rd20, 2;
+	add.u64         %rd15, %rd3, %rd15;
+	st.global.u32   [%rd15], %r20;
+	ret;
+}
