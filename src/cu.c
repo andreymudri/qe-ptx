@@ -51,6 +51,9 @@ void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
         snprintf(n, sizeof n, "matvec_q4k_nt%d", 1 << i); CK(cuModuleGetFunction(&cu->mvn[0][i], cu->mod_mv, n));
         snprintf(n, sizeof n, "matvec_q6k_nt%d", 1 << i); CK(cuModuleGetFunction(&cu->mvn[1][i], cu->mod_mv, n));
     }
+    CK(cuModuleGetFunction(&cu->ffn_gu, cu->mod_mv, "ffn_gu_q4k"));
+    CK(cuModuleGetFunction(&cu->mv3[0], cu->mod_mv, "matvec3_444"));
+    CK(cuModuleGetFunction(&cu->mv3[1], cu->mod_mv, "matvec3_446"));
     cu->ws_bytes = (size_t)4 << 20;    // split-K partials: split * ntok * rows floats; max over the model's shapes = 4 MiB
     cu->ws = cu_alloc(cu->ws_bytes);
 }
@@ -84,6 +87,7 @@ void k_embed(Cu *cu, int B, CUdeviceptr w, int nb, CUdeviceptr state, CUdevicept
     unsigned n = nb; L(embed_q4k, nb, B, 256, &w, &state, &y, &n);
 }
 void k_rmsnorm_q8(Cu *cu, int B, CUdeviceptr x, CUdeviceptr w, int n, float eps, Q8Buf o) {
+    if (n > 4096 || n % 32) { fprintf(stderr, "k_rmsnorm_q8: n = %d (needs n <= 4096, n %% 32 == 0)\n", n); exit(1); }
     unsigned nn = n; L(rmsnorm_q8, 1, B, 1024, &x, &w, &nn, &eps, &o.q, &o.d, &o.s);
 }
 void k_q8_act(Cu *cu, int B, int op, CUdeviceptr x, CUdeviceptr y, int n, Q8Buf o) {
@@ -94,6 +98,19 @@ void k_matvec(Cu *cu, int type, CUdeviceptr w, int rows, int cols, Q8Buf x, CUde
     if (type == GT_Q4_K) L(mv_q4k, (rows + 3) / 4, 1, 128, &w, &x.q, &x.d, &x.s, &y, &r, &nb, &a);
     else if (type == GT_Q6_K) L(mv_q6k, (rows + 3) / 4, 1, 128, &w, &x.q, &x.d, &x.s, &y, &r, &nb, &a);
     else { fprintf(stderr, "k_matvec: type %d\n", type); exit(1); }
+}
+#ifndef QE_GU_WARPS
+#define QE_GU_WARPS 8
+#endif
+void k_ffn_gu(Cu *cu, CUdeviceptr wg, CUdeviceptr wu, int rows, int cols, Q8Buf x, Q8Buf o) {
+    unsigned nb = cols / 256;
+    L(ffn_gu, rows / 32, 1, 32 * QE_GU_WARPS, &wg, &wu, &x.q, &x.d, &x.s, &o.q, &o.d, &o.s, &nb);
+}
+void k_matvec3(Cu *cu, int type2, CUdeviceptr w0, CUdeviceptr y0, int r0, CUdeviceptr w1, CUdeviceptr y1, int r1,
+               CUdeviceptr w2, CUdeviceptr y2, int r2, int cols, Q8Buf x) {
+    unsigned a = r0, b = r1, c = r2, nb = cols / 256, c1 = r0 / 4, c2 = c1 + r1 / 4;
+    void *args[] = {&w0, &y0, &a, &w1, &y1, &b, &w2, &y2, &c, &x.q, &x.d, &x.s, &nb, &c1, &c2};
+    CK(cuLaunchKernel(cu->mv3[type2 == GT_Q6_K], c2 + r2 / 4, 1, 1, 128, 1, 1, 0, cu->st, args, NULL));
 }
 void k_qk_norm_rope(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr k, CUdeviceptr v, CUdeviceptr qn, CUdeviceptr kn,
                     CUdeviceptr rope, CUdeviceptr state, CUdeviceptr kc, CUdeviceptr vc, float eps, int nh, int nkv) {
@@ -114,7 +131,7 @@ Q8Buf q8_at(Q8Buf b, int n, int t) {
 }
 
 #ifndef QE_MV1_ROWS
-#define QE_MV1_ROWS 2
+#define QE_MV1_ROWS 1
 #endif
 static const int QE_MV_ROWS[4] = {QE_MV1_ROWS, 4, 8, 4};   // rows per warp for 1, 2, 4, 8 tokens (tools/gen_mv.py ROWS)
 void k_matvec_nt(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf x, CUdeviceptr y, int acc) {
@@ -166,7 +183,7 @@ void cu_thp_pin(void *p, size_t n, int devmap) {
 }
 
 // ---------------- bulk upload ----------------
-// Worker threads pread 8 MB chunks of the file (page cache -> pinned buffer: no page faults, no mmap faults)
+// Worker threads pread 2 MB chunks of the file, in file order, (page cache -> pinned buffer: no page faults, no mmap faults)
 // and stream them to the device with async copies on their own stream, so reads overlap PCIe DMA.
 // Q6_K chunks land in a per-worker device scratch and repack_q6k scatters them into the SoA layout.
 #define UP_CHUNK ((size_t)2 << 20)
@@ -210,6 +227,12 @@ static void *up_worker(void *arg) {
     return NULL;
 }
 
+static const uint8_t *up_base;
+static int up_cmp(const void *x, const void *y) {
+    const UpChunk *a = x, *b = y;
+    size_t oa = (size_t)(a->j->t->data - up_base) + a->b0, ob = (size_t)(b->j->t->data - up_base) + b->b0;
+    return oa < ob ? -1 : oa > ob;
+}
 void cu_upload_all(Cu *cu, int fd, const uint8_t *base, const UpJob *jobs, int n, int threads) {
     int cap = 0; for (int i = 0; i < n; i++) cap += (int)(jobs[i].t->nbytes / (UP_CHUNK / 2)) + 2;
     UpCtx u = {cu, fd, base, malloc(sizeof(UpChunk) * cap), 0, 0, PTHREAD_MUTEX_INITIALIZER};
@@ -219,6 +242,7 @@ void cu_upload_all(Cu *cu, int fd, const uint8_t *base, const UpJob *jobs, int n
         for (size_t b = 0; b < t->nbytes; b += step)
             u.ch[u.nch++] = (UpChunk){&jobs[i], b, b + step < t->nbytes ? b + step : t->nbytes};
     }
+    up_base = base; qsort(u.ch, u.nch, sizeof(UpChunk), up_cmp);   // file order: cold reads stay sequential (1.81 -> 1.53 s)
     pthread_t th[16]; if (threads > 16) threads = 16;
     for (int i = 0; i < threads; i++) pthread_create(&th[i], NULL, up_worker, &u);
     for (int i = 0; i < threads; i++) pthread_join(th[i], NULL);

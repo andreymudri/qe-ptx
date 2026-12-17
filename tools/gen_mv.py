@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Generate src/kernels_mv.ptx: multi-token dp4a matvecs matvec_{q4k,q6k}_nt{2,4,8}.
+"""Generate src/kernels_mv.ptx: multi-token dp4a matvecs matvec_{q4k,q6k}_nt{1,2,4,8}, the fused single-token
+ffn_gu_q4k (gate/up + silu + q8) and matvec3 (q/k/v in one launch).
 
 Each kernel is the single-token matvec_q4k / matvec_q6k of src/kernels.ptx with the weight work (loads, nibble
 masks, scale decoding) done once per block and the per-token work repeated NT times. For every token the float
@@ -17,7 +18,7 @@ import os
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # rows per warp for each token count, tuned with build/test_gemm (must match QE_MV_ROWS in src/cu.c)
-ROWS = {1: int(os.environ.get('MV1_ROWS', '2')), 2: 4, 4: 8, 8: 4}
+ROWS = {1: int(os.environ.get('MV1_ROWS', '1')), 2: 4, 4: 8, 8: 4}
 
 HEAD = """	.param .u64 p_w, .param .u64 p_xq, .param .u64 p_xd, .param .u64 p_xs, .param .u64 p_y,
 	.param .u32 p_rows, .param .u32 p_nb, .param .u32 p_acc, .param .u32 p_ng)"""
@@ -438,10 +439,172 @@ def epilogue(nt, R, yaddr_reg):
     return s
 
 
+def gen_gu(W):
+    """ffn_gu_q4k: h = silu(gate.x) * (up.x), quantized to q8 blocks of 32, in one kernel (single token).
+
+    A CTA of W warps owns 32 consecutive rows; each warp computes 32/W rows, one after another. For each row
+    the warp runs the matvec_q4k_nt1 inner loop with R = 2 where row 0 is the gate row and row 1 the up row
+    (they share the activation loads), so both dot products are bit-identical to matvec_q4k. Lane 0 applies
+    q8_act's silu * up sequence; after a barrier warp 0 quantizes the 32 values exactly like q8_act.
+    Params: (wg, wu, xq, xd, xs, oq, od, os, nb). Grid: rows/32 CTAs of 32*W threads.
+    """
+    P = 32 // W
+    body = gen_q4k(1, 2)
+    lane = body[body.index("\tshr.u32 %r9, %r6, 3;"):body.index("\tmul.lo.u32 %r15, %r8, %r2;")]
+    loop = body[body.index("LOOP:\n"):body.index("REDUCE:\n")]
+    s = f"""// ffn_gu_q4k: fused gate/up matvec + silu * up + q8 quantization, {W} warps x {P} rows (see gen_gu)
+.visible .entry ffn_gu_q4k(
+	.param .u64 p_wg, .param .u64 p_wu, .param .u64 p_xq, .param .u64 p_xd, .param .u64 p_xs,
+	.param .u64 p_oq, .param .u64 p_od, .param .u64 p_os, .param .u32 p_nb)
+{{
+	.reg .pred %p<8>;
+	.reg .b32  %r<100>;
+	.reg .b32  %w<16>;
+	.reg .f32  %f<40>;
+	.reg .f32  %s<12>;
+	.reg .f32  %a<2>;
+	.reg .b64  %rd<48>;
+	.reg .b64  %rb<2>;
+	.reg .b16  %h<2>;
+	.shared .align 4 .f32 hbuf[32];
+	ld.param.u64 %rd1, [p_wg];
+	ld.param.u64 %rd15, [p_wu];
+	ld.param.u64 %rd2, [p_xq];
+	ld.param.u64 %rd3, [p_xd];
+	ld.param.u64 %rd4, [p_xs];
+	ld.param.u64 %rd16, [p_oq];
+	ld.param.u64 %rd17, [p_od];
+	ld.param.u64 %rd18, [p_os];
+	ld.param.u32 %r2, [p_nb];
+	mov.u32 %r4, %tid.x;
+	shr.u32 %r5, %r4, 5;                    // warp
+	and.b32 %r6, %r4, 31;                   // lane
+	mov.u32 %r7, %ctaid.x;
+{lane}	mul.wide.u32 %rd45, %r2, 144;           // row stride
+	mov.u32 %r80, 0;                        // k: row of this warp
+OUTER:
+	shl.b32 %r81, %r5, {P.bit_length() - 1};
+	add.u32 %r81, %r81, %r80;               // row within the CTA
+	shl.b32 %r8, %r7, 5;
+	add.u32 %r8, %r8, %r81;                 // row
+	mul.lo.u32 %r15, %r8, %r2;
+	mul.wide.u32 %rd6, %r15, 144;
+	add.u64 %rb0, %rd1, %rd6;               // gate row
+	add.u64 %rb1, %rd15, %rd6;              // up row
+	mov.f32 %a0, 0f00000000;
+	mov.f32 %a1, 0f00000000;
+	mov.u32 %r20, %r9;
+{loop}REDUCE:
+"""
+    for a in ("%a0", "%a1"):
+        for k in (16, 8, 4, 2, 1):
+            s += f"\tshfl.sync.bfly.b32 %f20, {a}, {k}, 31, -1; add.f32 {a}, {a}, %f20;\n"
+    s += f"""	setp.ne.u32 %p5, %r6, 0;
+	@%p5 bra NEXT;
+	mul.f32 %f3, %a0, 0fBFB8AA3B;           // q8_act op 1: silu(g) * u
+	ex2.approx.ftz.f32 %f3, %f3;
+	add.f32 %f3, %f3, 0f3F800000;
+	div.rn.f32 %f1, %a0, %f3;
+	mul.f32 %f1, %f1, %a1;
+	mov.u32 %r82, hbuf;
+	shl.b32 %r83, %r81, 2;
+	add.u32 %r82, %r82, %r83;
+	st.shared.f32 [%r82], %f1;
+NEXT:
+	add.u32 %r80, %r80, 1;
+	setp.lt.u32 %p7, %r80, {P};
+	@%p7 bra OUTER;
+	bar.sync 0;
+	setp.ne.u32 %p5, %r5, 0;
+	@%p5 bra EXIT;
+	mov.u32 %r82, hbuf;
+	shl.b32 %r83, %r6, 2;
+	add.u32 %r82, %r82, %r83;
+	ld.shared.f32 %f1, [%r82];
+	abs.f32 %f7, %f1;                       // q8_act quantization of one 32-block
+	shfl.sync.bfly.b32 %f8, %f7, 16, 31, -1; max.f32 %f7, %f7, %f8;
+	shfl.sync.bfly.b32 %f8, %f7, 8, 31, -1;  max.f32 %f7, %f7, %f8;
+	shfl.sync.bfly.b32 %f8, %f7, 4, 31, -1;  max.f32 %f7, %f7, %f8;
+	shfl.sync.bfly.b32 %f8, %f7, 2, 31, -1;  max.f32 %f7, %f7, %f8;
+	shfl.sync.bfly.b32 %f8, %f7, 1, 31, -1;  max.f32 %f7, %f7, %f8;
+	div.rn.f32 %f9, %f7, 0f42FE0000;
+	setp.gt.f32 %p3, %f7, 0f00000000;
+	div.rn.f32 %f10, 0f42FE0000, %f7;
+	selp.f32 %f10, %f10, 0f00000000, %p3;
+	mul.f32 %f11, %f1, %f10;
+	cvt.rni.s32.f32 %r30, %f11;
+	shl.b32 %r31, %r7, 5;
+	add.u32 %r31, %r31, %r6;
+	cvt.u64.u32 %rd19, %r31;
+	add.u64 %rd19, %rd16, %rd19;
+	st.global.u8 [%rd19], %r30;
+	shfl.sync.bfly.b32 %r32, %r30, 16, 31, -1; add.s32 %r30, %r30, %r32;
+	shfl.sync.bfly.b32 %r32, %r30, 8, 31, -1;  add.s32 %r30, %r30, %r32;
+	shfl.sync.bfly.b32 %r32, %r30, 4, 31, -1;  add.s32 %r30, %r30, %r32;
+	shfl.sync.bfly.b32 %r32, %r30, 2, 31, -1;  add.s32 %r30, %r30, %r32;
+	shfl.sync.bfly.b32 %r32, %r30, 1, 31, -1;  add.s32 %r30, %r30, %r32;
+	setp.ne.u32 %p5, %r6, 0;
+	@%p5 bra EXIT;
+	mul.wide.u32 %rd20, %r7, 4;
+	add.u64 %rd21, %rd17, %rd20;
+	st.global.f32 [%rd21], %f9;
+	cvt.rn.f32.s32 %f12, %r30;
+	mul.f32 %f12, %f12, %f9;
+	add.u64 %rd22, %rd18, %rd20;
+	st.global.f32 [%rd22], %f12;
+EXIT:
+	ret;
+}}
+"""
+    return s
+
+
+def gen_mv3(types):
+    """matvec3_<types>: three single-token matvecs that read the same activations (attention q, k, v) in one
+    launch. CTAs [0, c1) run segment 0, [c1, c2) segment 1, the rest segment 2; each segment is the R = 1
+    matvec_{q4k,q6k}_nt1 body verbatim (own PTX scope, labels renamed, CTA index made segment-relative), so every
+    row is bit-identical to the separate kernels while the GPU loses two launch gaps and two tails.
+    Params: (w0, y0, rows0, w1, y1, rows1, w2, y2, rows2, xq, xd, xs, nb, c1, c2)."""
+    gen = {"4": gen_q4k, "6": gen_q6k}
+    s = f"// matvec3_{types}: q/k/v matvecs in one launch (see gen_mv3)\n.visible .entry matvec3_{types}(\n"
+    s += "\t" + ", ".join(f".param .u64 p_w{i}, .param .u64 p_y{i}, .param .u32 p_rows{i}" for i in range(3)) + ",\n"
+    s += "\t.param .u64 p_xq, .param .u64 p_xd, .param .u64 p_xs, .param .u32 p_nb, .param .u32 p_c1, .param .u32 p_c2)\n{\n"
+    s += """	.reg .pred %pseg;
+	.reg .b32 %cx, %c1, %c2;
+	mov.u32 %cx, %ctaid.x;
+	ld.param.u32 %c1, [p_c1];
+	ld.param.u32 %c2, [p_c2];
+	setp.lt.u32 %pseg, %cx, %c1;
+	@%pseg bra SEG0;
+	setp.lt.u32 %pseg, %cx, %c2;
+	@%pseg bra SEG1;
+	bra.uni SEG2;
+"""
+    import re
+    for i, t in enumerate(types):
+        k = gen[t](1, 1)
+        body = k[k.index("{\n") + 2:k.rindex("}")]
+        assert body.count("mov.u32 %r7, %ctaid.x;") == 1
+        start = ["0", "%c1", "%c2"][i]
+        body = body.replace("mov.u32 %r7, %ctaid.x;", f"sub.u32 %r7, %cx, {start};" if i else "mov.u32 %r7, %cx;")
+        body = body.replace("ld.param.u32 %r3, [p_acc];", "mov.u32 %r3, 0;").replace("ld.param.u32 %r90, [p_ng];", "mov.u32 %r90, 1;")
+        for prm in ("w", "y", "rows"):
+            body = body.replace(f"[p_{prm}]", f"[p_{prm}{i}]")
+        body = re.sub(r"\b(LOOP|REDUCE|EXIT)\b", lambda m: f"S{i}_{m.group(1)}", body)
+        s += f"SEG{i}:\n{{\n{body}}}\n"
+    s += "}\n"
+    return s
+
+
 def main():
     out = ["// GENERATED by tools/gen_mv.py: do not edit. Multi-token dp4a matvecs, bit-identical per token to",
            "// matvec_q4k / matvec_q6k in kernels.ptx.", ".version 8.0", ".target sm_75", ".address_size 64", ""]
-    for nt in (1, 2, 4, 8):
+    out.append(gen_q4k(1, ROWS[1]))
+    out.append(gen_q6k(1, ROWS[1]))
+    out.append(gen_gu(int(os.environ.get("GU_WARPS", "8"))))
+    out.append(gen_mv3("444"))
+    out.append(gen_mv3("446"))
+    for nt in (2, 4, 8):
         out.append(gen_q4k(nt, ROWS[nt]))
         out.append(gen_q6k(nt, ROWS[nt]))
     open(os.path.join(ROOT, "src", "kernels_mv.ptx"), "w").write("\n".join(out))

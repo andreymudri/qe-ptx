@@ -14,6 +14,8 @@ typedef struct {
     CUfunction repack_q6k, embed_q4k, rmsnorm_q8, q8_act, mv_q4k, mv_q6k, qk_norm_rope, attn_decode, argmax_step;
     CUfunction gemm[2][4];   // [0]=Q4_K [1]=Q6_K ; tiles of 8,16,32,64 tokens
     CUfunction splitk_reduce;
+    CUfunction ffn_gu;       // fused gate/up matvec + silu*up + q8 (single token, Q4_K gate and up)
+    CUfunction mv3[2];       // q/k/v matvecs in one launch, single token: [v is Q4_K, v is Q6_K]
     CUfunction mvn[2][4];    // multi-token matvecs [Q4_K,Q6_K][1,2,4,8 tokens per CTA]
     CUdeviceptr ws; size_t ws_bytes;
 } Cu;
@@ -43,6 +45,11 @@ void k_q8_act(Cu *cu, int B, int op, CUdeviceptr x, CUdeviceptr y, int n, Q8Buf 
 void k_matvec(Cu *cu, int type, CUdeviceptr w, int rows, int cols, Q8Buf x, CUdeviceptr y, int acc);
 // batched: ntok in {8,16,32,64}; x token-major [ntok][cols] q8, y token-major [ntok][rows]
 // multi-token dp4a matvec, bit-identical per token to k_matvec: ntok in {1,2,4} or a multiple of 8
+// h = q8(silu(Wg x) * (Wu x)), Q4_K Wg/Wu, one token, rows % 32 == 0; bit-identical to 2x k_matvec + k_q8_act
+void k_ffn_gu(Cu *cu, CUdeviceptr wg, CUdeviceptr wu, int rows, int cols, Q8Buf x, Q8Buf o);
+// three single-token matvecs on the same x in one launch (w0, w1 Q4_K; w2 Q4_K or Q6_K); R = 1 rows per warp
+void k_matvec3(Cu *cu, int type2, CUdeviceptr w0, CUdeviceptr y0, int r0, CUdeviceptr w1, CUdeviceptr y1, int r1,
+               CUdeviceptr w2, CUdeviceptr y2, int r2, int cols, Q8Buf x);
 void k_matvec_nt(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf x, CUdeviceptr y, int acc);
 void k_gemm(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf x, CUdeviceptr y, int acc);
 // Q8Buf view of token t of a token-major q8 buffer with n values per token

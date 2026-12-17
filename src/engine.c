@@ -7,6 +7,7 @@
 #include <pthread.h>
 #include <unistd.h>
 #include <time.h>
+#include <sys/mman.h>
 
 // The PTX kernels, assembled by ptxas at build time (build/*.cubin), are embedded in the binary.
 __asm__(".section .rodata\n.balign 8\n.global qe_ptx\nqe_ptx:\n.incbin \"build/kernels.cubin\"\n.byte 0\n"
@@ -31,6 +32,30 @@ static CUdeviceptr up(Engine *e, const GTensor *t, int *type) {
     return d;
 }
 
+// Cold page cache: the disk (3.6 GB/s through LUKS here) is the bottleneck, and it
+// would sit idle while cuInit runs. A prefetch thread starts right after the header parse and pread 2 MB pieces in
+// file order into the page cache, skipping pieces mincore reports resident, so a warm start does no extra work.
+#define PF_PIECE ((size_t)2 << 20)
+static struct { int fd; const uint8_t *base; size_t *off; int n; int next; } pf;
+static void pf_add(const GTensor *t) {
+    size_t a = (size_t)(t->data - pf.base) & ~(PF_PIECE - 1), b = (size_t)(t->data - pf.base) + t->nbytes;
+    for (; a < b; a += PF_PIECE) if (!pf.n || pf.off[pf.n - 1] != a) pf.off[pf.n++] = a;
+}
+static int pf_cmp(const void *x, const void *y) { size_t a = *(const size_t *)x, b = *(const size_t *)y; return a < b ? -1 : a > b; }
+static void *pf_thread(void *arg) {
+    (void)arg; uint8_t *buf = malloc(PF_PIECE); unsigned char vec[PF_PIECE / 4096];
+    for (;;) {
+        int i = __atomic_fetch_add(&pf.next, 1, __ATOMIC_RELAXED);
+        if (i >= pf.n) break;
+        if (mincore((void *)(pf.base + pf.off[i]), PF_PIECE, vec) == 0) {
+            int all = 1; for (size_t k = 0; k < PF_PIECE / 4096; k++) all &= vec[k] & 1;
+            if (all) continue;
+        }
+        if (pread(pf.fd, buf, PF_PIECE, pf.off[i]) < 0) break;
+    }
+    free(buf); return NULL;
+}
+
 // token_embd -> mapped pinned host memory (a decode step reads one 2.3 KB row of its 350 MB), filled by
 // pread on its own thread while the device uploads run
 static void *embd_fill(void *a) {
@@ -47,7 +72,7 @@ static void *embd_fill(void *a) {
     return NULL;
 }
 
-// y[B][rows] (+)= W x. B <= 8, or any B when capturing prefill: multi-token matvec (B = 1: 2 rows per warp),
+// y[B][rows] (+)= W x. B <= 8, or any B when capturing prefill: multi-token matvec (B = 1: 1 row per warp; R = 2 and 4-block unrolled loads measured no faster),
 // bit-identical per row to matvec_q4k/q6k in kernels.ptx; otherwise the int8 tensor-core GEMM.
 static void mm(Engine *e, int B, int type, CUdeviceptr w, int rows, int cols, CUdeviceptr y, int acc) {
     if (B <= 8 || e->exact) k_matvec_nt(&e->cu, type, w, rows, cols, B, e->hq, y, acc);
@@ -73,12 +98,17 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int kvctx, int hea
         DevLayer *L = &e->L[l];
         k_rmsnorm_q8(cu, B, e->x, L->attn_norm, D, c->eps, e->hq);
         prof(e, "rmsnorm");
-        mm(e, B, L->tq, L->q, QD, D, e->q, 0);
-        prof(e, "mm_q");
-        mm(e, B, L->tk, L->k, KVD, D, e->k, 0);
-        prof(e, "mm_k");
-        mm(e, B, L->tv, L->v, KVD, D, e->v, 0);
-        prof(e, "mm_v");
+        if (B == 1 && L->tq == GT_Q4_K && L->tk == GT_Q4_K && (L->tv == GT_Q4_K || L->tv == GT_Q6_K) && !getenv("QE_NOFUSE")) {
+            k_matvec3(cu, L->tv, L->q, e->q, QD, L->k, e->k, KVD, L->v, e->v, KVD, D, e->hq);
+            prof(e, "mm_qkv");
+        } else {
+            mm(e, B, L->tq, L->q, QD, D, e->q, 0);
+            prof(e, "mm_q");
+            mm(e, B, L->tk, L->k, KVD, D, e->k, 0);
+            prof(e, "mm_k");
+            mm(e, B, L->tv, L->v, KVD, D, e->v, 0);
+            prof(e, "mm_v");
+        }
         k_qk_norm_rope(cu, B, ctx, e->q, e->k, e->v, L->q_norm, L->k_norm, e->rope, state, e->kc[l], e->vc[l], c->eps, c->n_head, c->n_kv);
         prof(e, "qknorm_rope");
         k_attn(cu, B, ctx, e->q, e->kc[l], e->vc[l], state, e->att, c->n_head, c->n_kv, 1.0f / sqrtf((float)HD));
@@ -87,14 +117,23 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int kvctx, int hea
         prof(e, "q8_act");
         mm(e, B, L->to, L->o, D, QD, e->x, 1);
         prof(e, "mm_o");
-        k_rmsnorm_q8(cu, B, e->x, L->ffn_norm, D, c->eps, e->hq);
-        prof(e, "rmsnorm");
-        mm(e, B, L->tg, L->gate, F, D, e->gbuf, 0);
-        prof(e, "mm_gate");
-        mm(e, B, L->tu, L->up, F, D, e->ubuf, 0);
-        prof(e, "mm_up");
-        k_q8_act(cu, B, 1, e->gbuf, e->ubuf, F, e->hq);
-        prof(e, "silu_q8");
+        if (B == 1 && L->tg == GT_Q4_K && L->tu == GT_Q4_K && F % 32 == 0 && !getenv("QE_NOFUSE")) {
+            // the normed x goes to a second q8 view: ffn_gu reads it while writing h into hq
+            Q8Buf hx = {e->hq.q + F, e->hq.d + F / 8, e->hq.s + F / 8};
+            k_rmsnorm_q8(cu, B, e->x, L->ffn_norm, D, c->eps, hx);
+            prof(e, "rmsnorm");
+            k_ffn_gu(cu, L->gate, L->up, F, D, hx, e->hq);
+            prof(e, "ffn_gu");
+        } else {
+            k_rmsnorm_q8(cu, B, e->x, L->ffn_norm, D, c->eps, e->hq);
+            prof(e, "rmsnorm");
+            mm(e, B, L->tg, L->gate, F, D, e->gbuf, 0);
+            prof(e, "mm_gate");
+            mm(e, B, L->tu, L->up, F, D, e->ubuf, 0);
+            prof(e, "mm_up");
+            k_q8_act(cu, B, 1, e->gbuf, e->ubuf, F, e->hq);
+            prof(e, "silu_q8");
+        }
         mm(e, B, L->td, L->down, D, F, e->x, 1);
         prof(e, "mm_down");
     }
@@ -107,6 +146,21 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int kvctx, int hea
     prof(e, "argmax");
 }
 static void enqueue_step(Engine *e, int B) { enqueue_body(e, B, e->state, e->ctx, 1); }
+
+// QE_PROFILE: one plain (un-captured) step from the current state, per-kernel times; the caller restores state
+static void prof_step(Engine *e, int B) {
+    prof_on = 1; prof_n = 0; prof(e, "start"); enqueue_step(e, B); prof_on = 0;
+    CK(cuStreamSynchronize(e->cu.st));
+    const char *kinds[32]; double sum[32]; int cnt[32], nk = 0; double tot = 0;
+    for (int i = 1; i < prof_n; i++) {
+        float ms; CK(cuEventElapsedTime(&ms, prof_ev[i - 1], prof_ev[i])); tot += ms;
+        int k = 0; while (k < nk && strcmp(kinds[k], prof_name[i])) k++;
+        if (k == nk) { kinds[nk] = prof_name[i]; sum[nk] = 0; cnt[nk++] = 0; }
+        sum[k] += ms; cnt[k]++;
+    }
+    for (int k = 0; k < nk; k++) fprintf(stderr, "[prof] %-12s %4d x %8.1f us = %7.3f ms (%4.1f%%)\n", kinds[k], cnt[k], sum[k] * 1e3 / cnt[k], sum[k], 100 * sum[k] / tot);
+    fprintf(stderr, "[prof] total %.3f ms (B = %d, un-graphed, events between launches)\n", tot, B);
+}
 
 // prefill rows for a chunk of m positions: 2, 4, or a multiple of 8 (multi-token matvec shapes)
 static int prefill_rows(int m) { return m <= 2 ? 2 : m <= 4 ? 4 : (m + 7) / 8 * 8; }
@@ -194,6 +248,21 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     pthread_t cth; pthread_create(&cth, NULL, cu_init_thread, e);   // driver init + context overlap the parsing below
     if (gguf_open(&e->g, path)) return -1;
     qwen3_bind(&e->w, &e->g, 4096);
+    int npf = getenv("QE_PREFETCH") ? atoi(getenv("QE_PREFETCH")) : 1;
+    pthread_t pth[16]; if (npf > 16) npf = 16;
+    if (npf > 0) {
+        const Qwen3Cfg *c0 = &e->w.c;
+        pf.fd = e->g.fd; pf.base = e->g.base; pf.n = 0; pf.next = 0;
+        pf.off = malloc(sizeof(size_t) * (e->g.size / PF_PIECE + 64 * (size_t)e->g.nt));
+        pf_add(e->w.out); pf_add(e->w.embd);
+        for (int l = 0; l < c0->n_layer; l++) {
+            const LayerW *W = &e->w.L[l];
+            const GTensor *ts[] = {W->attn_norm, W->ffn_norm, W->q_norm, W->k_norm, W->q, W->k, W->v, W->o, W->gate, W->up, W->down};
+            for (int k = 0; k < 11; k++) pf_add(ts[k]);
+        }
+        qsort(pf.off, pf.n, sizeof(size_t), pf_cmp);
+        for (int i = 0; i < npf; i++) pthread_create(&pth[i], NULL, pf_thread, NULL);
+    }
     e->tok = tok_load(&e->g);
     double ta = now();
     pthread_join(cth, NULL);
@@ -219,6 +288,8 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     cu_upload_all(&e->cu, e->g.fd, e->g.base, up_jobs, up_n, getenv("QE_UPTHREADS") ? atoi(getenv("QE_UPTHREADS")) : 2);
     double tj = now();
     pthread_join(eth, NULL);
+    for (int i = 0; i < npf; i++) pthread_join(pth[i], NULL);
+    free(pf.off);
     if (getenv("QE_TIMING")) fprintf(stderr, "[load] upload_all %.3f  embd wait %.3f\n", tj - tu, now() - tj);
     CK(cuMemHostGetDevicePointer(&e->embd, e->embd_host, 0));
     double tc = now();
@@ -248,21 +319,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
     cu_h2d(e->prompt, prompt, sizeof(int) * np);
     cu_h2d(e->state, st, 16);
     if (np > 1) prefill_graph(e, prefill_rows(np - 1 < 64 ? np - 1 : 64));   // capture outside the timing
-    if (getenv("QE_PROFILE")) {   // one plain step at position 0 (state rewritten below), per-kernel times
-        cu_h2d(e->state, st, 16);
-        prof_on = 1; prof_n = 0; prof(e, "start"); enqueue_step(e, 1); prof_on = 0;
-        CK(cuStreamSynchronize(cu->st));
-        const char *kinds[32]; double sum[32]; int cnt[32], nk = 0; double tot = 0;
-        for (int i = 1; i < prof_n; i++) {
-            float ms; CK(cuEventElapsedTime(&ms, prof_ev[i - 1], prof_ev[i])); tot += ms;
-            int k = 0; while (k < nk && strcmp(kinds[k], prof_name[i])) k++;
-            if (k == nk) { kinds[nk] = prof_name[i]; sum[nk] = 0; cnt[nk++] = 0; }
-            sum[k] += ms; cnt[k]++;
-        }
-        for (int k = 0; k < nk; k++) fprintf(stderr, "[prof] %-12s %4d x %8.1f us = %7.3f ms (%4.1f%%)\n", kinds[k], cnt[k], sum[k] * 1e3 / cnt[k], sum[k], 100 * sum[k] / tot);
-        fprintf(stderr, "[prof] total %.3f ms (un-graphed, events between launches)\n", tot);
-        cu_h2d(e->state, st, 16);
-    }
+    if (getenv("QE_PROFILE")) { cu_h2d(e->state, st, 16); prof_step(e, 1); cu_h2d(e->state, st, 16); }
     CUevent ev0, ev1, ev2; CK(cuEventCreate(&ev0, 0)); CK(cuEventCreate(&ev1, 0)); CK(cuEventCreate(&ev2, 0));
     CK(cuEventRecord(ev0, cu->st));
     prefill(e, prompt, np - 1);                 // KV of positions 0..np-2
@@ -310,6 +367,12 @@ void engine_generate_batch(Engine *e, int B, const int *const *prompts, const in
     cu_h2d(e->prompt, pr, sizeof(int) * (size_t)Bg * e->ctx);
     cu_h2d(e->state, st, 16 * Bg);
     CUgraphExec g = graph_for(e, Bg);
+    if (getenv("QE_PROFILE")) {   // one step with every row at position QE_PROFILE_POS (default 128)
+        int *ps = malloc(16 * Bg); memcpy(ps, st, 16 * Bg);
+        int pos = getenv("QE_PROFILE_POS") ? atoi(getenv("QE_PROFILE_POS")) : 128;
+        for (int s = 0; s < Bg; s++) ps[4 * s + 1] = pos < e->ctx - 1 ? pos : e->ctx - 2;
+        cu_h2d(e->state, ps, 16 * Bg); prof_step(e, Bg); cu_h2d(e->state, st, 16 * Bg); free(ps);
+    }
     CUevent ev0, ev1; CK(cuEventCreate(&ev0, 0)); CK(cuEventCreate(&ev1, 0));
     CK(cuEventRecord(ev0, e->cu.st));
     for (int i = 0; i < steps; i++) CK(cuGraphLaunch(g, e->cu.st));
