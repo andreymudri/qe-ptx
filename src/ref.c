@@ -43,9 +43,12 @@ int qwen3_bind(Qwen3W *w, const GGUF *g, int max_ctx) {
 }
 
 void ref_matvec(const GTensor *t, const float *x, float *y, int nthreads) {
+    (void)nthreads;
     const int n = (int)t->dims[0], rows = (int)t->dims[1];
     const uint64_t rb = gguf_type_row_bytes(t->type, n);
+#ifdef _OPENMP
 #pragma omp parallel for num_threads(nthreads) schedule(static)
+#endif
     for (int r = 0; r < rows; r++) {
         float buf[16384];
         dequant_row(t->type, t->data + (uint64_t)r * rb, buf, n);
