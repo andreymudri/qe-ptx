@@ -13,6 +13,8 @@ extern const char qe_ptx[], qe_ptx_mma[];
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static const int GRAPH_B[QE_NGRAPH] = {1, 8, 16, 32, 64};
+// smallest graph batch >= B (B <= 64)
+static int graph_round(int B) { int i = 0; while (i < QE_NGRAPH - 1 && GRAPH_B[i] < B) i++; return GRAPH_B[i]; }
 
 static CUdeviceptr up(Engine *e, const GTensor *t, int *type) {
     if (type) *type = t->type;
@@ -69,8 +71,8 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     double t0 = now();
     memset(e, 0, sizeof *e);
     if (ctx > 4096) { fprintf(stderr, "ctx > 4096 not supported by attn_decode (shared-memory scores)\n"); return -1; }
-    if (bmax > 1) bmax = (bmax + 7) / 8 * 8;
     if (bmax > 64) { fprintf(stderr, "bmax > 64 unsupported\n"); return -1; }
+    bmax = graph_round(bmax);
     e->ctx = ctx; e->bmax = bmax;
     if (gguf_open(&e->g, path)) return -1;
     qwen3_bind(&e->w, &e->g, ctx);
@@ -114,7 +116,7 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
 
 int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eos, int *out,
                     double *t_prefill, double *t_decode, void (*on_token)(Engine *, int)) {
-    if (np < 1 || np + n_gen > e->ctx) { fprintf(stderr, "prompt+gen exceeds ctx %d\n", e->ctx); return 0; }
+    if (np < 1 || n_gen < 1 || np + n_gen > e->ctx) { fprintf(stderr, "prompt+gen exceeds ctx %d\n", e->ctx); return 0; }
     Cu *cu = &e->cu;
     CUgraphExec g = graph_for(e, 1);
     int st[4] = {prompt[0], 0, 0, np};
@@ -149,7 +151,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
 }
 
 void engine_generate_batch(Engine *e, int B, const int *const *prompts, const int *np, int n_gen, int *out, double *t_total) {
-    int Bg = B == 1 ? 1 : (B + 7) / 8 * 8;   // graph batch; padding sequences repeat sequence 0
+    int Bg = graph_round(B);   // graph batch; padding sequences repeat sequence 0
     if (Bg > e->bmax) { fprintf(stderr, "batch %d > bmax %d\n", B, e->bmax); exit(1); }
     int maxnp = 0;
     for (int s = 0; s < B; s++) if (np[s] > maxnp) maxnp = np[s];
