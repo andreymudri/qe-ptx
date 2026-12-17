@@ -1,0 +1,36 @@
+// Thin CUDA driver-API layer: loads the hand-written PTX, uploads tensors, launches kernels.
+#pragma once
+#include "gguf.h"
+#include <cuda.h>
+#include <stddef.h>
+
+#define CK(x) cu_check((x), #x, __FILE__, __LINE__)
+void cu_check(CUresult r, const char *what, const char *file, int line);
+
+typedef struct {
+    CUcontext ctx;
+    CUstream st;
+    CUmodule mod;
+    CUfunction embed_q4k, rmsnorm_q8, q8_act, mv_q4k, mv_q6k, qk_norm_rope, attn_decode, argmax_step;
+} Cu;
+
+typedef struct { CUdeviceptr q; CUdeviceptr d; CUdeviceptr s; } Q8Buf;  // int8 values, f32 scales, f32 scaled sums
+
+void cu_init(Cu *cu, const char *ptx);
+CUdeviceptr cu_alloc(size_t bytes);
+void cu_h2d(CUdeviceptr d, const void *h, size_t n);
+void cu_d2h(void *h, CUdeviceptr d, size_t n);
+// Upload a tensor. Q4_K/F32 as-is; Q6_K repacked to SoA (ql | qh | scales | d), same byte count.
+CUdeviceptr cu_upload_tensor(const GTensor *t);
+Q8Buf cu_q8_alloc(int n);
+
+// launchers (all async on cu->st)
+void k_embed(Cu *cu, CUdeviceptr w, int nb, CUdeviceptr state, CUdeviceptr y);
+void k_rmsnorm_q8(Cu *cu, CUdeviceptr x, CUdeviceptr w, int n, float eps, Q8Buf o);
+void k_q8_act(Cu *cu, int op, CUdeviceptr x, CUdeviceptr y, int n, Q8Buf o);
+void k_matvec(Cu *cu, int type, CUdeviceptr w, int rows, int cols, Q8Buf x, CUdeviceptr y, int acc);
+void k_qk_norm_rope(Cu *cu, CUdeviceptr q, CUdeviceptr k, CUdeviceptr v, CUdeviceptr qn, CUdeviceptr kn,
+                    CUdeviceptr rope, CUdeviceptr state, CUdeviceptr kc, CUdeviceptr vc, float eps, int nh, int nkv);
+void k_attn(Cu *cu, CUdeviceptr q, CUdeviceptr kc, CUdeviceptr vc, CUdeviceptr state, CUdeviceptr out,
+            int nh, int nkv, float scale);
+void k_argmax_step(Cu *cu, CUdeviceptr logits, int n, CUdeviceptr state, CUdeviceptr prompt, CUdeviceptr hist);

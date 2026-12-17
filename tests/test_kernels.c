@@ -1,0 +1,180 @@
+// Each PTX kernel vs the CPU reference on real weights (layer 0, output head). argv: model ptx
+#include "../src/cu.h"
+#include "../src/gguf.h"
+#include "../src/quant.h"
+#include "../src/ref.h"
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static int fails;
+static double relerr(const float *a, const float *b, int n) {
+    double num = 0, den = 0;
+    for (int i = 0; i < n; i++) { double d = (double)a[i] - b[i]; num += d * d; den += (double)b[i] * b[i]; }
+    return sqrt(num / (den + 1e-30));
+}
+static void check(const char *name, const float *gpu, const float *ref, int n, double tol) {
+    double e = relerr(gpu, ref, n);
+    int ok = e < tol && !isnan(e);
+    printf("%-34s rel.err %.2e (tol %.0e) %s\n", name, e, tol, ok ? "ok" : "FAIL");
+    if (!ok) fails++;
+}
+static char *slurp(const char *p) {
+    FILE *f = fopen(p, "rb"); fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    char *b = malloc(n + 1); if (fread(b, 1, n, f) != (size_t)n) exit(2); b[n] = 0; fclose(f); return b;
+}
+// host copy of a device q8 buffer, dequantized
+static void q8_host(Q8Buf b, int n, float *out) {
+    int8_t *q = malloc(n); float *d = malloc(n / 32 * 4);
+    cu_d2h(q, b.q, n); cu_d2h(d, b.d, n / 32 * 4);
+    for (int i = 0; i < n; i++) out[i] = q[i] * d[i / 32];
+    free(q); free(d);
+}
+static float rnd(void) { return (float)rand() / RAND_MAX * 2 - 1; }
+
+static void test_matvec(Cu *cu, const char *name, const GTensor *t, Q8Buf xq, const float *xdq) {
+    int rows = (int)t->dims[1], cols = (int)t->dims[0];
+    CUdeviceptr w = cu_upload_tensor(t), y = cu_alloc(4 * rows);
+    float *ref = malloc(4 * rows), *got = malloc(4 * rows);
+    ref_matvec(t, xdq, ref, 16);
+    k_matvec(cu, t->type, w, rows, cols, xq, y, 0);
+    CK(cuStreamSynchronize(cu->st));
+    cu_d2h(got, y, 4 * rows);
+    char nm[96]; snprintf(nm, sizeof nm, "matvec %s %s %dx%d", t->type == GT_Q4_K ? "Q4_K" : "Q6_K", name, rows, cols);
+    check(nm, got, ref, rows, 1e-4);
+    // acc mode: y += W x  -> 2*ref
+    k_matvec(cu, t->type, w, rows, cols, xq, y, 1); CK(cuStreamSynchronize(cu->st));
+    cu_d2h(got, y, 4 * rows); for (int i = 0; i < rows; i++) got[i] *= 0.5f;
+    snprintf(nm, sizeof nm, "  accumulate mode"); check(nm, got, ref, rows, 1e-4);
+    // bandwidth
+    CUevent e0, e1; cuEventCreate(&e0, 0); cuEventCreate(&e1, 0);
+    float best = 1e9;
+    for (int i = 0; i < 20; i++) {
+        cuEventRecord(e0, cu->st); k_matvec(cu, t->type, w, rows, cols, xq, y, 0); cuEventRecord(e1, cu->st);
+        cuEventSynchronize(e1); float ms; cuEventElapsedTime(&ms, e0, e1); if (ms < best) best = ms;
+    }
+    printf("%-34s %.1f us, %.1f GB/s\n", "  timing", best * 1e3, t->nbytes / (best * 1e-3) / 1e9);
+    cuMemFree(w); cuMemFree(y); free(ref); free(got);
+}
+
+int main(int argc, char **argv) {
+    GGUF g; if (gguf_open(&g, argv[1])) return 2;
+    Qwen3W w; qwen3_bind(&w, &g, 512);
+    const Qwen3Cfg *c = &w.c;
+    Cu cu; cu_init(&cu, slurp(argv[2]));
+    const int D = c->dim, F = c->ffn, HD = c->head_dim, KVD = c->n_kv * HD, QD = c->n_head * HD;
+    srand(1);
+
+    // state: tok=1234, pos=5, step=0, n_prompt=0
+    int st[4] = {1234, 5, 0, 0}; CUdeviceptr state = cu_alloc(16); cu_h2d(state, st, 16);
+
+    // 1. embedding
+    CUdeviceptr embd = cu_upload_tensor(w.embd), x = cu_alloc(4 * D);
+    k_embed(&cu, embd, D / 256, state, x); CK(cuStreamSynchronize(cu.st));
+    float *xr = malloc(4 * D), *xg = malloc(4 * D); ref_embed(w.embd, 1234, xr); cu_d2h(xg, x, 4 * D);
+    check("embed_q4k", xg, xr, D, 1e-6);
+
+    // 2. rmsnorm -> q8
+    const LayerW *L = &w.L[0];
+    CUdeviceptr an = cu_upload_tensor(L->attn_norm); Q8Buf hq = cu_q8_alloc(F);
+    k_rmsnorm_q8(&cu, x, an, D, c->eps, hq); CK(cuStreamSynchronize(cu.st));
+    float *hr = malloc(4 * F), *hg = malloc(4 * F);
+    ref_rmsnorm(xr, (const float *)L->attn_norm->data, hr, D, c->eps); q8_host(hq, D, hg);
+    check("rmsnorm_q8 (vs fp32, q8 error)", hg, hr, D, 1e-2);
+    {   // xs must equal d * sum(q)
+        float *xs = malloc(D / 32 * 4), *xs_ref = malloc(D / 32 * 4);
+        cu_d2h(xs, hq.s, D / 32 * 4);
+        for (int b = 0; b < D / 32; b++) { double s = 0; for (int i = 0; i < 32; i++) s += hg[b * 32 + i]; xs_ref[b] = (float)s; }
+        check("  q8 block sums", xs, xs_ref, D / 32, 1e-5);
+    }
+
+    // 3. matvecs: same dequantized-q8 input on both sides -> only accumulation-order error
+    test_matvec(&cu, "attn_q", L->q, hq, hg);
+    test_matvec(&cu, "attn_k", L->k, hq, hg);
+    test_matvec(&cu, "attn_v", L->v, hq, hg);
+    test_matvec(&cu, "ffn_up", L->up, hq, hg);
+    test_matvec(&cu, "output", w.out, hq, hg);
+    {   // ffn_down (Q6_K, 12288 cols) needs a 12288 input
+        float *a = malloc(4 * F); for (int i = 0; i < F; i++) a[i] = rnd();
+        CUdeviceptr ad = cu_alloc(4 * F); cu_h2d(ad, a, 4 * F);
+        k_q8_act(&cu, 0, ad, 0, F, hq); CK(cuStreamSynchronize(cu.st));
+        q8_host(hq, F, hg);
+        check("q8_act op0 (vs fp32, q8 error)", hg, a, F, 1e-2);
+        test_matvec(&cu, "ffn_down", L->down, hq, hg);
+        // silu * up
+        float *b = malloc(4 * F), *s = malloc(4 * F);
+        for (int i = 0; i < F; i++) { b[i] = rnd(); s[i] = a[i] / (1 + expf(-a[i])) * b[i]; }
+        CUdeviceptr bd = cu_alloc(4 * F); cu_h2d(bd, b, 4 * F);
+        k_q8_act(&cu, 1, ad, bd, F, hq); CK(cuStreamSynchronize(cu.st)); q8_host(hq, F, hg);
+        check("q8_act op1 silu*up (q8 error)", hg, s, F, 1e-2);
+    }
+
+    // 4. qk norm + rope at pos 5, k/v into fp16 caches
+    const int CTX = 512;
+    double base = c->rope_base;
+    float *rope = malloc(sizeof(float) * 2 * CTX * (HD / 2));
+    for (int p = 0; p < CTX; p++) for (int i = 0; i < HD / 2; i++) {
+        double th = p * pow(base, -2.0 * i / HD);
+        rope[(p * (HD / 2) + i) * 2] = (float)cos(th); rope[(p * (HD / 2) + i) * 2 + 1] = (float)sin(th);
+    }
+    CUdeviceptr roped = cu_alloc(sizeof(float) * 2 * CTX * (HD / 2)); cu_h2d(roped, rope, sizeof(float) * 2 * CTX * (HD / 2));
+    float *q = malloc(4 * QD), *k = malloc(4 * KVD), *v = malloc(4 * KVD);
+    for (int i = 0; i < QD; i++) q[i] = rnd();
+    for (int i = 0; i < KVD; i++) { k[i] = rnd(); v[i] = rnd(); }
+    CUdeviceptr qd = cu_alloc(4 * QD), kd = cu_alloc(4 * KVD), vd = cu_alloc(4 * KVD);
+    cu_h2d(qd, q, 4 * QD); cu_h2d(kd, k, 4 * KVD); cu_h2d(vd, v, 4 * KVD);
+    CUdeviceptr qn = cu_upload_tensor(L->q_norm), kn = cu_upload_tensor(L->k_norm);
+    CUdeviceptr kc = cu_alloc((size_t)2 * CTX * KVD), vc = cu_alloc((size_t)2 * CTX * KVD);
+    // random history for positions 0..4
+    uint16_t *kh = malloc(2 * CTX * KVD), *vh = malloc(2 * CTX * KVD);
+    for (int i = 0; i < 5 * KVD; i++) { kh[i] = f32_to_fp16(rnd()); vh[i] = f32_to_fp16(rnd()); }
+    cu_h2d(kc, kh, 2 * 5 * KVD); cu_h2d(vc, vh, 2 * 5 * KVD);
+    k_qk_norm_rope(&cu, qd, kd, vd, qn, kn, roped, state, kc, vc, c->eps, c->n_head, c->n_kv);
+    CK(cuStreamSynchronize(cu.st));
+    for (int h = 0; h < c->n_head; h++) { ref_rmsnorm(q + h * HD, (const float *)L->q_norm->data, q + h * HD, HD, c->eps); ref_rope_neox(q + h * HD, HD, 5, base); }
+    for (int h = 0; h < c->n_kv; h++) { ref_rmsnorm(k + h * HD, (const float *)L->k_norm->data, k + h * HD, HD, c->eps); ref_rope_neox(k + h * HD, HD, 5, base); }
+    float *qg = malloc(4 * QD); cu_d2h(qg, qd, 4 * QD);
+    check("qk_norm_rope q", qg, q, QD, 1e-5);
+    cu_d2h(kh, kc, 2 * 6 * KVD); cu_d2h(vh, vc, 2 * 6 * KVD);
+    float *kg = malloc(4 * KVD), *vg = malloc(4 * KVD);
+    for (int i = 0; i < KVD; i++) { kg[i] = fp16_to_f32(kh[5 * KVD + i]); vg[i] = fp16_to_f32(vh[5 * KVD + i]); }
+    check("qk_norm_rope k -> fp16 cache", kg, k, KVD, 1e-3);
+    check("v -> fp16 cache", vg, v, KVD, 1e-3);
+
+    // 5. attention over positions 0..5 (uses the fp16 cache contents as ground truth)
+    CUdeviceptr att = cu_alloc(4 * QD);
+    float scale = 1.0f / sqrtf((float)HD);
+    k_attn(&cu, qd, kc, vc, state, att, c->n_head, c->n_kv, scale); CK(cuStreamSynchronize(cu.st));
+    float *ar = calloc(QD, 4), *ag = malloc(4 * QD); cu_d2h(ag, att, 4 * QD);
+    for (int h = 0; h < c->n_head; h++) {
+        int kvh = h / (c->n_head / c->n_kv); double s[6], mx = -1e30, den = 0;
+        for (int t = 0; t < 6; t++) {
+            double d = 0; for (int i = 0; i < HD; i++) d += qg[h * HD + i] * fp16_to_f32(kh[t * KVD + kvh * HD + i]);
+            s[t] = d * scale; if (s[t] > mx) mx = s[t];
+        }
+        for (int t = 0; t < 6; t++) { s[t] = exp(s[t] - mx); den += s[t]; }
+        for (int t = 0; t < 6; t++) for (int i = 0; i < HD; i++) ar[h * HD + i] += (float)(s[t] / den * fp16_to_f32(vh[t * KVD + kvh * HD + i]));
+    }
+    check("attn_decode (6 positions)", ag, ar, QD, 1e-4);
+
+    // 6. argmax_step: logits with a known max; prompt forcing
+    int V = c->vocab; float *lg = malloc(4 * V); for (int i = 0; i < V; i++) lg[i] = rnd();
+    lg[98765] = 5.0f; lg[123] = 5.0f; // tie -> lowest index 123
+    CUdeviceptr lgd = cu_alloc(4 * V); cu_h2d(lgd, lg, 4 * V);
+    CUdeviceptr hist = cu_alloc(4 * CTX), prompt = cu_alloc(4 * CTX);
+    int pr[8] = {0, 0, 0, 0, 0, 0, 0, 4242};
+    cu_h2d(prompt, pr, sizeof pr);
+    int st2[4] = {0, 5, 0, 8}; cu_h2d(state, st2, 16);  // pos 5 -> 6 < 8: forced prompt[6]=0
+    k_argmax_step(&cu, lgd, V, state, prompt, hist); CK(cuStreamSynchronize(cu.st));
+    int sg[4], hg6; cu_d2h(sg, state, 16); cu_d2h(&hg6, hist + 4 * 6, 4);
+    int ok = hg6 == 123 && sg[1] == 6 && sg[0] == 0;
+    k_argmax_step(&cu, lgd, V, state, prompt, hist); CK(cuStreamSynchronize(cu.st));
+    cu_d2h(sg, state, 16); ok = ok && sg[1] == 7 && sg[0] == 4242;          // pos 7 < 8: forced prompt[7]
+    k_argmax_step(&cu, lgd, V, state, prompt, hist); CK(cuStreamSynchronize(cu.st));
+    cu_d2h(sg, state, 16); ok = ok && sg[1] == 8 && sg[0] == 123;           // free-running
+    printf("%-34s %s\n", "argmax_step (ties, forcing)", ok ? "ok" : "FAIL"); if (!ok) fails++;
+
+    printf("%s: %d failure(s)\n", fails ? "FAILED" : "ALL KERNELS OK", fails);
+    return fails != 0;
+}
