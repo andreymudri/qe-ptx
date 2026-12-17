@@ -1,11 +1,9 @@
-B=2 --exact: all-64-identical 2/2 -> ok
-B=2 default: all-64-identical 2/2, first divergences [] (info)
-B=4 --exact: all-64-identical 4/4 -> ok
-B=4 default: all-64-identical 4/4, first divergences [] (info)
-B=8 --exact: all-64-identical 8/8 -> ok
-B=8 default: all-64-identical 6/8, first divergences [15, 63] (info)
-B=16 --exact: all-64-identical 16/16 -> ok
-B=16 default: all-64-identical 9/16, first divergences [7, 9, 15, 15, 15, 16, 59] (info)
-B=32 --exact: all-64-identical 32/32 -> ok
-B=32 default: all-64-identical 15/32, first divergences [6, 7, 8, 9, 15, 15, 16, 19, 29, 29, 40, 43, 43, 49, 51, 57, 59] (info)
+B=2: all-64-identical 2/2 -> ok
+B=3: all-64-identical 3/3 -> ok
+B=4: all-64-identical 4/4 -> ok
+B=8: all-64-identical 8/8 -> ok
+B=16: all-64-identical 16/16 -> ok
+B=24: all-64-identical 24/24 -> ok
+B=32: all-64-identical 32/32 -> ok
+B=64: all-64-identical 64/64 -> ok
 batch test: PASS
