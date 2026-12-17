@@ -404,8 +404,8 @@ EXIT:
 	ret;
 }
 
-// ffn_gu_q4k: fused gate/up matvec + silu * up + q8 quantization, 8 warps x 4 rows (see gen_gu)
-.visible .entry ffn_gu_q4k(
+// ffn_gu_q4k_w8: fused gate/up matvec + silu * up + q8 quantization, 8 warps x 4 rows (see gen_gu)
+.visible .entry ffn_gu_q4k_w8(
 	.param .u64 p_wg, .param .u64 p_wu, .param .u64 p_xq, .param .u64 p_xd, .param .u64 p_xs,
 	.param .u64 p_oq, .param .u64 p_od, .param .u64 p_os, .param .u32 p_nb)
 {

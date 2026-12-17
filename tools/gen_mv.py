@@ -440,7 +440,7 @@ def epilogue(nt, R, yaddr_reg):
 
 
 def gen_gu(W):
-    """ffn_gu_q4k: h = silu(gate.x) * (up.x), quantized to q8 blocks of 32, in one kernel (single token).
+    """ffn_gu_q4k_w<W>: h = silu(gate.x) * (up.x), quantized to q8 blocks of 32, in one kernel (single token).
 
     A CTA of W warps owns 32 consecutive rows; each warp computes 32/W rows, one after another. For each row
     the warp runs the matvec_q4k_nt1 inner loop with R = 2 where row 0 is the gate row and row 1 the up row
@@ -448,12 +448,13 @@ def gen_gu(W):
     q8_act's silu * up sequence; after a barrier warp 0 quantizes the 32 values exactly like q8_act.
     Params: (wg, wu, xq, xd, xs, oq, od, os, nb). Grid: rows/32 CTAs of 32*W threads.
     """
+    assert W in (1, 2, 4, 8, 16, 32), W
     P = 32 // W
     body = gen_q4k(1, 2)
     lane = body[body.index("\tshr.u32 %r9, %r6, 3;"):body.index("\tmul.lo.u32 %r15, %r8, %r2;")]
     loop = body[body.index("LOOP:\n"):body.index("REDUCE:\n")]
-    s = f"""// ffn_gu_q4k: fused gate/up matvec + silu * up + q8 quantization, {W} warps x {P} rows (see gen_gu)
-.visible .entry ffn_gu_q4k(
+    s = f"""// ffn_gu_q4k_w{W}: fused gate/up matvec + silu * up + q8 quantization, {W} warps x {P} rows (see gen_gu)
+.visible .entry ffn_gu_q4k_w{W}(
 	.param .u64 p_wg, .param .u64 p_wu, .param .u64 p_xq, .param .u64 p_xd, .param .u64 p_xs,
 	.param .u64 p_oq, .param .u64 p_od, .param .u64 p_os, .param .u32 p_nb)
 {{

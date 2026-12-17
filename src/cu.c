@@ -18,6 +18,9 @@ void cu_check(CUresult r, const char *what, const char *file, int line) {
 // legacy-stream copies (which may return before the DMA lands) would race with kernels.
 static CUstream cu_stream;
 
+#ifndef QE_GU_WARPS
+#define QE_GU_WARPS 8   // ffn_gu CTA warps: tools/gen_mv.py GU_WARPS, encoded in the kernel name
+#endif
 void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
     CK(cuInit(0)); CUdevice dev; CK(cuDeviceGet(&dev, 0));
     CK(cuCtxCreate(&cu->ctx, NULL, 0, dev));
@@ -51,7 +54,9 @@ void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
         snprintf(n, sizeof n, "matvec_q4k_nt%d", 1 << i); CK(cuModuleGetFunction(&cu->mvn[0][i], cu->mod_mv, n));
         snprintf(n, sizeof n, "matvec_q6k_nt%d", 1 << i); CK(cuModuleGetFunction(&cu->mvn[1][i], cu->mod_mv, n));
     }
-    CK(cuModuleGetFunction(&cu->ffn_gu, cu->mod_mv, "ffn_gu_q4k"));
+    {   // the warp count is in the kernel name, so a launcher/generator mismatch fails here instead of corrupting smem
+        char n[32]; snprintf(n, sizeof n, "ffn_gu_q4k_w%d", QE_GU_WARPS); CK(cuModuleGetFunction(&cu->ffn_gu, cu->mod_mv, n));
+    }
     CK(cuModuleGetFunction(&cu->mv3[0], cu->mod_mv, "matvec3_444"));
     CK(cuModuleGetFunction(&cu->mv3[1], cu->mod_mv, "matvec3_446"));
     cu->ws_bytes = (size_t)4 << 20;    // split-K partials: split * ntok * rows floats; max over the model's shapes = 4 MiB
@@ -99,9 +104,6 @@ void k_matvec(Cu *cu, int type, CUdeviceptr w, int rows, int cols, Q8Buf x, CUde
     else if (type == GT_Q6_K) L(mv_q6k, (rows + 3) / 4, 1, 128, &w, &x.q, &x.d, &x.s, &y, &r, &nb, &a);
     else { fprintf(stderr, "k_matvec: type %d\n", type); exit(1); }
 }
-#ifndef QE_GU_WARPS
-#define QE_GU_WARPS 8
-#endif
 void k_ffn_gu(Cu *cu, CUdeviceptr wg, CUdeviceptr wu, int rows, int cols, Q8Buf x, Q8Buf o) {
     unsigned nb = cols / 256;
     L(ffn_gu, rows / 32, 1, 32 * QE_GU_WARPS, &wg, &wu, &x.q, &x.d, &x.s, &o.q, &o.d, &o.s, &nb);

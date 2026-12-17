@@ -39,6 +39,7 @@ test: qe build/test_tokenizer build/test_kernels build/test_gemm ptxcheck
 	python3 -I tests/tok_cases.py | build/test_tokenizer $(MODEL)
 	build/test_kernels $(MODEL) src/kernels.ptx src/kernels_mma.ptx src/kernels_mv.ptx
 	build/test_gemm $(MODEL) src/kernels.ptx src/kernels_mma.ptx src/kernels_mv.ptx
+	python3 -I tests/test_fused.py
 	python3 -I tests/test_engine.py
 
 test-ref: build/test_ref
