@@ -12,6 +12,8 @@ typedef struct {
     CUstream st;
     CUmodule mod, mod_mma, mod_mv;
     CUfunction repack_q6k, embed_q4k, rmsnorm_q8, q8_act, mv_q4k, mv_q6k, qk_norm_rope, attn_decode, argmax_step;
+    CUfunction qk_norm_rope_kv8, attn_decode_kv8;   // int8 KV cache variants (tools/gen_kv8.py)
+    int kv8;                 // 1: the KV cache is int8 rows of n_kv*136 bytes (see tools/gen_kv8.py), 0: f16
     CUfunction gemm[2][4];   // [0]=Q4_K [1]=Q6_K ; tiles of 8,16,32,64 tokens
     CUfunction splitk_reduce;
     CUfunction ffn_gu;       // fused gate/up matvec + silu*up + q8 (single token, Q4_K gate and up)

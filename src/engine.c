@@ -229,7 +229,8 @@ int engine_ctx(Engine *e, int ctx) {
     }
     e->ctx = ctx;
     for (int l = 0; l < c->n_layer; l++) {   // no zeroing: attention reads only written slots
-        CK(cuMemAlloc(&e->kc[l], (size_t)2 * bmax * ctx * KVD)); CK(cuMemAlloc(&e->vc[l], (size_t)2 * bmax * ctx * KVD));
+        size_t kvb = e->cu.kv8 ? (size_t)bmax * ctx * (KVD + KVD / 16) : (size_t)2 * bmax * ctx * KVD;   // int8 + f16 per 32, or f16
+        CK(cuMemAlloc(&e->kc[l], kvb)); CK(cuMemAlloc(&e->vc[l], kvb));
     }
     // exact RoPE table, double precision on the host
     float *rope = malloc(sizeof(float) * 2 * ctx * (HD / 2));

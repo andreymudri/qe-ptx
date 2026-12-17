@@ -150,8 +150,12 @@ cd proofs && lake build                       # Lean 4 theorems
   matvec), and it is latency-bound at 10–19% of int8 peak (2 CTAs per SM; capping registers spills, larger
   split-K is slower). A GEMM with 16-row warp tiles and fewer barriers is the next batched step.
 - Batched mode prefills in lock-step (one prompt token per step); single-stream prefill is exact and chunked.
-- The attention kernel keeps all scores in shared memory: ctx ≤ 4096. The KV cache is f16, so B = 64 with
-  256-token generations does not fit in 8 GiB (2.87 GB of KV); an int8 KV cache would halve it.
+- The attention kernel keeps all scores in shared memory: ctx ≤ 4096. The default KV cache is f16 (like
+  llama.cpp), so B = 64 with 256-token generations does not fit in 8 GiB (2.87 GB of KV). `--kv8` stores K/V as
+  int8 with an f16 scale per 32 dims (47% less KV memory): B = 64 then runs at 672.5 tok/s aggregate, the best
+  batched number, and B = 32 needs 5,278 instead of 5,854 MiB. It costs ~1% speed (attention is not limited by
+  KV bytes at these lengths) and changes attention numerics slightly: against llama.cpp's greedy ids it
+  diverges at tokens 47 / 37 / 64 (f16: 47 / 37 / 56); `tests/test_engine.py --kv8` runs in `make test`.
 - The tok/J rows of the main table are at stock clocks (200 W cap); see the energy section for locked clocks.
 - Batched GEMMs reach 10–15% of int8 peak. There is no profiler on this machine (ncu/nsys are absent), so the
   remaining limit was found by ablation only.

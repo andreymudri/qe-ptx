@@ -41,6 +41,7 @@ test: qe build/test_tokenizer build/test_kernels build/test_gemm ptxcheck
 	build/test_gemm $(MODEL) src/kernels.ptx src/kernels_mma.ptx src/kernels_mv.ptx
 	python3 -I tests/test_fused.py
 	python3 -I tests/test_engine.py
+	python3 -I tests/test_engine.py --kv8
 
 test-ref: build/test_ref
 	python3 -I tests/ref_case.py 0 | nice -n 19 build/test_ref $(MODEL) 32 8

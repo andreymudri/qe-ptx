@@ -168,6 +168,52 @@ int main(int argc, char **argv) {
     }
     check("attn_decode (6 positions)", ag, ar, QD, 1e-4);
 
+    // 5b. int8 KV cache (--kv8): rows of KVD int8 + KVD/32 f16 scales. Position 5 is written by qk_norm_rope_kv8
+    // from the raw k/v still in kd/vd; positions 0..4 by a host quantizer from the same f16 history as above.
+    {
+        const size_t RB = KVD + KVD / 16;
+        CUdeviceptr kc8 = cu_alloc(RB * CTX), vc8 = cu_alloc(RB * CTX);
+        uint8_t *row = malloc(RB);
+        for (int t = 0; t < 5; t++) for (int w = 0; w < 2; w++) {
+            const uint16_t *src = (w ? vh : kh) + (size_t)t * KVD;
+            for (int blk = 0; blk < KVD / 32; blk++) {
+                float amax = 0; for (int i = 0; i < 32; i++) amax = fmaxf(amax, fabsf(fp16_to_f32(src[blk * 32 + i])));
+                uint16_t dh = f32_to_fp16(amax / 127.0f); float dq = fp16_to_f32(dh), inv = dq > 0 ? 1.0f / dq : 0;
+                for (int i = 0; i < 32; i++) { int qi = (int)rintf(fp16_to_f32(src[blk * 32 + i]) * inv); qi = qi > 127 ? 127 : qi < -127 ? -127 : qi; row[blk * 32 + i] = (uint8_t)(int8_t)qi; }
+                memcpy(row + KVD + 2 * blk, &dh, 2);
+            }
+            cu_h2d((w ? vc8 : kc8) + (CUdeviceptr)(t * RB), row, RB);
+        }
+        cu.kv8 = 1;
+        CUdeviceptr qd2 = cu_alloc(4 * QD); float *qraw = malloc(4 * QD);
+        for (int i = 0; i < QD; i++) qraw[i] = rnd();
+        cu_h2d(qd2, qraw, 4 * QD);
+        k_qk_norm_rope(&cu, 1, CTX, qd2, kd, vd, qn, kn, roped, state, kc8, vc8, c->eps, c->n_head, c->n_kv);
+        CK(cuStreamSynchronize(cu.st));
+        // a correct int8 quantizer leaves every element within half a step of its block's scale (f16 rounding of
+        // the scale and the f32 rope differences add a little: allow 0.5 step + 1e-3 of the block amax)
+        for (int w = 0; w < 2; w++) {
+            const float *ref = w ? v : k; double worst = 0;
+            cu_d2h(row, (w ? vc8 : kc8) + (CUdeviceptr)(5 * RB), RB);
+            for (int blk = 0; blk < KVD / 32; blk++) {
+                uint16_t dh; memcpy(&dh, row + KVD + 2 * blk, 2); float d = fp16_to_f32(dh), amax = 0;
+                for (int i = 0; i < 32; i++) amax = fmaxf(amax, fabsf(ref[blk * 32 + i]));
+                for (int i = 0; i < 32; i++) {
+                    double err = fabs((int8_t)row[blk * 32 + i] * d - ref[blk * 32 + i]) / (0.5 * d + 1e-3 * amax + 1e-30);
+                    if (err > worst) worst = err;
+                }
+            }
+            int ok = worst <= 1.0;
+            printf("%-34s worst error %.3f of a half step %s\n", w ? "qk_norm_rope_kv8 v -> int8 cache" : "qk_norm_rope_kv8 k -> int8 cache", worst, ok ? "ok" : "FAIL");
+            if (!ok) fails++;
+        }
+        k_attn(&cu, 1, CTX, qd, kc8, vc8, state, att, c->n_head, c->n_kv, scale, NULL); CK(cuStreamSynchronize(cu.st));
+        cu_d2h(ag, att, 4 * QD);
+        check("attn_decode_kv8 (6 positions)", ag, ar, QD, 2e-2);
+        cu.kv8 = 0;
+        free(row); free(qraw);
+    }
+
     // 6. argmax_step: logits with a known max; prompt forcing
     int V = c->vocab; float *lg = malloc(4 * V); for (int i = 0; i < V; i++) lg[i] = rnd();
     lg[98765] = 5.0f; lg[123] = 5.0f; // tie -> lowest index 123
