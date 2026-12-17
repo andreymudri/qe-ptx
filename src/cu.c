@@ -55,6 +55,7 @@ void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
             char n[32]; snprintf(n, sizeof n, "ordmv_q%dk_t%d", k ? 6 : 4, 1 << i); CK(cuModuleGetFunction(&cu->ordmv[k][i], cu->mod_mv, n));
             if (!k) { snprintf(n, sizeof n, "ordmv_mix_t%d", 1 << i); CK(cuModuleGetFunction(&cu->ordmv_mix[i], cu->mod_mv, n)); }
             if (!k) { snprintf(n, sizeof n, "ordmv_gu_t%d", 1 << i); CK(cuModuleGetFunction(&cu->ordmv_gu[i], cu->mod_mv, n)); }
+            if (!k && !i) CK(cuModuleGetFunction(&cu->ordmv_mixn, cu->mod_mv, "ordmv_mixn_t1"));
         }
     }
     cu->ws_bytes = (size_t)4 << 20;    // split-K partials: split * ntok * rows floats; max over the model's shapes = 4 MiB
@@ -164,21 +165,21 @@ void k_matvec_nt(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, 
         t0 += T;
     }
 }
-// n <= 3 Q4_K / Q6_K matvecs (acc = 0) on rmsnorm_q8(x, nw, eps) in one launch (ordmv_mix; every CTA normalizes x itself,
-// bit-identical to k_rmsnorm_q8): segment
-// g's CTAs follow g-1's, each with its own split (split_for), workspace third and counters, so every y equals
-// k_matvec_nt's bit for bit.
-void k_matvec_multi(Cu *cu, int n, int ntok, int cols, CUdeviceptr x, CUdeviceptr nw, float eps, const int *type, const CUdeviceptr *w,
-                    const int *rows, const CUdeviceptr *y) {
-    if (cols > 4096) { fprintf(stderr, "k_matvec_multi: cols > 4096\n"); exit(1); }
+// n <= 3 Q4_K / Q6_K matvecs (acc = 0) on the same x in one launch (ordmv_mix): segment g's CTAs follow g-1's, each with
+// its own split (split_for), workspace third and counters, so every y equals k_matvec_nt's bit for bit. With xf != 0
+// (ntok = 1, cols <= 4096) x is rmsnorm_q8(xf, nw, eps), computed by every CTA (ordmv_mixn, bit-identical to k_rmsnorm_q8).
+static void multi(Cu *cu, int n, int ntok, int cols, Q8Buf x, CUdeviceptr xf, CUdeviceptr nw, float eps, const int *type,
+                  const CUdeviceptr *w, const int *rows, const CUdeviceptr *y) {
+    if (xf && (ntok != 1 || cols > 4096)) { fprintf(stderr, "k_matvec_multi_norm: ntok 1, cols <= 4096\n"); exit(1); }
     unsigned nb = cols / 256, a = 0, ctas = 0;
     for (int g = 0; g < n; g++) if (type[g] != GT_Q4_K && type[g] != GT_Q6_K) { fprintf(stderr, "k_matvec_multi: bad type\n"); exit(1); }
     const int np = 9;   // parameters per segment
     struct { CUdeviceptr w, y, ws, cnt; unsigned rows, kc, ny, nrb, ty; } sg[3];
     for (int t0 = 0; t0 < ntok;) {
         int T = ntok - t0 >= 4 ? 4 : ntok - t0 >= 2 ? 2 : 1, i = T == 4 ? 2 : T == 2 ? 1 : 0;
-        CUdeviceptr xt = x + (size_t)t0 * cols * 4;
-        void *args[5 + 9 * 3] = {&xt, &nw, &eps, &nb, &a};
+        Q8Buf xt = q8_at(x, cols, t0);
+        void *args[5 + 9 * 3] = {&xt.q, &xt.d, &xt.s, &nb, &a};
+        if (xf) { args[0] = &xf; args[1] = &nw; args[2] = &eps; }
         ctas = 0;
         for (int g = 0; g < 3; g++) {
             int split = g < n ? split_for(rows[g], nb) : 1;
@@ -194,9 +195,17 @@ void k_matvec_multi(Cu *cu, int n, int ntok, int cols, CUdeviceptr x, CUdevicept
             p[0] = &sg[g].w; p[1] = &sg[g].y; p[2] = &sg[g].ws; p[3] = &sg[g].cnt; p[4] = &sg[g].rows; p[5] = &sg[g].kc; p[6] = &sg[g].ny; p[7] = &sg[g].nrb;
             p[8] = &sg[g].ty;
         }
-        CK(cuLaunchKernel(cu->ordmv_mix[i], ctas, 1, 1, 128, 1, 1, 0, cu->st, args, NULL));
+        CK(cuLaunchKernel(xf ? cu->ordmv_mixn : cu->ordmv_mix[i], ctas, 1, 1, 128, 1, 1, 0, cu->st, args, NULL));
         t0 += T;
     }
+}
+void k_matvec_multi(Cu *cu, int n, int ntok, int cols, Q8Buf x, const int *type, const CUdeviceptr *w, const int *rows, const CUdeviceptr *y) {
+    multi(cu, n, ntok, cols, x, 0, 0, 0, type, w, rows, y);
+}
+void k_matvec_multi_norm(Cu *cu, int n, int cols, CUdeviceptr x, CUdeviceptr nw, float eps, const int *type, const CUdeviceptr *w,
+                         const int *rows, const CUdeviceptr *y) {
+    Q8Buf none = {0, 0, 0};
+    multi(cu, n, 1, cols, none, x, nw, eps, type, w, rows, y);
 }
 // h = q8(silu(Wg x) * (Wu x)) for ntok tokens (ordmv_gu); bit-identical to two k_matvec_nt + k_q8_act op 1
 void k_ffn_gu(Cu *cu, int ntok, CUdeviceptr wg, CUdeviceptr wu, int F, int D, Q8Buf x, Q8Buf h) {

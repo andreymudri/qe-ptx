@@ -225,10 +225,12 @@ def body(L, hlen, tag):
     return [l.replace("LOOP", "LOOP" + tag) for l in out]
 
 
-def gen_mix(T):
-    """ordmv_mix: MSEG matrices on rmsnorm_q8(x) (head norm) in one launch (head(multi=True)), with p_ty<g> (0 Q4_K,
-    1 Q6_K) per segment selecting the Q4_K or the Q6_K loop: q, k and v of a layer whatever v's type"""
-    L = head("ordmv_mix", T, Q4_REGS + Q6_REGS, multi=True, typed=True, norm=True)
+def gen_mix(T, norm=False):
+    """ordmv_mix: MSEG matrices on the same q8 x in one launch (head(multi=True)), with p_ty<g> (0 Q4_K, 1 Q6_K) per
+    segment selecting the Q4_K or the Q6_K loop: q, k and v of a layer whatever v's type. ordmv_mixn (T = 1 only):
+    the same on rmsnorm_q8(x, nw, eps), every CTA normalizing x itself (head norm); for T > 1 the per-token prologue
+    cost more than one rmsnorm_q8 launch and ~25 KB of code per token."""
+    L = head("ordmv_mixn" if norm else "ordmv_mix", T, Q4_REGS + Q6_REGS, multi=True, typed=True, norm=norm)
     L += ["\tsetp.ne.u32 %pq6, %ty, 0;", "\t@%pq6 bra Q6B;"]
     L += body(gen_q4k(T), len(head("x", T, Q4_REGS)), "4")
     L += ["Q6B:"] + body(gen_q6k(T), len(head("x", T, Q6_REGS)), "6")
@@ -448,6 +450,7 @@ def main():
            ".version 8.0", ".target sm_75", ".address_size 64", REPACK] + gen_repack_q6k()
     for T in (1, 2, 4):
         out += gen_q4k(T) + gen_q6k(T) + gen_mix(T) + gen_gu(T)
+    out += gen_mix(1, norm=True)
     open(OUT, "w").write("\n".join(out) + "\n")
 
 

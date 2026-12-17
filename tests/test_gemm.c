@@ -91,7 +91,8 @@ static CUdeviceptr x_random(int ntok, int n, Q8Buf *q, CUdeviceptr *nw) {
     k_rmsnorm_q8(&g_cu, ntok, xd, *nw, n, g_eps, *q);
     return xd;
 }
-// k_matvec_multi (rmsnorm + n matrices, one launch) vs k_rmsnorm_q8 + separate k_matvec_nt calls: bit for bit
+// k_matvec_multi (n matrices, one launch; at ntok = 1 also k_matvec_multi_norm, rmsnorm inside the launch) vs
+// k_rmsnorm_q8 + separate k_matvec_nt calls: bit for bit
 static void run_multi(Cu *cu, int n, const GTensor *const *t, int ntok) {
     int cols = (int)t[0]->dims[0], ok = 1, rows[3], ty[3]; CUdeviceptr w[3], y0[3], y1[3], nw; Q8Buf q;
     CUdeviceptr xd = x_random(ntok, cols, &q, &nw);
@@ -100,15 +101,21 @@ static void run_multi(Cu *cu, int n, const GTensor *const *t, int ntok) {
         y0[g] = cu_alloc(4 * (size_t)ntok * rows[g]); y1[g] = cu_alloc(4 * (size_t)ntok * rows[g]);
         k_matvec_nt(cu, t[g]->type, w[g], rows[g], cols, ntok, q, y0[g], 0);
     }
-    k_matvec_multi(cu, n, ntok, cols, xd, nw, g_eps, ty, w, rows, y1);
-    CK(cuStreamSynchronize(cu->st));
-    for (int g = 0; g < n; g++) {
-        size_t m = 4 * (size_t)ntok * rows[g]; float *a = malloc(m), *b = malloc(m);
-        cu_d2h(a, y0[g], m); cu_d2h(b, y1[g], m); ok &= !memcmp(a, b, m); free(a); free(b);
-        cuMemFree(w[g]); cuMemFree(y0[g]); cuMemFree(y1[g]);
+    for (int norm = 0; norm <= (ntok == 1); norm++) {
+        for (int g = 0; g < n; g++) CK(cuMemsetD8(y1[g], 0xA5, 4 * (size_t)ntok * rows[g]));
+        if (norm) k_matvec_multi_norm(cu, n, cols, xd, nw, g_eps, ty, w, rows, y1);
+        else k_matvec_multi(cu, n, ntok, cols, q, ty, w, rows, y1);
+        CK(cuStreamSynchronize(cu->st));
+        int okn = 1;
+        for (int g = 0; g < n; g++) {
+            size_t m = 4 * (size_t)ntok * rows[g]; float *a = malloc(m), *b = malloc(m);
+            cu_d2h(a, y0[g], m); cu_d2h(b, y1[g], m); okn &= !memcmp(a, b, m); free(a); free(b);
+        }
+        printf("matvec_multi%s n=%d B=%d types %d/%d/%d bit-identical to rmsnorm_q8 + %d matvecs: %s\n", norm ? " (rmsnorm inside)" : "",
+               n, ntok, t[0]->type, t[1]->type, n > 2 ? t[2]->type : 0, n, okn ? "yes ok" : "NO FAIL");
+        ok &= okn;
     }
-    printf("matvec_multi (fused rmsnorm) n=%d B=%d types %d/%d/%d bit-identical to rmsnorm_q8 + %d matvecs: %s\n",
-           n, ntok, t[0]->type, t[1]->type, n > 2 ? t[2]->type : 0, n, ok ? "yes ok" : "NO FAIL");
+    for (int g = 0; g < n; g++) { cuMemFree(w[g]); cuMemFree(y0[g]); cuMemFree(y1[g]); }
     fails += !ok;
     cuMemFree(xd); cuMemFree(nw); cuMemFree(q.q); cuMemFree(q.d); cuMemFree(q.s);
 }
