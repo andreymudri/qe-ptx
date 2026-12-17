@@ -1,5 +1,7 @@
 // qe: qwen3 inference with hand-written PTX kernels.
-//   qe [-m model.gguf] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8]
+//   qe [-m model.gguf] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8] [--exact]
+// --exact: batched decode uses the multi-token matvec for every matrix, so each sequence's tokens equal its single-stream
+//          tokens (the default int8 GEMM sums floats in another order and can flip near-tie argmaxes; ~2.6x slower at B=32)
 // --kv8: int8 KV cache (per-32 f16 scales, ~47% less KV memory; attention numerics differ slightly from f16)
 // With --batch B, sequence s uses prompt s % (number of -p) and all B run in lock-step.
 #include "engine.h"
@@ -31,7 +33,7 @@ static char *chat(const char *p, int raw) {
 
 int main(int argc, char **argv) {
     const char *model = DEFAULT_MODEL, *prompts[64]; int nprompts = 0;
-    int n = 256, ctx = 0, raw = 0, bench = 0, ids = 0, json = 0, batch = 1, kv8 = 0;
+    int n = 256, ctx = 0, raw = 0, bench = 0, ids = 0, json = 0, batch = 1, kv8 = 0, exact = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-m") && i + 1 < argc) model = argv[++i];
         else if (!strcmp(argv[i], "-p") && i + 1 < argc && nprompts < 64) prompts[nprompts++] = argv[++i];
@@ -43,8 +45,9 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--ids")) ids = 1;
         else if (!strcmp(argv[i], "--json")) json = 1;
         else if (!strcmp(argv[i], "--kv8")) kv8 = 1;
+        else if (!strcmp(argv[i], "--exact")) exact = 1;
         else {
-            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8] [--exact]\n", argv[0]);
             return 2;
         }
     }
@@ -53,7 +56,7 @@ int main(int argc, char **argv) {
     // KV slots per sequence: --ctx, else exactly what the request needs (longest prompt + n), set after tokenizing
     Engine e;
     if (engine_load(&e, model, 0, batch)) return 1;
-    e.cu.kv8 = kv8;   // before engine_ctx allocates the KV cache and captures the graphs
+    e.cu.kv8 = kv8; e.strict = exact;   // before engine_ctx allocates the KV cache and captures the graphs
     const int cap = 4096;
     size_t fr, tot;
     if (batch == 1 && nprompts == 1) {

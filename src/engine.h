@@ -29,6 +29,7 @@ typedef struct {
     CUdeviceptr pstate;                    // [64][4] prefill rows
     CUgraphExec step[QE_NGRAPH], pre[10];  // pre: prefill graphs for 2, 4, 8, 16, ..., 64 positions
     int exact;                             // capturing a prefill graph: multi-token matvec for every B
+    int strict;                            // --exact: multi-token matvec for every B in decode too (token-identical batching)
     double load_s;
     double first_token_unix;   // CLOCK_REALTIME when the first generated token was ready (engine_generate)
     size_t weight_bytes;

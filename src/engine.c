@@ -73,11 +73,12 @@ static void *embd_fill(void *a) {
 }
 
 // y[B][rows] (+)= W x. Multi-token matvec (bit-identical per row to matvec_q4k/q6k in kernels.ptx; B = 1: 1 row per
-// warp, R = 2 and 4-block unrolled loads measured no faster) for B < 8, for Q6_K at B = 8, and for any B when
-// capturing prefill; otherwise the int8 tensor-core GEMM (same products, float sums in another order). Q4_K at
-// B = 8: GEMM 107 vs matvec 158 us for ffn_up, +14% aggregate; test_batch still finds the same 64 tokens.
+// warp, R = 2 and 4-block unrolled loads measured no faster) for B < 8, for Q6_K at B = 8, when capturing prefill and
+// with --exact; otherwise the int8 tensor-core GEMM: same products, float sums in another order, so near-tie argmaxes
+// can flip and a sequence can leave its single-stream tokens (32 prompts x 64 tokens: 15/32 identical at B = 32).
+// Q4_K at B = 8: GEMM 95 vs matvec 158 us for ffn_up.
 static void mm(Engine *e, int B, int type, CUdeviceptr w, int rows, int cols, CUdeviceptr y, int acc) {
-    if (B < 8 || (B == 8 && type != GT_Q4_K) || e->exact) k_matvec_nt(&e->cu, type, w, rows, cols, B, e->hq, y, acc);
+    if (B < 8 || (B == 8 && type != GT_Q4_K) || e->exact || e->strict) k_matvec_nt(&e->cu, type, w, rows, cols, B, e->hq, y, acc);
     else k_gemm(&e->cu, type, w, rows, cols, B, e->hq, y, acc);
 }
 

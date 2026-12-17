@@ -120,18 +120,27 @@ Changing the model would move W and P; the proofs are about this model's weights
   (377–395 GB/s on large matrices). After that come fused qk-norm + RoPE + KV write, attention, and an
   on-GPU argmax that updates the sequence state. One step is a CUDA graph with no host round trip.
 - Batched: `mma.sync.m8n8k16` s8×u8 GEMMs on the quantized blocks. Activations are staged in shared
-  memory with a conflict-free layout. Weights are software-pipelined through registers. A
-  deterministic split-K uses a workspace plus an ordered reduction instead of float atomics.
+  memory with a conflict-free layout. Weights are software-pipelined through registers. The mma computes
+  transposed tiles (activations as A), so a lane holds one token and two weight rows and loads that token's
+  scales once for both rows; these broadcast loads were the limit (removing them cut `ffn_up` at B = 32 from
+  236 to 147 µs). At 32 tokens a warp covers 16 rows. A deterministic split-K uses a workspace plus an
+  ordered reduction instead of float atomics.
 - Correctness: greedy output equals llama.cpp's on 3 prompts until a near-tie. `tests/logit_gap.c` shows
   the prompt-1 divergence at token 37 is a 0.19-logit tie, and there qe picks the fp32 reference's
-  token while llama.cpp does not. Batched output is token-identical to single-stream for all 64 tokens at B = 2, 4, 8, 16 and 32 (`results/test_batch.txt`).
+  token while llama.cpp does not.
+- Batched vs single-stream: with `--exact` (multi-token matvec for every matrix) every sequence equals its
+  single-stream tokens for all 64 tokens at B = 2..32 on 32 prompts (`results/test_batch.txt`). The default
+  GEMM path sums floats in another order, which flips near-tie argmaxes: 15 of 32 sequences stay identical for
+  64 tokens at B = 32 (9/16 at B = 16, 6/8 at B = 8; the first divergence comes at token 6 to 63). Before this
+  was measured, this report said batched output was always identical; that was checked on only 3 prompts.
+  `--exact` costs speed: 297 / 320 / 329 tok/s at B = 8 / 16 / 32 against 350 / 592 / 841 for the GEMM.
 
 ## Reproduce
 
 ```sh
 make qe test                                  # build + tokenizer/kernel/GEMM tests (GPU)
 python3 -I tests/test_engine.py               # greedy vs llama.cpp ids (results/ref_tokens.json)
-python3 -I tests/test_batch.py 8 32           # batched == single-stream, token for token
+python3 -I tests/test_batch.py 8 32           # batched --exact == single-stream, token for token
 make build/test_ref && python3 -I tests/ref_case.py 0 | build/test_ref <model>   # fp32 CPU reference
 make build/logit_gap && python3 -I tests/ref_case.py 1 | build/logit_gap <model> 40
 bench/hw.sh                                   # results/hw.json: bandwidth, tensor-core peaks, power
@@ -167,5 +176,5 @@ cd proofs && lake build                       # Lean 4 theorems
   startup runs from spawning the process to the first generated token, with a warm page cache.
 - Exactness is tested kernel by kernel: `test_gemm` checks with memcmp that the multi-token matvecs (acc 0 and 1,
   Q4_K and Q6_K `ffn_down`), the fused `ffn_gu` and `matvec3` kernels and `rmsnorm_q8` (against a host emulation
-  of its float sequence) are bit-identical to the single-token kernels; `test_batch.py` checks B = 2..32 against
-  single-stream token for token.
+  of its float sequence) are bit-identical to the single-token kernels; `test_batch.py` checks `--exact` batches
+  of B = 2..32 against single-stream token for token and reports where the default GEMM path diverges.
