@@ -196,18 +196,22 @@ def gen_q4k(NT, RG=None):
     if RG > 1:   # two CTAs per SM (65536 / 256 threads); costs 16 bytes of spill at NT = 4
         L.insert(L.index("{"), ".maxnreg 128")
     prologue(L, NT, True, RG)
-    L += ["\tshl.b32 %t1, %q, 3;", "\tadd.u32 %t1, %t1, 16;", "\tcvt.u64.u32 %qo, %t1;",
+    # interleaved layout (tools/gen_ord.py): block unit u = (row>>5)*nb + b at u*4608, chunk c of row r at c*512 + r*16;
+    # this lane's qs bytes 32j + 8q .. +7 are in chunk 1 + 2j + (q>>1) at offset 8*(q&1)
+    L += ["\tshr.u32 %t1, %q, 1;", "\tshl.b32 %t1, %t1, 9;", "\tand.b32 %t2, %q, 1;", "\tshl.b32 %t2, %t2, 3;", "\tadd.u32 %t1, %t1, %t2;",
+          "\tadd.u32 %t1, %t1, 512;", "\tcvt.u64.u32 %qo, %t1;",
           "\tsetp.lt.u32 %pn, %b0, %bend;",
           "\tsub.u32 %rowq, %row, %g;", "\tshl.b32 %t1, %q, 1;", "\tadd.u32 %rowq, %rowq, %t1;",
           "\tshl.b32 %sl0, %q, 3;", "\tadd.u32 %sl1, %sl0, 4;"]
     for r in range(RG):   # group r: rows row + 8r
-        L += [f"\tadd.u32 %t0, %row, {8*r};", "\tmul.lo.u32 %t0, %t0, %nb;", "\tadd.u32 %t0, %t0, %b0;",
-              "\tmul.wide.u32 %p0, %t0, 144;", f"\tadd.u64 %hdr{r}, %w, %p0;"]
+        L += [f"\tadd.u32 %t2, %row, {8*r};", "\tshr.u32 %t0, %t2, 5;", "\tmul.lo.u32 %t0, %t0, %nb;", "\tadd.u32 %t0, %t0, %b0;",
+              "\tmul.wide.u32 %p0, %t0, 4608;", f"\tadd.u64 %hdr{r}, %w, %p0;", "\tand.b32 %t2, %t2, 31;", "\tmul.wide.u32 %p0, %t2, 16;",
+              f"\tadd.u64 %hdr{r}, %hdr{r}, %p0;"]
     W = lambda r, i: f"%W{12*r+i}"
     def wload_hdr(r):   # header v4 of group r's block at %hdr{r} (predicated on %pn); %qa{r} = its qs words for this lane
         return [f"\t@%pn ld.global.nc.v4.u32 {{{W(r,0)}, {W(r,1)}, {W(r,2)}, {W(r,3)}}}, [%hdr{r}];", f"\tadd.u64 %qa{r}, %hdr{r}, %qo;"]
     def wload_qs(r, j):   # 8 contiguous bytes: low/high nibbles of x elements 64j + 8q .. +7 and 64j + 32 + 8q .. +7
-        return [f"\t@%pn ld.global.nc.v2.u32 {{{W(r,4+2*j)}, {W(r,5+2*j)}}}, [%qa{r}+{32*j}];"]
+        return [f"\t@%pn ld.global.nc.v2.u32 {{{W(r,4+2*j)}, {W(r,5+2*j)}}}, [%qa{r}+{1024*j}];"]
     for r in range(RG):
         L += wload_hdr(r) + sum((wload_qs(r, j) for j in range(4)), [])
     stage_load(L, NT, "%pn")
@@ -216,7 +220,7 @@ def gen_q4k(NT, RG=None):
     # header words of rows 2q (lane 8q) and 2q+1 (lane 8q+4) of each group
     L += [f"\tshfl.sync.idx.b32 %Hd{8*r+4*e+i}, {W(r,i)}, %sl{e}, 0x1f, 0xffffffff;" for r in range(RG) for e in range(2) for i in range(4)]
     # prefetch block b+1 while computing block b: the headers now, each qs pair right after it is unpacked below
-    L += ["\tadd.u32 %t0, %b, 1;", "\tsetp.lt.u32 %pn, %t0, %bend;"] + [f"\tadd.u64 %hdr{r}, %hdr{r}, 144;" for r in range(RG)]
+    L += ["\tadd.u32 %t0, %b, 1;", "\tsetp.lt.u32 %pn, %t0, %bend;"] + [f"\tadd.u64 %hdr{r}, %hdr{r}, 4608;" for r in range(RG)]
     advance_act(L)
     for r in range(RG):
         L += wload_hdr(r)
@@ -265,7 +269,7 @@ def gen_q6k(NT):
     Only for NT >= 4: per step at B = 16 the Q6_K GEMMs took 6354 us unswapped vs 6921 swapped, at B = 32 7678 vs 7170
     (18 ffn_down + 18 attn_v + output, test_gemm)."""
     swap = SWAP and NT >= 4
-    L = header("gemm_q6k", NT, ["\t.reg .b64 %pql, %pqh, %psc, %pdd;",
+    L = header("gemm_q6k", NT, ["\t.reg .b64 %pql, %pqh, %psc, %pdd, %ro;",
                                 "\t.reg .b32 %raw, %sgn, %W<17>, %Wc<17>, %Hd<10>, %sl<2>, %rowq;",
                                 "\t.reg .f32 %dx<" + str(2 * NT) + ">, %fr<4>, %de<2>;"])
     prologue(L, NT, swap)
@@ -273,21 +277,23 @@ def gen_q6k(NT):
           "\tmul.wide.u32 %p0, %t0, 128;", "\tadd.u64 %pqh, %w, %p0;",
           "\tmul.wide.u32 %p0, %t0, 64;", "\tadd.u64 %psc, %pqh, %p0;",
           "\tmul.wide.u32 %p0, %t0, 16;", "\tadd.u64 %pdd, %psc, %p0;",
-          "\tmul.lo.u32 %t1, %row, %nb;", "\tadd.u32 %t1, %t1, %b0;",
-          "\tshl.b32 %t2, %q, 2;", "\tcvt.u64.u32 %p1, %t2;",
-          "\tmul.wide.u32 %p0, %t1, 128;", "\tadd.u64 %pql, %w, %p0;", "\tadd.u64 %pql, %pql, %p1;",
-          "\tmul.wide.u32 %p0, %t1, 64;", "\tadd.u64 %pqh, %pqh, %p0;", "\tadd.u64 %pqh, %pqh, %p1;",
-          "\tmul.wide.u32 %p0, %t1, 16;", "\tadd.u64 %psc, %psc, %p0;",
-          "\tmul.wide.u32 %p0, %t1, 2;", "\tadd.u64 %pdd, %pdd, %p0;",
+          # interleaved planes (tools/gen_ord.py): unit u = (row>>5)*nb + b; ql u*4096, qh u*2048, scales u*512 (+ r*16),
+          # d u*64 + r*2; this lane's ql/qh word is at 4q in chunk 4h+k / 2h+k'
+          "\tshr.u32 %t1, %row, 5;", "\tmul.lo.u32 %t1, %t1, %nb;", "\tadd.u32 %t1, %t1, %b0;",
+          "\tand.b32 %t2, %row, 31;", "\tshl.b32 %t2, %t2, 4;", "\tcvt.u64.u32 %ro, %t2;",
+          "\tshl.b32 %t2, %q, 2;", "\tcvt.u64.u32 %p1, %t2;", "\tadd.u64 %p1, %p1, %ro;",
+          "\tmul.wide.u32 %p0, %t1, 4096;", "\tadd.u64 %pql, %w, %p0;", "\tadd.u64 %pql, %pql, %p1;",
+          "\tmul.wide.u32 %p0, %t1, 2048;", "\tadd.u64 %pqh, %pqh, %p0;", "\tadd.u64 %pqh, %pqh, %p1;",
+          "\tmul.wide.u32 %p0, %t1, 512;", "\tadd.u64 %psc, %psc, %p0;", "\tadd.u64 %psc, %psc, %ro;",
+          "\tmul.wide.u32 %p0, %t1, 64;", "\tadd.u64 %pdd, %pdd, %p0;", "\tshr.u64 %ro, %ro, 3;", "\tadd.u64 %pdd, %pdd, %ro;",
           "\tsetp.lt.u32 %pn, %b0, %bend;",
           "\tsub.u32 %rowq, %row, %g;", "\tshl.b32 %t1, %q, 1;", "\tadd.u32 %rowq, %rowq, %t1;",
           "\tshl.b32 %sl0, %q, 3;", "\tadd.u32 %sl1, %sl0, 4;"]
     def wload():   # W0 = d (u16), W1..W4 = 16 scales, W5..W12 = ql words, W13..W16 = qh words
         out = ["\t@%pn ld.global.nc.u16 %W0, [%pdd];", "\t@%pn ld.global.nc.v4.u32 {%W1, %W2, %W3, %W4}, [%psc];"]
         for h in range(2):
-            out += [f"\t@%pn ld.global.nc.u32 %W{5+4*h}, [%pql+{64*h}];", f"\t@%pn ld.global.nc.u32 %W{6+4*h}, [%pql+{64*h+16}];",
-                    f"\t@%pn ld.global.nc.u32 %W{7+4*h}, [%pql+{64*h+32}];", f"\t@%pn ld.global.nc.u32 %W{8+4*h}, [%pql+{64*h+48}];",
-                    f"\t@%pn ld.global.nc.u32 %W{13+2*h}, [%pqh+{32*h}];", f"\t@%pn ld.global.nc.u32 %W{14+2*h}, [%pqh+{32*h+16}];"]
+            out += [f"\t@%pn ld.global.nc.u32 %W{5+4*h+k}, [%pql+{512*(4*h+k)}];" for k in range(4)]
+            out += [f"\t@%pn ld.global.nc.u32 %W{13+2*h+k}, [%pqh+{512*(2*h+k)}];" for k in range(2)]
         return out
     L += wload()
     stage_load(L, NT, "%pn")
@@ -297,7 +303,7 @@ def gen_q6k(NT):
         L += [f"\tshfl.sync.idx.b32 %Hd{5*e+i}, %W{i}, %sl{e}, 0x1f, 0xffffffff;" for e in range(2) for i in range(5)]
     L += [f"\tmov.b32 %Wc{i}, %W{i};" for i in range(5 if swap else 0, 17)]
     L += ["\tadd.u32 %t0, %b, 1;", "\tsetp.lt.u32 %pn, %t0, %bend;",
-          "\tadd.u64 %pql, %pql, 128;", "\tadd.u64 %pqh, %pqh, 64;", "\tadd.u64 %psc, %psc, 16;", "\tadd.u64 %pdd, %pdd, 2;"]
+          "\tadd.u64 %pql, %pql, 4096;", "\tadd.u64 %pqh, %pqh, 2048;", "\tadd.u64 %psc, %psc, 512;", "\tadd.u64 %pdd, %pdd, 64;"]
     advance_act(L)
     L += wload()
     stage_load(L, NT, "%pn")

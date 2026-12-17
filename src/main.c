@@ -1,7 +1,7 @@
 // qe: qwen3 inference with hand-written PTX kernels.
 //   qe [-m model.gguf] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8] [--exact]
-// --exact: batched decode uses the multi-token matvec for every matrix, so each sequence's tokens equal its single-stream
-//          tokens (the default int8 GEMM sums floats in another order and can flip near-tie argmaxes; ~2.6x slower at B=32)
+// Batched decode is token-identical to single-stream: every matmul sums in the same fp32 order at every B
+// (--exact is accepted and ignored, for scripts written when it was not).
 // --kv8: int8 KV cache (per-32 f16 scales, ~47% less KV memory; attention numerics differ slightly from f16)
 // With --batch B, sequence s uses prompt s % (number of -p) and all B run in lock-step.
 #include "engine.h"
@@ -56,7 +56,7 @@ int main(int argc, char **argv) {
     // KV slots per sequence: --ctx, else exactly what the request needs (longest prompt + n), set after tokenizing
     Engine e;
     if (engine_load(&e, model, 0, batch)) return 1;
-    e.cu.kv8 = kv8; e.strict = exact;   // before engine_ctx allocates the KV cache and captures the graphs
+    e.cu.kv8 = kv8; (void)exact;   // before engine_ctx allocates the KV cache and captures the graphs
     const int cap = 4096;
     size_t fr, tot;
     if (batch == 1 && nprompts == 1) {
@@ -69,6 +69,13 @@ int main(int argc, char **argv) {
         if (bench) for (int i = 0; i < got; i++) print_tok(&e, out[i]);
         printf("\n");
         if (ids) { printf("ids:"); for (int i = 0; i < got; i++) printf(" %d", out[i]); printf("\n"); }
+        if (getenv("QE_TOP2")) {   // the last generated token's two best logits (tests/test_engine.py: near-tie check)
+            int V = e.w.c.vocab, i1 = 0, i2 = 1; float *lg = malloc(4 * (size_t)V);
+            CK(cuStreamSynchronize(e.cu.st)); cu_d2h(lg, e.logits, 4 * (size_t)V);
+            if (lg[1] > lg[0]) i1 = 1, i2 = 0;
+            for (int k = 2; k < V; k++) if (lg[k] > lg[i1]) i2 = i1, i1 = k; else if (lg[k] > lg[i2]) i2 = k;
+            printf("top2: %d %.6f %d %.6f\n", i1, lg[i1], i2, lg[i2]); free(lg);
+        }
         cuMemGetInfo(&fr, &tot);
         double dec = got > 1 ? (got - 1) / td : 0;
         if (json)

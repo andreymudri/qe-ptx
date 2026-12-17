@@ -1,0 +1,280 @@
+#!/usr/bin/env python3
+"""Emit src/kernels_mv.ptx: weight repacking and the matvecs for 1..4 tokens, summed in the int8 GEMM's float order.
+
+Weight layout ("interleaved", made at upload by repack_q4k_il / repack_q6k_il): rows are grouped by 32; for group G and
+block b, the unit u = G*nb + b holds the 32 rows' copies of that block chunk-major: 16-byte chunk c of row r is at
+u*U + c*512 + r*16. Q4_K: U = 4608, chunk 0 = d, dmin, scales; chunks 1..8 = qs. Q6_K keeps four planes (ql | qh |
+scales | d, each nbk = rows*nb blocks): ql U = 4096 (8 chunks), qh U = 2048 (4 chunks), scales U = 512 (1 chunk),
+d U = 64 (r*2). A warp's 16-byte loads then cover 512 contiguous bytes in the lane-per-row matvecs below, and the
+GEMM's 8-row fragments 128 contiguous bytes.
+
+The batched GEMM (tools/gen_mma.py) computes, for every output (row, token) and split-K slice, one fp32 chain over the
+slice's blocks, and splitk_reduce adds the slices in order:
+  Q4_K, j = 0..3:  a = fma(dx[2j]*(d*sc0), isum0, a); a = fma(dx[2j+1]*(d*sc1), isum1, a);
+                   a = fma((-dmin)*m0, xs[2j], a);    a = fma((-dmin)*m1, xs[2j+1], a)
+  Q6_K, sub-block sb = 4h + qd:  t = isum_lo*(d*sc[2sb']); t = fma(isum_hi, d*sc[2sb'+1], t); a = fma(t, dx[sb], a)
+(isum = exact integer dot product). ordmv_* give each row to one lane and run the same chain for T tokens, so
+single-stream, small batches and the GEMM produce the same bits for the same activations. CTA = 128 lanes = 128 rows,
+grid.y = split; the slice's activations are staged in shared memory and read as broadcasts.
+"""
+import os
+
+OUT = os.environ.get("OUT") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "kernels_mv.ptx")
+KMAX = 16   # blocks per split-K slice (cu.c split_for keeps kc <= 16)
+
+
+def q4k_scales(L, H, j):
+    """6-bit scale/min of sub-blocks 2j, 2j+1 from header words H[1..3] -> %sc0/%m0, %sc1/%m1 (as gen_mma.q4k_scales)"""
+    for k, is_ in enumerate((2 * j, 2 * j + 1)):
+        if is_ < 4:
+            L += [f"\tbfe.u32 %sc{k}, {H[1]}, {8*is_}, 6;", f"\tbfe.u32 %m{k}, {H[2]}, {8*is_}, 6;"]
+        else:
+            o = 8 * (is_ - 4)
+            L += [f"\tbfe.u32 %by0, {H[3]}, {o}, 8;", f"\tbfe.u32 %by1, {H[1]}, {o+6}, 2;", f"\tbfe.u32 %by2, {H[2]}, {o+6}, 2;",
+                  f"\tand.b32 %sc{k}, %by0, 15;", "\tshl.b32 %by1, %by1, 4;", f"\tor.b32 %sc{k}, %sc{k}, %by1;",
+                  f"\tshr.u32 %m{k}, %by0, 4;", "\tshl.b32 %by2, %by2, 4;", f"\tor.b32 %m{k}, %m{k}, %by2;"]
+
+
+def head(name, T, regs):
+    L = [f".visible .entry {name}_t{T}(",
+         "\t.param .u64 p_w, .param .u64 p_xq, .param .u64 p_xd, .param .u64 p_xs, .param .u64 p_y,",
+         "\t.param .u32 p_rows, .param .u32 p_nb, .param .u32 p_acc, .param .u32 p_kc)", "{",
+         f"\t.shared .align 16 .b8 sx[{T*KMAX*256}];", f"\t.shared .align 16 .b8 sd[{T*KMAX*32}];", f"\t.shared .align 16 .b8 ss[{T*KMAX*32}];",
+         "\t.reg .pred %p<4>;",
+         "\t.reg .b64 %w, %xq, %xd, %xs, %y, %t64, %u64;",
+         "\t.reg .b32 %rows, %nb, %accf, %kc, %b0, %bend, %nk, %tx, %row, %i, %k, %t0, %t1, %t2, %ci, %ch, %lo, %hi, %raw, %sgn,"
+         " %sxk, %sdk, %ssk, %K, %tok;",
+         "\t.reg .b32 %X<16>;",
+         "\t.reg .f32 %d, %dm, %f<12>, %dx<2>, %xs<2>;",
+         "\t.reg .f32 " + ", ".join(f"%a{t}" for t in range(T)) + ";",
+         "\t.reg .b16 %hl, %hh;"] + regs
+    L += ["\tld.param.u64 %w, [p_w];", "\tld.param.u64 %xq, [p_xq];", "\tld.param.u64 %xd, [p_xd];", "\tld.param.u64 %xs, [p_xs];",
+          "\tld.param.u64 %y, [p_y];", "\tld.param.u32 %rows, [p_rows];", "\tld.param.u32 %nb, [p_nb];", "\tld.param.u32 %accf, [p_acc];",
+          "\tld.param.u32 %kc, [p_kc];", "\tshl.b32 %K, %nb, 8;",
+          "\tmov.u32 %b0, %ctaid.y;", "\tmul.lo.u32 %b0, %b0, %kc;", "\tadd.u32 %bend, %b0, %kc;", "\tmin.u32 %bend, %bend, %nb;",
+          "\tsub.u32 %nk, %bend, %b0;", "\tmov.u32 %tx, %tid.x;", "\tmov.u32 %row, %ctaid.x;", "\tshl.b32 %row, %row, 7;",
+          "\tadd.u32 %row, %row, %tx;"]
+    # stage x (nk*256 bytes per token), dx and xs (nk*32 bytes per token) of this slice: token t at sx + t*KMAX*256 ...
+    for t in range(T):
+        L += ["\tshl.b32 %t1, %nk, 4;", "\tmov.u32 %i, %tx;",
+              f"SX{t}:", "\tsetp.ge.u32 %p1, %i, %t1;", f"\t@%p1 bra SD{t};",
+              f"\tmul.lo.u32 %t0, %K, {t};", "\tshl.b32 %t2, %b0, 8;", "\tadd.u32 %t0, %t0, %t2;",
+              "\tshl.b32 %ci, %i, 4;", "\tadd.u32 %t0, %t0, %ci;", "\tcvt.u64.u32 %t64, %t0;", "\tadd.u64 %t64, %xq, %t64;",
+              "\tld.global.nc.v4.u32 {%X0, %X1, %X2, %X3}, [%t64];", "\tmov.u32 %t0, sx;", f"\tadd.u32 %t0, %t0, {t*KMAX*256};",
+              "\tadd.u32 %t0, %t0, %ci;", "\tst.shared.v4.u32 [%t0], {%X0, %X1, %X2, %X3};", "\tadd.u32 %i, %i, 128;", f"\tbra.uni SX{t};",
+              f"SD{t}:", "\tshl.b32 %t1, %nk, 1;", "\tsetp.ge.u32 %p1, %tx, %t1;", f"\t@%p1 bra SE{t};",
+              f"\tmul.lo.u32 %t0, %nb, {32*t};", "\tshl.b32 %t2, %b0, 5;", "\tadd.u32 %t0, %t0, %t2;",
+              "\tshl.b32 %ci, %tx, 4;", "\tadd.u32 %t0, %t0, %ci;", "\tcvt.u64.u32 %t64, %t0;",
+              "\tadd.u64 %u64, %xd, %t64;", "\tld.global.nc.v4.u32 {%X0, %X1, %X2, %X3}, [%u64];",
+              "\tmov.u32 %t0, sd;", f"\tadd.u32 %t0, %t0, {t*KMAX*32};", "\tadd.u32 %t0, %t0, %ci;", "\tst.shared.v4.u32 [%t0], {%X0, %X1, %X2, %X3};",
+              "\tadd.u64 %u64, %xs, %t64;", "\tld.global.nc.v4.u32 {%X0, %X1, %X2, %X3}, [%u64];",
+              "\tmov.u32 %t0, ss;", f"\tadd.u32 %t0, %t0, {t*KMAX*32};", "\tadd.u32 %t0, %t0, %ci;", "\tst.shared.v4.u32 [%t0], {%X0, %X1, %X2, %X3};",
+              f"SE{t}:"]
+    L += ["\tbar.sync 0;", "\tshr.u32 %t0, %row, 5;", "\tmul.lo.u32 %t0, %t0, %nb;", "\tadd.u32 %t0, %t0, %b0;",   # %t0 = unit u
+          "\tand.b32 %t2, %row, 31;", "\tshl.b32 %t2, %t2, 4;"]   # %t2 = r*16
+    L += [f"\tmov.f32 %a{t}, 0f00000000;" for t in range(T)]
+    return L
+
+
+def tail(L, T):
+    """split-K: partial to y (= workspace) slice ctaid.y, token t at (slice*T + t)*rows (as the GEMM); else y (+)= a"""
+    L += ["EPI:", "\tsetp.ge.u32 %p1, %row, %rows;", "\t@%p1 bra DONE;",
+          "\tmov.u32 %t0, %nctaid.y;", "\tsetp.gt.u32 %p3, %t0, 1;", "\tsetp.ne.u32 %p1, %accf, 0;", "\tnot.pred %p2, %p3;",
+          "\tand.pred %p1, %p1, %p2;", "\tmov.u32 %t1, %ctaid.y;", f"\tmul.lo.u32 %t1, %t1, {T};", "\tselp.b32 %t1, %t1, 0, %p3;"]
+    for t in range(T):
+        L += [f"\tadd.u32 %t0, %t1, {t};", "\tmad.lo.u32 %t0, %t0, %rows, %row;", "\tmul.wide.u32 %t64, %t0, 4;", "\tadd.u64 %t64, %y, %t64;",
+              "\t@%p1 ld.global.f32 %f0, [%t64];", f"\t@%p1 add.f32 %a{t}, %a{t}, %f0;", f"\tst.global.f32 [%t64], %a{t};"]
+    L += ["DONE:", "\tret;", "}", ""]
+
+
+def stage_ptrs(L, t):
+    """%sxk/%sdk/%ssk -> token t's activations of block k (k in %k)"""
+    L += ["\tmov.u32 %sxk, sx;", "\tshl.b32 %ci, %k, 8;", "\tadd.u32 %sxk, %sxk, %ci;", f"\tadd.u32 %sxk, %sxk, {t*KMAX*256};",
+          "\tshl.b32 %ci, %k, 5;", "\tmov.u32 %sdk, sd;", "\tadd.u32 %sdk, %sdk, %ci;", f"\tadd.u32 %sdk, %sdk, {t*KMAX*32};",
+          "\tmov.u32 %ssk, ss;", "\tadd.u32 %ssk, %ssk, %ci;", f"\tadd.u32 %ssk, %ssk, {t*KMAX*32};"]
+
+
+def gen_q4k(T):
+    N = [f"%N{i}" for i in range(36)]
+    C = [f"%H{i}" for i in range(4)] + [f"%Q{i}" for i in range(32)]
+    L = head("ordmv_q4k", T, ["\t.reg .b64 %pw;", "\t.reg .b32 %sc<2>, %m<2>, %by<3>, %H<4>, %Q<32>, %N<36>, %QL<8>, %QH<8>;"])
+    L += ["\tmul.wide.u32 %t64, %t0, 4608;", "\tadd.u64 %pw, %w, %t64;", "\tcvt.u64.u32 %t64, %t2;", "\tadd.u64 %pw, %pw, %t64;",
+          "\tmov.u32 %k, 0;", "\tsetp.gt.u32 %p2, %nk, 0;"]
+    def load(dst):   # the block at %pw (9 chunks), predicated on %p2
+        return [f"\t@%p2 ld.global.nc.v4.u32 {{{dst[4*c]}, {dst[4*c+1]}, {dst[4*c+2]}, {dst[4*c+3]}}}, [%pw+{512*c}];" for c in range(9)]
+    L += load(N)
+    L += ["LOOP:", "\tsetp.ge.u32 %p1, %k, %nk;", "\t@%p1 bra EPI;"]
+    L += [f"\tmov.b32 {c}, {n};" for c, n in zip(C, N)]
+    L += ["\tadd.u64 %pw, %pw, 4608;", "\tadd.u32 %t0, %k, 1;", "\tsetp.lt.u32 %p2, %t0, %nk;"] + load(N)
+    L += ["\tmov.b32 {%hl, %hh}, %H0;", "\tcvt.f32.f16 %d, %hl;", "\tcvt.f32.f16 %dm, %hh;", "\tneg.f32 %dm, %dm;"]
+    for j in range(4):
+        q4k_scales(L, C[:4], j)
+        L += ["\tcvt.rn.f32.u32 %f0, %sc0;", "\tmul.f32 %f0, %f0, %d;", "\tcvt.rn.f32.u32 %f1, %sc1;", "\tmul.f32 %f1, %f1, %d;",
+              "\tcvt.rn.f32.u32 %f2, %m0;", "\tmul.f32 %f2, %f2, %dm;", "\tcvt.rn.f32.u32 %f3, %m1;", "\tmul.f32 %f3, %f3, %dm;"]
+        for i in range(8):   # low nibbles: sub-block 2j (x 64j..64j+31), high: 2j+1 (x 64j+32..)
+            L += [f"\tand.b32 %QL{i}, %Q{8*j+i}, 0x0F0F0F0F;", f"\tshr.u32 %QH{i}, %Q{8*j+i}, 4;", f"\tand.b32 %QH{i}, %QH{i}, 0x0F0F0F0F;"]
+        for t in range(T):
+            stage_ptrs(L, t)
+            for h in range(4):
+                L.append(f"\tld.shared.v4.u32 {{%X{4*h}, %X{4*h+1}, %X{4*h+2}, %X{4*h+3}}}, [%sxk+{64*j + 16*h}];")
+            L += ["\tmov.u32 %lo, 0;", "\tmov.u32 %hi, 0;"]
+            L += [f"\tdp4a.u32.s32 %lo, %QL{i}, %X{i}, %lo;" for i in range(8)]
+            L += [f"\tdp4a.u32.s32 %hi, %QH{i}, %X{8+i}, %hi;" for i in range(8)]
+            a = f"%a{t}"
+            L += [f"\tld.shared.v2.f32 {{%dx0, %dx1}}, [%sdk+{8*j}];", f"\tld.shared.v2.f32 {{%xs0, %xs1}}, [%ssk+{8*j}];",
+                  "\tcvt.rn.f32.s32 %f8, %lo;", "\tcvt.rn.f32.s32 %f9, %hi;",
+                  "\tmul.f32 %f10, %dx0, %f0;", "\tmul.f32 %f11, %dx1, %f1;",
+                  f"\tfma.rn.f32 {a}, %f10, %f8, {a};", f"\tfma.rn.f32 {a}, %f11, %f9, {a};",
+                  f"\tfma.rn.f32 {a}, %f2, %xs0, {a};", f"\tfma.rn.f32 {a}, %f3, %xs1, {a};"]
+    L += ["\tadd.u32 %k, %k, 1;", "\tbra.uni LOOP;"]
+    tail(L, T)
+    return L
+
+
+def gen_q6k(T):
+    # registers: QLn 32 (ql chunks 0..7), QHn 16 (qh chunks 0..3), Sn 4 (scales), Dn (d)
+    N = [f"%NL{i}" for i in range(32)] + [f"%NH{i}" for i in range(16)] + [f"%NS{i}" for i in range(4)] + ["%ND"]
+    C = [f"%CL{i}" for i in range(32)] + [f"%CH{i}" for i in range(16)] + [f"%CS{i}" for i in range(4)] + ["%CD"]
+    L = head("ordmv_q6k", T, ["\t.reg .b64 %pql, %pqh, %psc, %pdd;",
+                              "\t.reg .b32 %NL<32>, %NH<16>, %NS<4>, %ND, %CL<32>, %CH<16>, %CS<4>, %CD, %A<8>, %c<2>;"])
+    L += ["\tmul.lo.u32 %t1, %rows, %nb;",                                  # nbk
+          "\tcvt.u64.u32 %u64, %t2;",                                       # r*16
+          "\tmul.wide.u32 %t64, %t0, 4096;", "\tadd.u64 %pql, %w, %t64;", "\tadd.u64 %pql, %pql, %u64;",
+          "\tmul.wide.u32 %t64, %t1, 128;", "\tadd.u64 %pqh, %w, %t64;",
+          "\tmul.wide.u32 %t64, %t1, 64;", "\tadd.u64 %psc, %pqh, %t64;",
+          "\tmul.wide.u32 %t64, %t1, 16;", "\tadd.u64 %pdd, %psc, %t64;",
+          "\tmul.wide.u32 %t64, %t0, 2048;", "\tadd.u64 %pqh, %pqh, %t64;", "\tadd.u64 %pqh, %pqh, %u64;",
+          "\tmul.wide.u32 %t64, %t0, 512;", "\tadd.u64 %psc, %psc, %t64;", "\tadd.u64 %psc, %psc, %u64;",
+          "\tmul.wide.u32 %t64, %t0, 64;", "\tadd.u64 %pdd, %pdd, %t64;", "\tshr.u32 %t2, %t2, 3;", "\tcvt.u64.u32 %u64, %t2;",
+          "\tadd.u64 %pdd, %pdd, %u64;",                                    # + r*2
+          "\tmov.u32 %k, 0;", "\tsetp.gt.u32 %p2, %nk, 0;"]
+    def load(dst):
+        out = [f"\t@%p2 ld.global.nc.v4.u32 {{{dst[4*c]}, {dst[4*c+1]}, {dst[4*c+2]}, {dst[4*c+3]}}}, [%pql+{512*c}];" for c in range(8)]
+        out += [f"\t@%p2 ld.global.nc.v4.u32 {{{dst[32+4*c]}, {dst[33+4*c]}, {dst[34+4*c]}, {dst[35+4*c]}}}, [%pqh+{512*c}];" for c in range(4)]
+        out += [f"\t@%p2 ld.global.nc.v4.u32 {{{dst[48]}, {dst[49]}, {dst[50]}, {dst[51]}}}, [%psc];", f"\t@%p2 ld.global.nc.u16 {dst[52]}, [%pdd];"]
+        return out
+    L += load(N)
+    L += ["LOOP:", "\tsetp.ge.u32 %p1, %k, %nk;", "\t@%p1 bra EPI;"]
+    L += [f"\tmov.b32 {c}, {n};" for c, n in zip(C, N)]
+    L += ["\tadd.u64 %pql, %pql, 4096;", "\tadd.u64 %pqh, %pqh, 2048;", "\tadd.u64 %psc, %psc, 512;", "\tadd.u64 %pdd, %pdd, 64;",
+          "\tadd.u32 %t0, %k, 1;", "\tsetp.lt.u32 %p2, %t0, %nk;"] + load(N)
+    L += ["\tcvt.u16.u32 %hl, %CD;", "\tcvt.f32.f16 %d, %hl;"]
+    for h in range(2):
+        for qd in range(4):
+            sb = 4 * h + qd
+            for s_ in range(2):       # 16 weights 128h + 32qd + 16s_ .. : ql chunk 4h+k, qh chunk 2h+s_
+                k = s_ if qd in (0, 2) else 2 + s_
+                for w in range(4):
+                    lo, hb = f"%CL{4*(4*h+k)+w}", f"%CH{4*(2*h+s_)+w}"
+                    if qd == 0:
+                        L += [f"\tand.b32 %raw, {lo}, 0x0F0F0F0F;", f"\tand.b32 %sgn, {hb}, 0x03030303;", "\tshl.b32 %sgn, %sgn, 4;"]
+                    elif qd == 1:
+                        L += [f"\tand.b32 %raw, {lo}, 0x0F0F0F0F;", f"\tand.b32 %sgn, {hb}, 0x0C0C0C0C;", "\tshl.b32 %sgn, %sgn, 2;"]
+                    elif qd == 2:
+                        L += [f"\tshr.u32 %raw, {lo}, 4;", "\tand.b32 %raw, %raw, 0x0F0F0F0F;", f"\tand.b32 %sgn, {hb}, 0x30303030;"]
+                    else:
+                        L += [f"\tshr.u32 %raw, {lo}, 4;", "\tand.b32 %raw, %raw, 0x0F0F0F0F;", f"\tand.b32 %sgn, {hb}, 0xC0C0C0C0;", "\tshr.u32 %sgn, %sgn, 2;"]
+                    L += ["\tor.b32 %raw, %raw, %sgn;", "\txor.b32 %raw, %raw, 0x20202020;", "\tand.b32 %sgn, %raw, 0x20202020;",
+                          "\tshl.b32 %t1, %sgn, 1;", "\tor.b32 %raw, %raw, %t1;", "\tshl.b32 %t1, %sgn, 2;", f"\tor.b32 %A{4*s_+w}, %raw, %t1;"]
+            si0, si1 = 8 * h + 2 * qd, 8 * h + 2 * qd + 1
+            L += [f"\tbfe.s32 %t1, %CS{si0 // 4}, {8*(si0 % 4)}, 8;", "\tcvt.rn.f32.s32 %f0, %t1;", "\tmul.f32 %f0, %f0, %d;",
+                  f"\tbfe.s32 %t1, %CS{si1 // 4}, {8*(si1 % 4)}, 8;", "\tcvt.rn.f32.s32 %f1, %t1;", "\tmul.f32 %f1, %f1, %d;"]
+            for t in range(T):
+                stage_ptrs(L, t)
+                L += [f"\tld.shared.v4.u32 {{%X0, %X1, %X2, %X3}}, [%sxk+{32*sb}];",
+                      f"\tld.shared.v4.u32 {{%X4, %X5, %X6, %X7}}, [%sxk+{32*sb+16}];", "\tmov.u32 %c0, 0;", "\tmov.u32 %c1, 0;"]
+                L += [f"\tdp4a.s32.s32 %c0, %A{w}, %X{w}, %c0;" for w in range(4)]
+                L += [f"\tdp4a.s32.s32 %c1, %A{4+w}, %X{4+w}, %c1;" for w in range(4)]
+                L += [f"\tld.shared.f32 %dx0, [%sdk+{4*sb}];", "\tcvt.rn.f32.s32 %f8, %c0;", "\tcvt.rn.f32.s32 %f9, %c1;",
+                      "\tmul.f32 %f8, %f8, %f0;", "\tfma.rn.f32 %f8, %f9, %f1, %f8;", f"\tfma.rn.f32 %a{t}, %f8, %dx0, %a{t};"]
+    L += ["\tadd.u32 %k, %k, 1;", "\tbra.uni LOOP;"]
+    tail(L, T)
+    return L
+
+
+REPACK = r"""
+// repack_q4k_il(src, dst, nb, i0, m): GGML Q4_K blocks i0..i0+m-1 (block i = row*nb + b, read from src = block i0)
+// -> interleaved layout (see tools/gen_ord.py). One thread per block, nine 16-byte chunks. Used once, at load time.
+.visible .entry repack_q4k_il(
+	.param .u64 p_src, .param .u64 p_dst, .param .u32 p_nb, .param .u32 p_i0, .param .u32 p_m)
+{
+	.reg .pred %p<3>;
+	.reg .b32 %r<16>;
+	.reg .b64 %rd<8>;
+	ld.param.u64 %rd1, [p_src];
+	ld.param.u64 %rd2, [p_dst];
+	ld.param.u32 %r1, [p_nb];
+	ld.param.u32 %r2, [p_i0];
+	ld.param.u32 %r3, [p_m];
+	mov.u32 %r4, %ctaid.x;
+	mov.u32 %r5, %tid.x;
+	mad.lo.u32 %r4, %r4, 128, %r5;
+	setp.ge.u32 %p1, %r4, %r3;
+	@%p1 bra RQ4_DONE;
+	mul.wide.u32 %rd3, %r4, 144;
+	add.u64 %rd3, %rd1, %rd3;
+	add.u32 %r6, %r2, %r4;                  // block i
+	div.u32 %r7, %r6, %r1;                  // row
+	rem.u32 %r8, %r6, %r1;                  // b
+	shr.u32 %r9, %r7, 5;
+	mad.lo.u32 %r9, %r9, %r1, %r8;          // unit u = (row>>5)*nb + b
+	and.b32 %r10, %r7, 31;
+	mul.wide.u32 %rd4, %r9, 4608;
+	add.u64 %rd4, %rd2, %rd4;
+	mul.wide.u32 %rd5, %r10, 16;
+	add.u64 %rd4, %rd4, %rd5;
+	mov.u32 %r11, 0;
+RQ4_L:
+	ld.global.v4.u32 {%r12, %r13, %r14, %r15}, [%rd3];
+	st.global.v4.u32 [%rd4], {%r12, %r13, %r14, %r15};
+	add.u64 %rd3, %rd3, 16;
+	add.u64 %rd4, %rd4, 512;
+	add.u32 %r11, %r11, 1;
+	setp.lt.u32 %p2, %r11, 9;
+	@%p2 bra RQ4_L;
+RQ4_DONE:
+	ret;
+}
+
+"""
+
+
+def gen_repack_q6k():
+    """repack_q6k_il(src, dst, nbk, nb, i0, m): GGML Q6_K blocks (ql[128] qh[64] scales[16] d; 210 bytes, 2-byte aligned)
+    i0..i0+m-1 -> the four interleaved planes. One thread per block, unrolled 2-byte moves. Used once, at load time."""
+    L = ["// repack_q6k_il: see tools/gen_ord.py", ".visible .entry repack_q6k_il(",
+         "\t.param .u64 p_src, .param .u64 p_dst, .param .u32 p_nbk, .param .u32 p_nb, .param .u32 p_i0, .param .u32 p_m)", "{",
+         "\t.reg .pred %p1;", "\t.reg .b32 %r<12>;", "\t.reg .b64 %rd<12>;", "\t.reg .b16 %h;",
+         "\tld.param.u64 %rd1, [p_src];", "\tld.param.u64 %rd2, [p_dst];", "\tld.param.u32 %r1, [p_nbk];", "\tld.param.u32 %r2, [p_nb];",
+         "\tld.param.u32 %r3, [p_i0];", "\tld.param.u32 %r4, [p_m];",
+         "\tmov.u32 %r5, %ctaid.x;", "\tmov.u32 %r6, %tid.x;", "\tmad.lo.u32 %r5, %r5, 128, %r6;",
+         "\tsetp.ge.u32 %p1, %r5, %r4;", "\t@%p1 bra DONE;",
+         "\tmul.wide.u32 %rd3, %r5, 210;", "\tadd.u64 %rd3, %rd1, %rd3;",
+         "\tadd.u32 %r6, %r3, %r5;", "\tdiv.u32 %r7, %r6, %r2;", "\trem.u32 %r8, %r6, %r2;",
+         "\tshr.u32 %r9, %r7, 5;", "\tmad.lo.u32 %r9, %r9, %r2, %r8;", "\tand.b32 %r10, %r7, 31;",
+         "\tcvt.u64.u32 %rd4, %r1;", "\tmul.wide.u32 %rd5, %r10, 16;",
+         # plane destinations: ql, qh, scales (+ r*16), d (+ r*2)
+         "\tmul.wide.u32 %rd6, %r9, 4096;", "\tadd.u64 %rd6, %rd6, %rd2;", "\tadd.u64 %rd6, %rd6, %rd5;",
+         "\tmul.lo.u64 %rd7, %rd4, 128;", "\tadd.u64 %rd7, %rd7, %rd2;", "\tmul.wide.u32 %rd8, %r9, 2048;", "\tadd.u64 %rd7, %rd7, %rd8;",
+         "\tadd.u64 %rd7, %rd7, %rd5;",
+         "\tmul.lo.u64 %rd8, %rd4, 192;", "\tadd.u64 %rd8, %rd8, %rd2;", "\tmul.wide.u32 %rd9, %r9, 512;", "\tadd.u64 %rd8, %rd8, %rd9;",
+         "\tadd.u64 %rd8, %rd8, %rd5;",
+         "\tmul.lo.u64 %rd9, %rd4, 208;", "\tadd.u64 %rd9, %rd9, %rd2;", "\tmul.wide.u32 %rd10, %r9, 64;", "\tadd.u64 %rd9, %rd9, %rd10;",
+         "\tmul.wide.u32 %rd10, %r10, 2;", "\tadd.u64 %rd9, %rd9, %rd10;"]
+    for base, dst, n in ((0, "%rd6", 128), (128, "%rd7", 64), (192, "%rd8", 16)):
+        for o in range(0, n, 2):
+            L += [f"\tld.global.u16 %h, [%rd3+{base+o}];", f"\tst.global.u16 [{dst}+{(o//16)*512 + o%16}], %h;"]
+    L += ["\tld.global.u16 %h, [%rd3+208];", "\tst.global.u16 [%rd9], %h;", "DONE:", "\tret;", "}", ""]
+    return L
+
+
+def main():
+    out = ["// GENERATED by tools/gen_ord.py — interleaved weight repacking and matvecs in the GEMM's float order.",
+           ".version 8.0", ".target sm_75", ".address_size 64", REPACK] + gen_repack_q6k()
+    for T in (1, 2, 4):
+        out += gen_q4k(T) + gen_q6k(T)
+    open(OUT, "w").write("\n".join(out) + "\n")
+
+
+if __name__ == "__main__":
+    main()

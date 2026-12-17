@@ -72,14 +72,11 @@ static void *embd_fill(void *a) {
     return NULL;
 }
 
-// y[B][rows] (+)= W x. Multi-token matvec (bit-identical per row to matvec_q4k/q6k in kernels.ptx; B = 1: 1 row per
-// warp, R = 2 and 4-block unrolled loads measured no faster) for B < 8, for Q6_K at B = 8, when capturing prefill and
-// with --exact; otherwise the int8 tensor-core GEMM: same products, float sums in another order, so near-tie argmaxes
-// can flip and a sequence can leave its single-stream tokens (32 prompts x 64 tokens: 15/32 identical at B = 32).
-// Q4_K at B = 8: GEMM 95 vs matvec 158 us for ffn_up.
+// y[B][rows] (+)= W x. The int8 tensor-core GEMM for B in {8, 16, 32, 64}, the ordered lane-per-row matvec otherwise;
+// both sum every output in the same fp32 order (tools/gen_ord.py), so a sequence's tokens do not depend on B.
 static void mm(Engine *e, int B, int type, CUdeviceptr w, int rows, int cols, CUdeviceptr y, int acc) {
-    if (B < 8 || (B == 8 && type != GT_Q4_K) || e->exact || e->strict) k_matvec_nt(&e->cu, type, w, rows, cols, B, e->hq, y, acc);
-    else k_gemm(&e->cu, type, w, rows, cols, B, e->hq, y, acc);
+    if (B == 8 || B == 16 || B == 32 || B == 64) k_gemm(&e->cu, type, w, rows, cols, B, e->hq, y, acc);
+    else k_matvec_nt(&e->cu, type, w, rows, cols, B, e->hq, y, acc);
 }
 
 // QE_PROFILE: one un-captured step with an event after every launch, summed per kernel kind
@@ -101,17 +98,12 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int kvctx, int hea
         DevLayer *L = &e->L[l];
         k_rmsnorm_q8(cu, B, e->x, L->attn_norm, D, c->eps, e->hq);
         prof(e, "rmsnorm");
-        if (B == 1 && L->tq == GT_Q4_K && L->tk == GT_Q4_K && (L->tv == GT_Q4_K || L->tv == GT_Q6_K) && !getenv("QE_NOFUSE")) {
-            k_matvec3(cu, L->tv, L->q, e->q, QD, L->k, e->k, KVD, L->v, e->v, KVD, D, e->hq);
-            prof(e, "mm_qkv");
-        } else {
-            mm(e, B, L->tq, L->q, QD, D, e->q, 0);
-            prof(e, "mm_q");
-            mm(e, B, L->tk, L->k, KVD, D, e->k, 0);
-            prof(e, "mm_k");
-            mm(e, B, L->tv, L->v, KVD, D, e->v, 0);
-            prof(e, "mm_v");
-        }
+        mm(e, B, L->tq, L->q, QD, D, e->q, 0);
+        prof(e, "mm_q");
+        mm(e, B, L->tk, L->k, KVD, D, e->k, 0);
+        prof(e, "mm_k");
+        mm(e, B, L->tv, L->v, KVD, D, e->v, 0);
+        prof(e, "mm_v");
         k_qk_norm_rope(cu, B, ctx, e->q, e->k, e->v, L->q_norm, L->k_norm, e->rope, state, e->kc[l], e->vc[l], c->eps, c->n_head, c->n_kv);
         prof(e, "qknorm_rope");
         if (!getenv("QE_NOFUSE")) {   // attention writes its output as q8 itself
@@ -125,23 +117,14 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int kvctx, int hea
         }
         mm(e, B, L->to, L->o, D, QD, e->x, 1);
         prof(e, "mm_o");
-        if (B == 1 && L->tg == GT_Q4_K && L->tu == GT_Q4_K && F % 32 == 0 && !getenv("QE_NOFUSE")) {
-            // the normed x goes to a second q8 view: ffn_gu reads it while writing h into hq
-            Q8Buf hx = {e->hq.q + F, e->hq.d + F / 8, e->hq.s + F / 8};
-            k_rmsnorm_q8(cu, B, e->x, L->ffn_norm, D, c->eps, hx);
-            prof(e, "rmsnorm");
-            k_ffn_gu(cu, L->gate, L->up, F, D, hx, e->hq);
-            prof(e, "ffn_gu");
-        } else {
-            k_rmsnorm_q8(cu, B, e->x, L->ffn_norm, D, c->eps, e->hq);
-            prof(e, "rmsnorm");
-            mm(e, B, L->tg, L->gate, F, D, e->gbuf, 0);
-            prof(e, "mm_gate");
-            mm(e, B, L->tu, L->up, F, D, e->ubuf, 0);
-            prof(e, "mm_up");
-            k_q8_act(cu, B, 1, e->gbuf, e->ubuf, F, e->hq);
-            prof(e, "silu_q8");
-        }
+        k_rmsnorm_q8(cu, B, e->x, L->ffn_norm, D, c->eps, e->hq);
+        prof(e, "rmsnorm");
+        mm(e, B, L->tg, L->gate, F, D, e->gbuf, 0);
+        prof(e, "mm_gate");
+        mm(e, B, L->tu, L->up, F, D, e->ubuf, 0);
+        prof(e, "mm_up");
+        k_q8_act(cu, B, 1, e->gbuf, e->ubuf, F, e->hq);
+        prof(e, "silu_q8");
         mm(e, B, L->td, L->down, D, F, e->x, 1);
         prof(e, "mm_down");
     }
@@ -170,17 +153,15 @@ static void prof_step(Engine *e, int B) {
     fprintf(stderr, "[prof] total %.3f ms (B = %d, un-graphed, events between launches)\n", tot, B);
 }
 
-// prefill rows for a chunk of m positions: 2, 4, or a multiple of 8 (multi-token matvec shapes)
-static int prefill_rows(int m) { return m <= 2 ? 2 : m <= 4 ? 4 : (m + 7) / 8 * 8; }
-// Prefill graph for B consecutive prompt positions of sequence 0 (state in e->pstate); exact (multi-token matvec)
+// prefill rows for a chunk of m positions: 2, 4, or a GEMM batch (8, 16, 32, 64)
+static int prefill_rows(int m) { int B = 2; while (B < m) B *= 2; return B; }
+// Prefill graph for B consecutive prompt positions of sequence 0 (state in e->pstate)
 static CUgraphExec prefill_graph(Engine *e, int B) {
     int i = B == 2 ? 0 : B == 4 ? 1 : 1 + B / 8;
     if (!e->pre[i]) {
         CUgraph graph;
         CK(cuStreamBeginCapture(e->cu.st, CU_STREAM_CAPTURE_MODE_GLOBAL));
-        e->exact = 1;
         enqueue_body(e, B, e->pstate, 0, 0);
-        e->exact = 0;
         CK(cuStreamEndCapture(e->cu.st, &graph));
         CK(cuGraphInstantiate(&e->pre[i], graph, 0));
         CK(cuGraphDestroy(graph));
@@ -189,7 +170,7 @@ static CUgraphExec prefill_graph(Engine *e, int B) {
 }
 
 // Writes the KV cache of positions 0..n-1 of sequence 0 from tokens p[0..n-1], up to 64 positions per graph.
-// Bit-identical to n single-token steps (same kernels per row, multi-token matvec). Padding rows repeat the
+// Bit-identical to n single-token steps (every matmul sums in the same order at every B). Padding rows repeat the
 // last real row (same slot, same values).
 static void prefill(Engine *e, const int *p, int n) {
     int st[64 * 4];

@@ -18,9 +18,6 @@ void cu_check(CUresult r, const char *what, const char *file, int line) {
 // legacy-stream copies (which may return before the DMA lands) would race with kernels.
 static CUstream cu_stream;
 
-#ifndef QE_GU_WARPS
-#define QE_GU_WARPS 8   // ffn_gu CTA warps: tools/gen_mv.py GU_WARPS, encoded in the kernel name
-#endif
 void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
     cu->kv8 = 0;
     CK(cuInit(0)); CUdevice dev; CK(cuDeviceGet(&dev, 0));
@@ -35,9 +32,7 @@ void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
     CUresult r = cuModuleLoadDataEx(&cu->mod, ptx, 3, o, v);
     if (r != CUDA_SUCCESS) { fprintf(stderr, "PTX JIT failed:\n%s\n", log); exit(1); }
 #define F(f) CK(cuModuleGetFunction(&cu->f, cu->mod, #f))
-    F(repack_q6k); F(embed_q4k); F(rmsnorm_q8); F(q8_act); F(qk_norm_rope); F(attn_decode); F(argmax_step); F(qk_norm_rope_kv8); F(attn_decode_kv8);
-    CK(cuModuleGetFunction(&cu->mv_q4k, cu->mod, "matvec_q4k"));
-    CK(cuModuleGetFunction(&cu->mv_q6k, cu->mod, "matvec_q6k"));
+    F(embed_q4k); F(rmsnorm_q8); F(q8_act); F(qk_norm_rope); F(attn_decode); F(argmax_step); F(qk_norm_rope_kv8); F(attn_decode_kv8);
 #undef F
     r = cuModuleLoadDataEx(&cu->mod_mma, ptx_mma, 3, o, v);
     if (r != CUDA_SUCCESS) { fprintf(stderr, "PTX JIT (mma) failed:\n%s\n", log); exit(1); }
@@ -53,16 +48,12 @@ void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
     CK(cuModuleGetFunction(&cu->splitk_reduce, cu->mod_mma, "splitk_reduce"));
     r = cuModuleLoadDataEx(&cu->mod_mv, ptx_mv, 3, o, v);
     if (r != CUDA_SUCCESS) { fprintf(stderr, "PTX JIT (mv) failed:\n%s\n", log); exit(1); }
-    for (int i = 0; i < 4; i++) {
-        char n[32];
-        snprintf(n, sizeof n, "matvec_q4k_nt%d", 1 << i); CK(cuModuleGetFunction(&cu->mvn[0][i], cu->mod_mv, n));
-        snprintf(n, sizeof n, "matvec_q6k_nt%d", 1 << i); CK(cuModuleGetFunction(&cu->mvn[1][i], cu->mod_mv, n));
+    for (int k = 0; k < 2; k++) {
+        CK(cuModuleGetFunction(&cu->repack_il[k], cu->mod_mv, k ? "repack_q6k_il" : "repack_q4k_il"));
+        for (int i = 0; i < 3; i++) {
+            char n[32]; snprintf(n, sizeof n, "ordmv_q%dk_t%d", k ? 6 : 4, 1 << i); CK(cuModuleGetFunction(&cu->ordmv[k][i], cu->mod_mv, n));
+        }
     }
-    {   // the warp count is in the kernel name, so a launcher/generator mismatch fails here instead of corrupting smem
-        char n[32]; snprintf(n, sizeof n, "ffn_gu_q4k_w%d", QE_GU_WARPS); CK(cuModuleGetFunction(&cu->ffn_gu, cu->mod_mv, n));
-    }
-    CK(cuModuleGetFunction(&cu->mv3[0], cu->mod_mv, "matvec3_444"));
-    CK(cuModuleGetFunction(&cu->mv3[1], cu->mod_mv, "matvec3_446"));
     cu->ws_bytes = (size_t)4 << 20;    // split-K partials: split * ntok * rows floats; max over the model's shapes = 4 MiB
     cu->ws = cu_alloc(cu->ws_bytes);
 }
@@ -75,17 +66,34 @@ void cu_d2h(void *h, CUdeviceptr d, size_t n) { CK(cuMemcpyDtoHAsync(h, d, n, cu
 
 Q8Buf cu_q8_alloc(int n) { Q8Buf b = {cu_alloc(n), cu_alloc(n / 32 * 4), cu_alloc(n / 32 * 4)}; return b; }
 
+// GGML Q4_K / Q6_K blocks -> the interleaved layout of tools/gen_ma/gen_ord (host version of repack_*_il)
+static void il_offsets(size_t i, size_t nb, size_t *u, size_t *r) { size_t row = i / nb, b = i % nb; *u = (row >> 5) * nb + b; *r = row & 31; }
+static void repack_host(const GTensor *t, uint8_t *h) {
+    size_t nbk = t->nbytes / (t->type == GT_Q4_K ? 144 : sizeof(BlockQ6K)), nb = (size_t)t->dims[0] / 256;
+    for (size_t i = 0; i < nbk; i++) {
+        size_t u, r; il_offsets(i, nb, &u, &r);
+        if (t->type == GT_Q4_K) {
+            const uint8_t *s = t->data + i * 144;
+            for (int c = 0; c < 9; c++) memcpy(h + u * 4608 + c * 512 + r * 16, s + 16 * c, 16);
+        } else {
+            const BlockQ6K *b = (const BlockQ6K *)t->data + i;
+            uint8_t *ql = h, *qh = h + nbk * 128, *sc = qh + nbk * 64, *dd = sc + nbk * 16;
+            for (int c = 0; c < 8; c++) memcpy(ql + u * 4096 + c * 512 + r * 16, b->ql + 16 * c, 16);
+            for (int c = 0; c < 4; c++) memcpy(qh + u * 2048 + c * 512 + r * 16, b->qh + 16 * c, 16);
+            memcpy(sc + u * 512 + r * 16, b->scales, 16); memcpy(dd + u * 64 + r * 2, &b->d, 2);
+        }
+    }
+}
+static int is_il(const GTensor *t) { return (t->type == GT_Q4_K || t->type == GT_Q6_K) && t->ndim == 2 && t->dims[1] % 32 == 0; }
 CUdeviceptr cu_upload_tensor(const GTensor *t) {
     CUdeviceptr d = cu_alloc(t->nbytes);
-    if (t->type != GT_Q6_K) { cu_h2d(d, t->data, t->nbytes); return d; }
-    size_t nbk = t->nbytes / sizeof(BlockQ6K);
-    uint8_t *h = malloc(t->nbytes);
-    uint8_t *ql = h, *qh = h + nbk * 128, *sc = qh + nbk * 64, *dd = sc + nbk * 16;
-    const BlockQ6K *b = (const BlockQ6K *)t->data;
-    for (size_t i = 0; i < nbk; i++) {
-        memcpy(ql + i * 128, b[i].ql, 128); memcpy(qh + i * 64, b[i].qh, 64);
-        memcpy(sc + i * 16, b[i].scales, 16); memcpy(dd + i * 2, &b[i].d, 2);
-    }
+    cu_h2d(d, t->data, t->nbytes);
+    return d;
+}
+CUdeviceptr cu_upload_weight(const GTensor *t) {
+    if (!is_il(t)) return cu_upload_tensor(t);
+    CUdeviceptr d = cu_alloc(t->nbytes);
+    uint8_t *h = malloc(t->nbytes); repack_host(t, h);
     cu_h2d(d, h, t->nbytes); free(h);
     return d;
 }
@@ -101,22 +109,6 @@ void k_rmsnorm_q8(Cu *cu, int B, CUdeviceptr x, CUdeviceptr w, int n, float eps,
 }
 void k_q8_act(Cu *cu, int B, int op, CUdeviceptr x, CUdeviceptr y, int n, Q8Buf o) {
     unsigned uo = op, nn = n; L(q8_act, (n + 255) / 256, B, 256, &uo, &x, &y, &nn, &o.q, &o.d, &o.s);
-}
-void k_matvec(Cu *cu, int type, CUdeviceptr w, int rows, int cols, Q8Buf x, CUdeviceptr y, int acc) {
-    unsigned r = rows, nb = cols / 256, a = acc;
-    if (type == GT_Q4_K) L(mv_q4k, (rows + 3) / 4, 1, 128, &w, &x.q, &x.d, &x.s, &y, &r, &nb, &a);
-    else if (type == GT_Q6_K) L(mv_q6k, (rows + 3) / 4, 1, 128, &w, &x.q, &x.d, &x.s, &y, &r, &nb, &a);
-    else { fprintf(stderr, "k_matvec: type %d\n", type); exit(1); }
-}
-void k_ffn_gu(Cu *cu, CUdeviceptr wg, CUdeviceptr wu, int rows, int cols, Q8Buf x, Q8Buf o) {
-    unsigned nb = cols / 256;
-    L(ffn_gu, rows / 32, 1, 32 * QE_GU_WARPS, &wg, &wu, &x.q, &x.d, &x.s, &o.q, &o.d, &o.s, &nb);
-}
-void k_matvec3(Cu *cu, int type2, CUdeviceptr w0, CUdeviceptr y0, int r0, CUdeviceptr w1, CUdeviceptr y1, int r1,
-               CUdeviceptr w2, CUdeviceptr y2, int r2, int cols, Q8Buf x) {
-    unsigned a = r0, b = r1, c = r2, nb = cols / 256, c1 = r0 / 4, c2 = c1 + r1 / 4;
-    void *args[] = {&w0, &y0, &a, &w1, &y1, &b, &w2, &y2, &c, &x.q, &x.d, &x.s, &nb, &c1, &c2};
-    CK(cuLaunchKernel(cu->mv3[type2 == GT_Q6_K], c2 + r2 / 4, 1, 1, 128, 1, 1, 0, cu->st, args, NULL));
 }
 void k_qk_norm_rope(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr k, CUdeviceptr v, CUdeviceptr qn, CUdeviceptr kn,
                     CUdeviceptr rope, CUdeviceptr state, CUdeviceptr kc, CUdeviceptr vc, float eps, int nh, int nkv) {
@@ -140,28 +132,46 @@ Q8Buf q8_at(Q8Buf b, int n, int t) {
     return r;
 }
 
-#ifndef QE_MV1_ROWS
-#define QE_MV1_ROWS 1
-#endif
-static const int QE_MV_ROWS[4] = {QE_MV1_ROWS, 4, 8, 4};   // rows per warp for 1, 2, 4, 8 tokens (tools/gen_mv.py ROWS)
+// split-K: >= 128 GEMM CTAs of 64 rows and <= 16 blocks per slice (the matvecs stage a slice in shared memory).
+// q/o 4096x4096: 2, k/v 1024x4096: 8, gate/up 12288x4096: 1, down 4096x12288: 4, output: 1.
+int split_for(int rows, int nb) {
+    int split = 1;
+    while ((nb + split - 1) / split > 16 || (rows / 64 * split < 128 && split * 2 <= nb)) split *= 2;
+    int kc = (nb + split - 1) / split;
+    return (nb + kc - 1) / kc;
+}
+static void reduce(Cu *cu, int split, int n, CUdeviceptr y, unsigned acc) {
+    unsigned nn = n, ns = split;
+    void *ra[] = {&cu->ws, &y, &nn, &ns, &acc};
+    CK(cuLaunchKernel(cu->splitk_reduce, (nn + 255) / 256, 1, 1, 256, 1, 1, 0, cu->st, ra, NULL));
+}
 void k_matvec_nt(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf x, CUdeviceptr y, int acc) {
-    int i = ntok == 1 ? 0 : ntok == 2 ? 1 : ntok == 4 ? 2 : 3, nt = 1 << i;
-    if (ntok % nt || rows % (4 * QE_MV_ROWS[i]) || (type != GT_Q4_K && type != GT_Q6_K)) { fprintf(stderr, "k_matvec_nt: bad shape\n"); exit(1); }
-    unsigned r = rows, nb = cols / 256, a = acc, ng = ntok / nt;
-    void *args[] = {&w, &x.q, &x.d, &x.s, &y, &r, &nb, &a, &ng};
-    CK(cuLaunchKernel(cu->mvn[type == GT_Q6_K][i], (rows / (4 * QE_MV_ROWS[i])) * ng, 1, 1, 128, 1, 1, 0, cu->st, args, NULL));
+    if (rows % 128 || cols % 256 || (type != GT_Q4_K && type != GT_Q6_K)) { fprintf(stderr, "k_matvec_nt: bad shape/type\n"); exit(1); }
+    unsigned r = rows, nb = cols / 256, a = acc;
+    int split = split_for(rows, nb); unsigned kc = (nb + split - 1) / split;
+    for (int t0 = 0; t0 < ntok;) {
+        int T = ntok - t0 >= 4 ? 4 : ntok - t0 >= 2 ? 2 : 1, i = T == 4 ? 2 : T == 2 ? 1 : 0;
+        Q8Buf xt = q8_at(x, cols, t0);
+        CUdeviceptr yt = y + (size_t)t0 * rows * 4, dst = split > 1 ? cu->ws : yt;
+        if ((size_t)split * T * rows * 4 > cu->ws_bytes) { fprintf(stderr, "k_matvec_nt: workspace too small\n"); exit(1); }
+        void *args[] = {&w, &xt.q, &xt.d, &xt.s, &dst, &r, &nb, &a, &kc};
+        CK(cuLaunchKernel(cu->ordmv[type == GT_Q6_K][i], rows / 128, split, 1, 128, 1, 1, 0, cu->st, args, NULL));
+        if (split > 1) reduce(cu, split, T * rows, yt, a);
+        t0 += T;
+    }
+}
+void k_matvec(Cu *cu, int type, CUdeviceptr w, int rows, int cols, Q8Buf x, CUdeviceptr y, int acc) {
+    k_matvec_nt(cu, type, w, rows, cols, 1, x, y, acc);
 }
 void k_gemm(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf x, CUdeviceptr y, int acc) {
     int i = ntok == 8 ? 0 : ntok == 16 ? 1 : ntok == 32 ? 2 : ntok == 64 ? 3 : -1;
     int rc = (int)cu->gemm_rows[type == GT_Q6_K][i < 0 ? 0 : i];
     if (i < 0 || rows % rc || (type != GT_Q4_K && type != GT_Q6_K)) { fprintf(stderr, "k_gemm: bad shape/type\n"); exit(1); }
     unsigned r = rows, nb = cols / 256, a = acc;
-    // split-K so that every SM has enough warps in flight (>= 16 CTAs/SM for ntok<=8, >= 4 otherwise; tuned on test_gemm). Partials go to a
-    // workspace and are summed in split order by splitk_reduce: deterministic, unlike float atomics.
-    int ctas = rows / rc, split = 1;
-    while (ctas * split < 34 * (ntok <= 8 ? 16 : 4) && split * 2 <= (int)nb) split *= 2;
+    // split-K partials go to a workspace and are summed in split order by splitk_reduce (deterministic, unlike float
+    // atomics); the split depends on the shape only, so k_matvec_nt sums in the same order
+    int split = split_for(rows, nb);
     unsigned kc = (nb + split - 1) / split;
-    split = (nb + kc - 1) / kc;
     CUdeviceptr dst = y;
     if (split > 1) {
         if ((size_t)split * ntok * rows * 4 > cu->ws_bytes) { fprintf(stderr, "k_gemm: workspace too small\n"); exit(1); }
@@ -169,11 +179,7 @@ void k_gemm(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf
     }
     void *args[] = {&w, &x.q, &x.d, &x.s, &dst, &r, &nb, &a, &kc};
     CK(cuLaunchKernel(cu->gemm[type == GT_Q6_K][i], rows / rc, split, 1, 256, 1, 1, 0, cu->st, args, NULL));
-    if (split > 1) {
-        unsigned n = ntok * rows, ns = split;
-        void *ra[] = {&cu->ws, &y, &n, &ns, &a};
-        CK(cuLaunchKernel(cu->splitk_reduce, (n + 255) / 256, 1, 1, 256, 1, 1, 0, cu->st, ra, NULL));
-    }
+    if (split > 1) reduce(cu, split, ntok * rows, y, a);
 }
 
 // ---------------- pinned host memory on transparent huge pages ----------------
@@ -196,7 +202,7 @@ void cu_thp_pin(void *p, size_t n, int devmap) {
 // ---------------- bulk upload ----------------
 // Worker threads pread 2 MB chunks of the file, in file order, (page cache -> pinned buffer: no page faults, no mmap faults)
 // and stream them to the device with async copies on their own stream, so reads overlap PCIe DMA.
-// Q6_K chunks land in a per-worker device scratch and repack_q6k scatters them into the SoA layout.
+// Q4_K / Q6_K weight chunks land in a per-worker device scratch and repack_q{4,6}k_il scatter them into the interleaved layout.
 #define UP_CHUNK ((size_t)2 << 20)
 #define UP_NBUF 4
 typedef struct { const UpJob *j; size_t b0, b1; } UpChunk;
@@ -220,15 +226,16 @@ static void *up_worker(void *arg) {
         int b = k % UP_NBUF;
         CK(cuEventSynchronize(ev[b]));   // the previous copy out of this buffer has finished
         read_full(u->fd, buf[b], n, (size_t)(t->data - u->base) + c->b0);
-        if (t->type != GT_Q6_K) {
+        if (!is_il(t)) {
             CK(cuMemcpyHtoDAsync(c->j->dst + c->b0, buf[b], n, s));
         } else {
             if (!scr[b]) CK(cuMemAlloc(&scr[b], UP_CHUNK));
             CK(cuMemcpyHtoDAsync(scr[b], buf[b], n, s));
             CUdeviceptr dst = c->j->dst;
-            unsigned nbk = (unsigned)(t->nbytes / sizeof(BlockQ6K)), i0 = (unsigned)(c->b0 / sizeof(BlockQ6K)), m = (unsigned)(n / sizeof(BlockQ6K));
-            void *a[] = {&scr[b], &dst, &nbk, &i0, &m};
-            CK(cuLaunchKernel(u->cu->repack_q6k, (m + 127) / 128, 1, 1, 128, 1, 1, 0, s, a, NULL));
+            int q6 = t->type == GT_Q6_K; size_t bs = q6 ? sizeof(BlockQ6K) : 144;
+            unsigned nbk = (unsigned)(t->nbytes / bs), nb = (unsigned)(t->dims[0] / 256), i0 = (unsigned)(c->b0 / bs), m = (unsigned)(n / bs);
+            void *a4[] = {&scr[b], &dst, &nb, &i0, &m}, *a6[] = {&scr[b], &dst, &nbk, &nb, &i0, &m};
+            CK(cuLaunchKernel(u->cu->repack_il[q6], (m + 127) / 128, 1, 1, 128, 1, 1, 0, s, q6 ? a6 : a4, NULL));
         }
         CK(cuEventRecord(ev[b], s));
     }
@@ -249,7 +256,7 @@ void cu_upload_all(Cu *cu, int fd, const uint8_t *base, const UpJob *jobs, int n
     UpCtx u = {cu, fd, base, malloc(sizeof(UpChunk) * cap), 0, 0, PTHREAD_MUTEX_INITIALIZER};
     for (int i = 0; i < n; i++) {
         const GTensor *t = jobs[i].t;
-        size_t unit = t->type == GT_Q6_K ? sizeof(BlockQ6K) : 4096, step = UP_CHUNK / unit * unit;
+        size_t unit = !is_il(t) ? 4096 : t->type == GT_Q6_K ? sizeof(BlockQ6K) : 144, step = UP_CHUNK / unit * unit;
         for (size_t b = 0; b < t->nbytes; b += step)
             u.ch[u.nch++] = (UpChunk){&jobs[i], b, b + step < t->nbytes ? b + step : t->nbytes};
     }

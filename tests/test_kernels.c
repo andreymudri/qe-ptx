@@ -35,7 +35,7 @@ static float rnd(void) { return (float)rand() / RAND_MAX * 2 - 1; }
 
 static void test_matvec(Cu *cu, const char *name, const GTensor *t, Q8Buf xq, const float *xdq) {
     int rows = (int)t->dims[1], cols = (int)t->dims[0];
-    CUdeviceptr w = cu_upload_tensor(t), y = cu_alloc(4 * rows);
+    CUdeviceptr w = cu_upload_weight(t), y = cu_alloc(4 * rows);
     float *ref = malloc(4 * rows), *got = malloc(4 * rows);
     ref_matvec(t, xdq, ref, 16);
     k_matvec(cu, t->type, w, rows, cols, xq, y, 0);
