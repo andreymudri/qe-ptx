@@ -79,12 +79,12 @@ int main(int argc, char **argv) {
     Qwen3W w; qwen3_bind(&w, &g, 64);
     Cu cu; cu_init(&cu, slurp(argv[2]), slurp(argv[3]), slurp(argv[4]));
     int l4 = 0; while (l4 < w.c.n_layer && w.L[l4].down->type != 12) l4++;   // a layer whose ffn_down is Q4_K
-    int ms[] = {2, 4, 8, 16, 64};
-    for (int i = 0; i < 5; i++) {
+    int ms[] = {1, 2, 4, 8, 16, 64};
+    for (int i = 0; i < 6; i++) {
         run_mv(&cu, "attn_q", w.L[0].q, ms[i]); run_mv(&cu, "attn_v", w.L[0].v, ms[i]); run_mv(&cu, "ffn_up", w.L[0].up, ms[i]);
         run_mv(&cu, "ffn_down", w.L[0].down, ms[i]); run_mv(&cu, "down_q4k", w.L[l4].down, ms[i]);
     }
-    run_mv(&cu, "output", w.out, 8);
+    run_mv(&cu, "output", w.out, 1); run_mv(&cu, "output", w.out, 8);
     int bs[] = {8, 16, 32, 64};
     for (int i = 0; i < 4; i++) {
         run(&cu, "attn_q", w.L[0].q, bs[i]); run(&cu, "attn_v", w.L[0].v, bs[i]); run(&cu, "ffn_up", w.L[0].up, bs[i]);

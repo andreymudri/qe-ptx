@@ -47,12 +47,19 @@ static void *embd_fill(void *a) {
     return NULL;
 }
 
-// y[B][rows] (+)= W x. B = 1: matvec; B <= 8 or any B with exact: multi-token matvec, bit-identical per row
-// to the B = 1 path (prefill, small batches); otherwise the int8 tensor-core GEMM.
+// y[B][rows] (+)= W x. B <= 8, or any B when capturing prefill: multi-token matvec (B = 1: 2 rows per warp),
+// bit-identical per row to matvec_q4k/q6k in kernels.ptx; otherwise the int8 tensor-core GEMM.
 static void mm(Engine *e, int B, int type, CUdeviceptr w, int rows, int cols, CUdeviceptr y, int acc) {
-    if (B == 1) k_matvec(&e->cu, type, w, rows, cols, e->hq, y, acc);
-    else if (B <= 8 || e->exact) k_matvec_nt(&e->cu, type, w, rows, cols, B, e->hq, y, acc);
+    if (B <= 8 || e->exact) k_matvec_nt(&e->cu, type, w, rows, cols, B, e->hq, y, acc);
     else k_gemm(&e->cu, type, w, rows, cols, B, e->hq, y, acc);
+}
+
+// QE_PROFILE: one un-captured step with an event after every launch, summed per kernel kind
+static int prof_on, prof_n; static CUevent prof_ev[1024]; static const char *prof_name[1024];
+static void prof(Engine *e, const char *name) {
+    if (!prof_on) return;
+    if (!prof_ev[prof_n]) CK(cuEventCreate(&prof_ev[prof_n], 0));
+    prof_name[prof_n] = name; CK(cuEventRecord(prof_ev[prof_n++], e->cu.st));
 }
 
 // One forward step for B rows. state: [B][4] (tok, pos, ...). kvctx: KV slots per row's cache; 0 makes every
@@ -61,26 +68,43 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int kvctx, int hea
     Cu *cu = &e->cu; const Qwen3Cfg *c = &e->w.c;
     const int D = c->dim, F = c->ffn, HD = c->head_dim, QD = c->n_head * HD, KVD = c->n_kv * HD, ctx = kvctx;
     k_embed(cu, B, e->embd, D / 256, state, e->x);
+    prof(e, "embed");
     for (int l = 0; l < c->n_layer; l++) {
         DevLayer *L = &e->L[l];
         k_rmsnorm_q8(cu, B, e->x, L->attn_norm, D, c->eps, e->hq);
+        prof(e, "rmsnorm");
         mm(e, B, L->tq, L->q, QD, D, e->q, 0);
+        prof(e, "mm_q");
         mm(e, B, L->tk, L->k, KVD, D, e->k, 0);
+        prof(e, "mm_k");
         mm(e, B, L->tv, L->v, KVD, D, e->v, 0);
+        prof(e, "mm_v");
         k_qk_norm_rope(cu, B, ctx, e->q, e->k, e->v, L->q_norm, L->k_norm, e->rope, state, e->kc[l], e->vc[l], c->eps, c->n_head, c->n_kv);
+        prof(e, "qknorm_rope");
         k_attn(cu, B, ctx, e->q, e->kc[l], e->vc[l], state, e->att, c->n_head, c->n_kv, 1.0f / sqrtf((float)HD));
+        prof(e, "attn");
         k_q8_act(cu, B, 0, e->att, 0, QD, e->hq);
+        prof(e, "q8_act");
         mm(e, B, L->to, L->o, D, QD, e->x, 1);
+        prof(e, "mm_o");
         k_rmsnorm_q8(cu, B, e->x, L->ffn_norm, D, c->eps, e->hq);
+        prof(e, "rmsnorm");
         mm(e, B, L->tg, L->gate, F, D, e->gbuf, 0);
+        prof(e, "mm_gate");
         mm(e, B, L->tu, L->up, F, D, e->ubuf, 0);
+        prof(e, "mm_up");
         k_q8_act(cu, B, 1, e->gbuf, e->ubuf, F, e->hq);
+        prof(e, "silu_q8");
         mm(e, B, L->td, L->down, D, F, e->x, 1);
+        prof(e, "mm_down");
     }
     if (!head) return;
     k_rmsnorm_q8(cu, B, e->x, e->out_norm, D, c->eps, e->hq);
+    prof(e, "rmsnorm");
     mm(e, B, e->t_out, e->out, c->vocab, D, e->logits, 0);
+    prof(e, "mm_output");
     k_argmax_step(cu, B, e->ctx, e->logits, c->vocab, state, e->prompt, e->hist);
+    prof(e, "argmax");
 }
 static void enqueue_step(Engine *e, int B) { enqueue_body(e, B, e->state, e->ctx, 1); }
 
@@ -129,16 +153,47 @@ static CUgraphExec graph_for(Engine *e, int B) {
     return e->step[i];
 }
 
+// KV cache, RoPE table, prompt and history buffers for ctx positions per sequence. Sized per request by the CLI
+// (prompt + tokens to generate), so a short chat does not reserve 4096 slots of KV. Re-sizing drops the graphs.
+int engine_ctx(Engine *e, int ctx) {
+    if (ctx > 4096) { fprintf(stderr, "ctx > 4096 not supported by attn_decode (shared-memory scores)\n"); return -1; }
+    if (ctx <= e->ctx) return 0;
+    const Qwen3Cfg *c = &e->w.c;
+    const int HD = c->head_dim, KVD = c->n_kv * HD, bmax = e->bmax;
+    if (e->ctx) {   // grow: free the old buffers and every captured graph (they hold the old pointers)
+        for (int l = 0; l < c->n_layer; l++) { CK(cuMemFree(e->kc[l])); CK(cuMemFree(e->vc[l])); }
+        CK(cuMemFree(e->rope)); CK(cuMemFree(e->prompt)); CK(cuMemFree(e->hist));
+        for (int i = 0; i < QE_NGRAPH; i++) if (e->step[i]) { CK(cuGraphExecDestroy(e->step[i])); e->step[i] = 0; }
+        for (int i = 0; i < 10; i++) if (e->pre[i]) { CK(cuGraphExecDestroy(e->pre[i])); e->pre[i] = 0; }
+    } else {
+        e->kc = calloc(c->n_layer, sizeof(CUdeviceptr)); e->vc = calloc(c->n_layer, sizeof(CUdeviceptr));
+    }
+    e->ctx = ctx;
+    for (int l = 0; l < c->n_layer; l++) {   // no zeroing: attention reads only written slots
+        CK(cuMemAlloc(&e->kc[l], (size_t)2 * bmax * ctx * KVD)); CK(cuMemAlloc(&e->vc[l], (size_t)2 * bmax * ctx * KVD));
+    }
+    // exact RoPE table, double precision on the host
+    float *rope = malloc(sizeof(float) * 2 * ctx * (HD / 2));
+    for (int p = 0; p < ctx; p++)
+        for (int i = 0; i < HD / 2; i++) {
+            double th = p * pow((double)c->rope_base, -2.0 * i / HD);
+            rope[(p * (HD / 2) + i) * 2] = (float)cos(th); rope[(p * (HD / 2) + i) * 2 + 1] = (float)sin(th);
+        }
+    e->rope = cu_alloc(sizeof(float) * 2 * ctx * (HD / 2)); cu_h2d(e->rope, rope, sizeof(float) * 2 * ctx * (HD / 2)); free(rope);
+    e->prompt = cu_alloc(4 * (size_t)bmax * ctx); e->hist = cu_alloc(4 * (size_t)bmax * ctx);
+    graph_for(e, 1);
+    return 0;
+}
+
 int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     double t0 = now();
     memset(e, 0, sizeof *e);
-    if (ctx > 4096) { fprintf(stderr, "ctx > 4096 not supported by attn_decode (shared-memory scores)\n"); return -1; }
     if (bmax > 64) { fprintf(stderr, "bmax > 64 unsupported\n"); return -1; }
     bmax = graph_round(bmax);
-    e->ctx = ctx; e->bmax = bmax;
+    e->bmax = bmax;
     pthread_t cth; pthread_create(&cth, NULL, cu_init_thread, e);   // driver init + context overlap the parsing below
     if (gguf_open(&e->g, path)) return -1;
-    qwen3_bind(&e->w, &e->g, ctx);
+    qwen3_bind(&e->w, &e->g, 4096);
     e->tok = tok_load(&e->g);
     double ta = now();
     pthread_join(cth, NULL);
@@ -153,14 +208,12 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     e->out_norm = up(e, e->w.out_norm, NULL);
     e->out = up(e, e->w.out, &e->t_out);
     e->L = calloc(c->n_layer, sizeof(DevLayer));
-    e->kc = calloc(c->n_layer, sizeof(CUdeviceptr)); e->vc = calloc(c->n_layer, sizeof(CUdeviceptr));
     for (int l = 0; l < c->n_layer; l++) {
         const LayerW *W = &e->w.L[l]; DevLayer *L = &e->L[l];
         L->attn_norm = up(e, W->attn_norm, NULL); L->ffn_norm = up(e, W->ffn_norm, NULL);
         L->q_norm = up(e, W->q_norm, NULL); L->k_norm = up(e, W->k_norm, NULL);
         L->q = up(e, W->q, &L->tq); L->k = up(e, W->k, &L->tk); L->v = up(e, W->v, &L->tv); L->o = up(e, W->o, &L->to);
         L->gate = up(e, W->gate, &L->tg); L->up = up(e, W->up, &L->tu); L->down = up(e, W->down, &L->td);
-        CK(cuMemAlloc(&e->kc[l], (size_t)2 * bmax * ctx * KVD)); CK(cuMemAlloc(&e->vc[l], (size_t)2 * bmax * ctx * KVD));   // no zeroing: attention reads only written slots
     }
     double tu = now();
     cu_upload_all(&e->cu, e->g.fd, e->g.base, up_jobs, up_n, getenv("QE_UPTHREADS") ? atoi(getenv("QE_UPTHREADS")) : 2);
@@ -174,18 +227,9 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     e->att = cu_alloc(4 * B * QD); e->gbuf = cu_alloc(4 * B * F); e->ubuf = cu_alloc(4 * B * F);
     e->logits = cu_alloc(4 * (size_t)bmax * c->vocab);
     e->hq = cu_q8_alloc((int)B * (F > QD ? F : QD));
-    // exact RoPE table, double precision on the host
-    float *rope = malloc(sizeof(float) * 2 * ctx * (HD / 2));
-    for (int p = 0; p < ctx; p++)
-        for (int i = 0; i < HD / 2; i++) {
-            double th = p * pow((double)c->rope_base, -2.0 * i / HD);
-            rope[(p * (HD / 2) + i) * 2] = (float)cos(th); rope[(p * (HD / 2) + i) * 2 + 1] = (float)sin(th);
-        }
-    e->rope = cu_alloc(sizeof(float) * 2 * ctx * (HD / 2)); cu_h2d(e->rope, rope, sizeof(float) * 2 * ctx * (HD / 2)); free(rope);
     e->state = cu_alloc(16 * (size_t)bmax); e->pstate = cu_alloc(16 * 64);
-    e->prompt = cu_alloc(4 * (size_t)bmax * ctx); e->hist = cu_alloc(4 * (size_t)bmax * ctx);
     double td = now();
-    graph_for(e, 1);
+    if (ctx > 0 && engine_ctx(e, ctx)) return -1;
     // weights live on the GPU and the tokenizer copied its strings: drop the 5 GB file mapping
     gguf_close(&e->g);
     e->load_s = now() - t0;
@@ -204,11 +248,28 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
     cu_h2d(e->prompt, prompt, sizeof(int) * np);
     cu_h2d(e->state, st, 16);
     if (np > 1) prefill_graph(e, prefill_rows(np - 1 < 64 ? np - 1 : 64));   // capture outside the timing
+    if (getenv("QE_PROFILE")) {   // one plain step at position 0 (state rewritten below), per-kernel times
+        cu_h2d(e->state, st, 16);
+        prof_on = 1; prof_n = 0; prof(e, "start"); enqueue_step(e, 1); prof_on = 0;
+        CK(cuStreamSynchronize(cu->st));
+        const char *kinds[32]; double sum[32]; int cnt[32], nk = 0; double tot = 0;
+        for (int i = 1; i < prof_n; i++) {
+            float ms; CK(cuEventElapsedTime(&ms, prof_ev[i - 1], prof_ev[i])); tot += ms;
+            int k = 0; while (k < nk && strcmp(kinds[k], prof_name[i])) k++;
+            if (k == nk) { kinds[nk] = prof_name[i]; sum[nk] = 0; cnt[nk++] = 0; }
+            sum[k] += ms; cnt[k]++;
+        }
+        for (int k = 0; k < nk; k++) fprintf(stderr, "[prof] %-12s %4d x %8.1f us = %7.3f ms (%4.1f%%)\n", kinds[k], cnt[k], sum[k] * 1e3 / cnt[k], sum[k], 100 * sum[k] / tot);
+        fprintf(stderr, "[prof] total %.3f ms (un-graphed, events between launches)\n", tot);
+        cu_h2d(e->state, st, 16);
+    }
     CUevent ev0, ev1, ev2; CK(cuEventCreate(&ev0, 0)); CK(cuEventCreate(&ev1, 0)); CK(cuEventCreate(&ev2, 0));
     CK(cuEventRecord(ev0, cu->st));
     prefill(e, prompt, np - 1);                 // KV of positions 0..np-2
     CK(cuGraphLaunch(g, cu->st));               // last prompt token -> hist[np] = first generated token
     CK(cuEventRecord(ev1, cu->st));
+    CK(cuEventSynchronize(ev1));                // first token ready: wall-clock mark for startup measurements
+    { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); e->first_token_unix = ts.tv_sec + ts.tv_nsec * 1e-9; }
     int n = 1;
     if (on_token || stop_eos) {
         CK(cuStreamSynchronize(cu->st));

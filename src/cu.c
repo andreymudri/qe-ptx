@@ -21,6 +21,8 @@ static CUstream cu_stream;
 void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
     CK(cuInit(0)); CUdevice dev; CK(cuDeviceGet(&dev, 0));
     CK(cuCtxCreate(&cu->ctx, NULL, 0, dev));
+    // no kernel uses local memory, printf or device malloc (ptxas: 0-byte stack frames): drop their reservations (-34 MiB)
+    CK(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 0)); CK(cuCtxSetLimit(CU_LIMIT_PRINTF_FIFO_SIZE, 0)); CK(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 0));
     CK(cuStreamCreate(&cu->st, CU_STREAM_NON_BLOCKING));
     cu_stream = cu->st;
     char log[16384] = {0};
@@ -44,10 +46,10 @@ void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
     CK(cuModuleGetFunction(&cu->splitk_reduce, cu->mod_mma, "splitk_reduce"));
     r = cuModuleLoadDataEx(&cu->mod_mv, ptx_mv, 3, o, v);
     if (r != CUDA_SUCCESS) { fprintf(stderr, "PTX JIT (mv) failed:\n%s\n", log); exit(1); }
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         char n[32];
-        snprintf(n, sizeof n, "matvec_q4k_nt%d", 2 << i); CK(cuModuleGetFunction(&cu->mvn[0][i], cu->mod_mv, n));
-        snprintf(n, sizeof n, "matvec_q6k_nt%d", 2 << i); CK(cuModuleGetFunction(&cu->mvn[1][i], cu->mod_mv, n));
+        snprintf(n, sizeof n, "matvec_q4k_nt%d", 1 << i); CK(cuModuleGetFunction(&cu->mvn[0][i], cu->mod_mv, n));
+        snprintf(n, sizeof n, "matvec_q6k_nt%d", 1 << i); CK(cuModuleGetFunction(&cu->mvn[1][i], cu->mod_mv, n));
     }
     cu->ws_bytes = (size_t)4 << 20;    // split-K partials: split * ntok * rows floats; max over the model's shapes = 4 MiB
     cu->ws = cu_alloc(cu->ws_bytes);
@@ -111,9 +113,12 @@ Q8Buf q8_at(Q8Buf b, int n, int t) {
     return r;
 }
 
-static const int QE_MV_ROWS[3] = {4, 8, 4};   // rows per warp for 2, 4, 8 tokens (tools/gen_mv.py ROWS)
+#ifndef QE_MV1_ROWS
+#define QE_MV1_ROWS 2
+#endif
+static const int QE_MV_ROWS[4] = {QE_MV1_ROWS, 4, 8, 4};   // rows per warp for 1, 2, 4, 8 tokens (tools/gen_mv.py ROWS)
 void k_matvec_nt(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf x, CUdeviceptr y, int acc) {
-    int i = ntok == 2 ? 0 : ntok == 4 ? 1 : 2, nt = 2 << i;
+    int i = ntok == 1 ? 0 : ntok == 2 ? 1 : ntok == 4 ? 2 : 3, nt = 1 << i;
     if (ntok % nt || rows % (4 * QE_MV_ROWS[i]) || (type != GT_Q4_K && type != GT_Q6_K)) { fprintf(stderr, "k_matvec_nt: bad shape\n"); exit(1); }
     unsigned r = rows, nb = cols / 256, a = acc, ng = ntok / nt;
     void *args[] = {&w, &x.q, &x.d, &x.s, &y, &r, &nb, &a, &ng};

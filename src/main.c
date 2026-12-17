@@ -48,14 +48,16 @@ int main(int argc, char **argv) {
     }
     if (!nprompts) prompts[nprompts++] = "Hello! Who are you?";
     if (batch < 1 || batch > 64) { fprintf(stderr, "--batch must be 1..64\n"); return 2; }
-    if (!ctx) ctx = batch == 1 ? 4096 : 320;   // KV slots per sequence (batch: fits B=32 in 8 GB with fp16 KV)
+    // KV slots per sequence: --ctx, else exactly what the request needs (longest prompt + n), set after tokenizing
     Engine e;
-    if (engine_load(&e, model, ctx, batch)) return 1;
+    if (engine_load(&e, model, 0, batch)) return 1;
+    const int cap = 4096;
     size_t fr, tot;
     if (batch == 1 && nprompts == 1) {
-        int *p = malloc(sizeof(int) * ctx), *out = malloc(sizeof(int) * (n + 1));
+        int *p = malloc(sizeof(int) * cap), *out = malloc(sizeof(int) * (n + 1));
         char *text = chat(prompts[0], raw);
-        int np = tok_encode(e.tok, text, 1, p, ctx);
+        int np = tok_encode(e.tok, text, 1, p, cap);
+        if (engine_ctx(&e, ctx ? ctx : (np + n < cap ? np + n : cap))) return 1;
         double tp, td;
         int got = engine_generate(&e, p, np, n, !bench, out, &tp, &td, bench ? NULL : print_tok);
         if (bench) for (int i = 0; i < got; i++) print_tok(&e, out[i]);
@@ -65,8 +67,9 @@ int main(int argc, char **argv) {
         double dec = got > 1 ? (got - 1) / td : 0;
         if (json)
             printf("{\"load_s\":%.3f,\"prompt_tokens\":%d,\"prefill_s\":%.4f,\"prefill_tok_s\":%.1f,\"gen_tokens\":%d,"
-                   "\"decode_s\":%.4f,\"decode_tok_s\":%.2f,\"weight_bytes\":%zu,\"rss_kb\":%ld,\"vram_used_mib\":%.0f}\n",
-                   e.load_s, np, tp, np / tp, got, td, dec, e.weight_bytes, rss_kb(), (tot - fr) / 1048576.0);
+                   "\"decode_s\":%.4f,\"decode_tok_s\":%.2f,\"weight_bytes\":%zu,\"rss_kb\":%ld,\"vram_used_mib\":%.0f,\"ctx\":%d,"
+                   "\"first_token_unix\":%.4f}\n",
+                   e.load_s, np, tp, np / tp, got, td, dec, e.weight_bytes, rss_kb(), (tot - fr) / 1048576.0, e.ctx, e.first_token_unix);
         else
             fprintf(stderr, "[qe] load %.2f s | prompt %d tok in %.3f s (%.0f tok/s) | gen %d tok, %.2f tok/s | RSS %ld MiB\n",
                     e.load_s, np, tp, np / tp, got, dec, rss_kb() / 1024);
@@ -75,9 +78,11 @@ int main(int argc, char **argv) {
     // batched: B sequences in lock-step, fixed n tokens each (no EOS stop)
     int *tp[64], np[64];
     for (int s = 0; s < batch; s++) {
-        tp[s] = malloc(sizeof(int) * ctx);
-        np[s] = tok_encode(e.tok, chat(prompts[s % nprompts], raw), 1, tp[s], ctx);
+        tp[s] = malloc(sizeof(int) * cap);
+        np[s] = tok_encode(e.tok, chat(prompts[s % nprompts], raw), 1, tp[s], cap);
     }
+    int maxnp = 0; for (int s = 0; s < batch; s++) if (np[s] > maxnp) maxnp = np[s];
+    if (engine_ctx(&e, ctx ? ctx : (maxnp + n < cap ? maxnp + n : cap))) return 1;
     int *out = malloc(sizeof(int) * (size_t)batch * n);
     double tt;
     engine_generate_batch(&e, batch, (const int *const *)tp, np, n, out, &tt);
@@ -92,7 +97,7 @@ int main(int argc, char **argv) {
     if (json)
         printf("{\"batch\":%d,\"gen_tokens_per_seq\":%d,\"total_s\":%.4f,\"aggregate_tok_s\":%.1f,\"load_s\":%.3f,\"ctx\":%d,"
                "\"rss_kb\":%ld,\"vram_used_mib\":%.0f}\n",
-               batch, n, tt, (double)batch * n / tt, e.load_s, ctx, rss_kb(), (tot - fr) / 1048576.0);
+               batch, n, tt, (double)batch * n / tt, e.load_s, e.ctx, rss_kb(), (tot - fr) / 1048576.0);
     else
         fprintf(stderr, "[qe] batch %d x %d tok in %.3f s: %.1f tok/s aggregate | load %.2f s\n", batch, n, tt, (double)batch * n / tt, e.load_s);
     return 0;

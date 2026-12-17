@@ -30,10 +30,13 @@ typedef struct {
     CUgraphExec step[QE_NGRAPH], pre[10];  // pre: prefill graphs for 2, 4, 8, 16, ..., 64 positions
     int exact;                             // capturing a prefill graph: multi-token matvec for every B
     double load_s;
+    double first_token_unix;   // CLOCK_REALTIME when the first generated token was ready (engine_generate)
     size_t weight_bytes;
 } Engine;
 
+// ctx = KV slots per sequence; 0 defers the ctx-sized buffers to engine_ctx (e.g. after tokenizing the prompt)
 int engine_load(Engine *e, const char *model_path, int ctx, int bmax);
+int engine_ctx(Engine *e, int ctx);   // allocate / grow to ctx slots (<= 4096)
 // Single sequence. Stops early at EOS if stop_eos. Returns number generated.
 // on_token (may be NULL) is called per generated token; it forces a per-token sync.
 int engine_generate(Engine *e, const int *prompt, int n_prompt, int n_gen, int stop_eos, int *out,
