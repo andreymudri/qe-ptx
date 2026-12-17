@@ -2,6 +2,5 @@ B=2: min first-divergence 64/64, all-64-identical 2/2 -> ok
 B=4: min first-divergence 64/64, all-64-identical 4/4 -> ok
 B=8: min first-divergence 64/64, all-64-identical 8/8 -> ok
 B=16: min first-divergence 64/64, all-64-identical 16/16 -> ok
-B=20: min first-divergence 64/64, all-64-identical 20/20 -> ok
 B=32: min first-divergence 64/64, all-64-identical 32/32 -> ok
 batch test: PASS
