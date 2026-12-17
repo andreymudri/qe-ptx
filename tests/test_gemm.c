@@ -104,6 +104,24 @@ static void run_multi(Cu *cu, int n, const GTensor *const *t, int ntok) {
     fails += !ok;
     cuMemFree(xd); cuMemFree(q.q); cuMemFree(q.d); cuMemFree(q.s); free(x);
 }
+// the engine's bulk upload (pread chunks + GPU repack_q{4,6}k_il) vs the host repack of cu_upload_weight: every byte
+static void run_upload(Cu *cu, const GGUF *g, const GTensor *const *t, int n) {
+    UpJob jobs[8]; CUdeviceptr ref[8];
+    for (int i = 0; i < n; i++) { jobs[i] = (UpJob){t[i], cu_alloc(t[i]->nbytes)}; ref[i] = cu_upload_weight(t[i]); }
+    for (int threads = 1; threads <= 2; threads++) {
+        for (int i = 0; i < n; i++) CK(cuMemsetD8(jobs[i].dst, 0xA5, t[i]->nbytes));
+        cu_upload_all(cu, g->fd, g->base, jobs, n, threads);
+        int ok = 1;
+        for (int i = 0; i < n; i++) {
+            uint8_t *a = malloc(t[i]->nbytes), *b = malloc(t[i]->nbytes);
+            cu_d2h(a, jobs[i].dst, t[i]->nbytes); cu_d2h(b, ref[i], t[i]->nbytes);
+            ok &= !memcmp(a, b, t[i]->nbytes); free(a); free(b);
+        }
+        printf("bulk upload (GPU repack, %d thread%s) == host repack, %d tensors: %s\n", threads, threads > 1 ? "s" : "", n, ok ? "yes ok" : "NO FAIL");
+        fails += !ok;
+    }
+    for (int i = 0; i < n; i++) { cuMemFree(jobs[i].dst); cuMemFree(ref[i]); }
+}
 // rmsnorm_q8 vs a host emulation of its exact float sequence (fma chain per thread, butterfly sums,
 // div.rn / sqrt.rn / rcp.rn, round-to-nearest-even): every byte and scale must match
 #pragma GCC push_options
@@ -152,6 +170,10 @@ int main(int argc, char **argv) {
     Cu cu; cu_init(&cu, slurp(argv[2]), slurp(argv[3]), slurp(argv[4]));
     int l4 = 0; while (l4 < w.c.n_layer && w.L[l4].down->type != 12) l4++;   // a layer whose ffn_down is Q4_K
     run_rms(&cu, w.L[0].attn_norm, w.c.eps);
+    {   // Q4_K and Q6_K tensors of several sizes (all > one 2 MB upload chunk), the norms (not repacked)
+        const GTensor *up[6] = {w.L[0].q, w.L[0].v, w.L[0].down, w.L[l4].down, w.out, w.L[0].attn_norm};
+        run_upload(&cu, &g, up, 6);
+    }
     int lv4 = 0; while (lv4 < w.c.n_layer && w.L[lv4].v->type != 12) lv4++;   // a layer whose attn_v is Q4_K
     const GTensor *qkv[3] = {w.L[lv4].q, w.L[lv4].k, w.L[lv4].v}, *gu[2] = {w.L[0].gate, w.L[0].up};
     int lv6 = 0; while (lv6 < w.c.n_layer && w.L[lv6].v->type != 14) lv6++;   // a layer whose attn_v is Q6_K

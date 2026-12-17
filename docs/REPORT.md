@@ -176,7 +176,7 @@ cd proofs && lake build                       # Lean 4 theorems
   ~1e-2): against llama.cpp's greedy ids it diverges at tokens 47 / 0 / 56 (f16: 52 / 37 / 56). The token-0
   divergence on prompt 1 is a near-tie: "Here's" beats "Sure!" by 0.015 logits (old build: "Sure!" by 0.012),
   so `tests/test_engine.py --kv8` accepts an earlier divergence only where qe's two best logits are its pick and
-  llama.cpp's, less than 0.05 apart, and prints the margin.
+  llama.cpp's, less than 0.05 apart, prints the margin, and allows this for at most one of the three prompts.
 - The tok/J rows of the main table are at stock clocks (200 W cap); see the energy section for locked clocks.
 - Batched GEMMs reach 8–20% of int8 peak. There is no profiler on this machine (ncu/nsys are absent), so the
   remaining limit was found by ablation only.
@@ -189,6 +189,9 @@ cd proofs && lake build                       # Lean 4 theorems
 - Exactness is tested kernel by kernel: `test_gemm` checks with memcmp that the GEMM equals the matvec (every
   shape, B = 8..64, acc 0 and 1), that multi-token matvecs equal single-token ones, that the multi-matrix
   launches equal separate launches (Q4_K / Q6_K mixes), and `rmsnorm_q8` against a host emulation of its float
-  sequence; `test_kernels` checks the matvec against the fp32 CPU reference (rel. error ≤ 3e-7).
+  sequence; `test_kernels` checks the matvec against the fp32 CPU reference (rel. error ≤ 3e-7); `test_gemm` also
+  compares the engine's bulk upload (GPU repack, 1 and 2 threads) with the host repack byte for byte.
+  `test_prefill.py` checks chunked prefill against one-token-per-step prefill for prompts of 1 to 150 tokens
+  (every padded chunk size, two and three chunks); with the chunk offset removed from the positions it fails.
 - Single-stream is 1.3% below the previous build (78.39 tok/s), which used fused kernels summing in the old
   order; this build's matvecs must use the GEMM's order.

@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
 """T7 check. Every sequence of a batched run (B = 2, 3, 4, 8, 16, 24, 32, 64 by default) must produce exactly the greedy
 tokens of its prompt run alone, for all 64 tokens (32 prompts from tests/batch_prompts.json, sequence s uses prompt
-s % 32). The int8 GEMM (B = 8, 16, 32, 64) and the ordered matvec (other B) sum every output in the same fp32 order."""
+s % 32). The int8 GEMM (B = 8, 16, 32, 64) and the ordered matvec (B = 1, 2, 4) sum every output in the same fp32
+order. B = 3 and 24 run padded in the 4- and 32-row graphs (padding coverage); odd token counts in the matvec itself
+are covered by test_gemm."""
 import json, os, subprocess, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QE = os.path.join(ROOT, "qe")

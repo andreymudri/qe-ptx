@@ -1,0 +1,26 @@
+#!/usr/bin/env python3
+"""Chunked prefill (single-stream: up to 64 prompt positions per graph, padded to 2, 4, 8, 16, 32 or 64 rows, the
+GEMM from 8 rows) must leave the same KV cache as feeding the prompt one token per step (batched mode prefills in
+lock-step): the first 24 generated ids of `qe --raw -p P` must equal sequence 0 of `qe --raw --batch 2 -p P -p P`.
+Prompt lengths cover every padded size, a full 64-position chunk and two- and three-chunk prompts."""
+import os, re, subprocess, sys
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+QE = os.path.join(ROOT, "qe")
+WORDS = ("the quick brown fox jumps over a lazy dog while seven wizards quietly judge boxing matches near "
+         "an old harbour where ships unload grain coffee and iron every morning before the tide turns").split()
+def text(k): return " ".join(WORDS[i % len(WORDS)] for i in range(k))
+def run(args):
+    r = subprocess.run([QE, "--raw", "-n", "24", "--bench", "--ids"] + args, capture_output=True, text=True, check=True)
+    return r.stdout, r.stderr
+fails, sizes = 0, set()
+for k in (1, 2, 3, 5, 7, 12, 20, 40, 63, 64, 65, 90, 150):
+    out, err = run(["-p", text(k)])
+    np_ = int(re.search(r"prompt (\d+) tok", err).group(1))
+    single = next(l for l in out.splitlines() if l.startswith("ids:")).split()[1:]
+    bout, _ = run(["--batch", "2", "-p", text(k), "-p", text(k)])
+    step = next(l for l in bout.splitlines() if l.startswith("ids[0]")).split(":", 1)[1].split()
+    ok = single == step
+    fails += not ok
+    print(f"{k:3d} words -> {np_:3d} prompt tokens: prefill == stepwise over 24 tokens: {'ok' if ok else 'FAIL'}")
+print("prefill test:", "PASS" if not fails else "FAIL")
+sys.exit(fails != 0)

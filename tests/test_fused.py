@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Single-stream decode with the fused B = 1 kernels (matvec3, ffn_gu and the rmsnorm into the second q8 view of
-hq) must give the same token ids as the unfused kernels (QE_NOFUSE=1): every fused kernel is bit-identical, so
-any difference means a fused path or the aliased buffer layout is wrong."""
+"""Single-stream decode with the fused B < 8 paths (q/k/v and gate/up as one multi-matrix launch, attention writing
+its q8 output itself) must give the same token ids as the separate kernels (QE_NOMULTI=1 QE_NOFUSE=1): every fused
+path is bit-identical, so any difference means a fused path or its wiring in enqueue_body is wrong."""
 import json, os, subprocess, sys
 prompts = json.load(open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "bench", "prompts.json")))
 def ids(p, nofuse):
     env = dict(os.environ)
-    if nofuse: env["QE_NOFUSE"] = "1"
+    if nofuse: env["QE_NOFUSE"] = env["QE_NOMULTI"] = "1"
     out = subprocess.run(["./qe", "-p", p, "-n", "96", "--ids"], capture_output=True, text=True, errors="replace", env=env, check=True).stdout
     return [l for l in out.splitlines() if l.startswith("ids:")][-1]
 bad = 0
