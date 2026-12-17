@@ -3,6 +3,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <unistd.h>
+#include <stdint.h>
+#include <sys/mman.h>
 
 void cu_check(CUresult r, const char *what, const char *file, int line) {
     if (r == CUDA_SUCCESS) return;
@@ -14,7 +18,7 @@ void cu_check(CUresult r, const char *what, const char *file, int line) {
 // legacy-stream copies (which may return before the DMA lands) would race with kernels.
 static CUstream cu_stream;
 
-void cu_init(Cu *cu, const char *ptx, const char *ptx_mma) {
+void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
     CK(cuInit(0)); CUdevice dev; CK(cuDeviceGet(&dev, 0));
     CK(cuCtxCreate(&cu->ctx, NULL, 0, dev));
     CK(cuStreamCreate(&cu->st, CU_STREAM_NON_BLOCKING));
@@ -25,7 +29,7 @@ void cu_init(Cu *cu, const char *ptx, const char *ptx_mma) {
     CUresult r = cuModuleLoadDataEx(&cu->mod, ptx, 3, o, v);
     if (r != CUDA_SUCCESS) { fprintf(stderr, "PTX JIT failed:\n%s\n", log); exit(1); }
 #define F(f) CK(cuModuleGetFunction(&cu->f, cu->mod, #f))
-    F(embed_q4k); F(rmsnorm_q8); F(q8_act); F(qk_norm_rope); F(attn_decode); F(argmax_step);
+    F(repack_q6k); F(embed_q4k); F(rmsnorm_q8); F(q8_act); F(qk_norm_rope); F(attn_decode); F(argmax_step);
     CK(cuModuleGetFunction(&cu->mv_q4k, cu->mod, "matvec_q4k"));
     CK(cuModuleGetFunction(&cu->mv_q6k, cu->mod, "matvec_q6k"));
 #undef F
@@ -38,7 +42,14 @@ void cu_init(Cu *cu, const char *ptx, const char *ptx_mma) {
         snprintf(n, sizeof n, "gemm_q6k_nt%d", nts[i]); CK(cuModuleGetFunction(&cu->gemm[1][i], cu->mod_mma, n));
     }
     CK(cuModuleGetFunction(&cu->splitk_reduce, cu->mod_mma, "splitk_reduce"));
-    cu->ws_bytes = (size_t)64 << 20;   // split-K partials: split * ntok * rows floats
+    r = cuModuleLoadDataEx(&cu->mod_mv, ptx_mv, 3, o, v);
+    if (r != CUDA_SUCCESS) { fprintf(stderr, "PTX JIT (mv) failed:\n%s\n", log); exit(1); }
+    for (int i = 0; i < 3; i++) {
+        char n[32];
+        snprintf(n, sizeof n, "matvec_q4k_nt%d", 2 << i); CK(cuModuleGetFunction(&cu->mvn[0][i], cu->mod_mv, n));
+        snprintf(n, sizeof n, "matvec_q6k_nt%d", 2 << i); CK(cuModuleGetFunction(&cu->mvn[1][i], cu->mod_mv, n));
+    }
+    cu->ws_bytes = (size_t)4 << 20;    // split-K partials: split * ntok * rows floats; max over the model's shapes = 4 MiB
     cu->ws = cu_alloc(cu->ws_bytes);
 }
 
@@ -100,6 +111,14 @@ Q8Buf q8_at(Q8Buf b, int n, int t) {
     return r;
 }
 
+static const int QE_MV_ROWS[3] = {4, 8, 4};   // rows per warp for 2, 4, 8 tokens (tools/gen_mv.py ROWS)
+void k_matvec_nt(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf x, CUdeviceptr y, int acc) {
+    int i = ntok == 2 ? 0 : ntok == 4 ? 1 : 2, nt = 2 << i;
+    if (ntok % nt || rows % (4 * QE_MV_ROWS[i]) || (type != GT_Q4_K && type != GT_Q6_K)) { fprintf(stderr, "k_matvec_nt: bad shape\n"); exit(1); }
+    unsigned r = rows, nb = cols / 256, a = acc, ng = ntok / nt;
+    void *args[] = {&w, &x.q, &x.d, &x.s, &y, &r, &nb, &a, &ng};
+    CK(cuLaunchKernel(cu->mvn[type == GT_Q6_K][i], (rows / (4 * QE_MV_ROWS[i])) * ng, 1, 1, 128, 1, 1, 0, cu->st, args, NULL));
+}
 void k_gemm(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf x, CUdeviceptr y, int acc) {
     int i = ntok == 8 ? 0 : ntok == 16 ? 1 : ntok == 32 ? 2 : ntok == 64 ? 3 : -1;
     if (i < 0 || rows % 64 || (type != GT_Q4_K && type != GT_Q6_K)) { fprintf(stderr, "k_gemm: bad shape/type\n"); exit(1); }
@@ -122,4 +141,81 @@ void k_gemm(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf
         void *ra[] = {&cu->ws, &y, &n, &ns, &a};
         CK(cuLaunchKernel(cu->splitk_reduce, (n + 255) / 256, 1, 1, 256, 1, 1, 0, cu->st, ra, NULL));
     }
+}
+
+// ---------------- pinned host memory on transparent huge pages ----------------
+// cuMemHostAlloc(350 MB) takes 0.154 s under a driver-wide lock; faulting 2 MB THP pages ourselves and then
+// cuMemHostRegister takes 0.036 + 0.005 s (measured), and only the register step holds the lock.
+void *cu_thp_alloc(size_t n) {
+    size_t A = (size_t)2 << 20, len = (n + A - 1) / A * A;
+    uint8_t *p = mmap(NULL, len + A, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) { perror("mmap"); exit(1); }
+    uint8_t *q = (uint8_t *)(((uintptr_t)p + A - 1) & ~(uintptr_t)(A - 1));
+    madvise(q, len, MADV_HUGEPAGE);
+    return q;
+}
+void cu_thp_pin(void *p, size_t n, int devmap) {
+    size_t A = (size_t)2 << 20, len = (n + A - 1) / A * A;
+    for (size_t o = 0; o < len; o += 4096) ((volatile uint8_t *)p)[o] |= 0;   // fault in (no-op on already touched pages)
+    CK(cuMemHostRegister(p, len, devmap ? CU_MEMHOSTREGISTER_DEVICEMAP : 0));
+}
+
+// ---------------- bulk upload ----------------
+// Worker threads pread 8 MB chunks of the file (page cache -> pinned buffer: no page faults, no mmap faults)
+// and stream them to the device with async copies on their own stream, so reads overlap PCIe DMA.
+// Q6_K chunks land in a per-worker device scratch and repack_q6k scatters them into the SoA layout.
+#define UP_CHUNK ((size_t)2 << 20)
+#define UP_NBUF 4
+typedef struct { const UpJob *j; size_t b0, b1; } UpChunk;
+typedef struct { Cu *cu; int fd; const uint8_t *base; UpChunk *ch; int nch, next; pthread_mutex_t mu; } UpCtx;
+
+static void read_full(int fd, void *dst, size_t n, size_t off) {
+    size_t got = 0;
+    while (got < n) { ssize_t r = pread(fd, (uint8_t *)dst + got, n - got, off + got); if (r <= 0) { perror("pread"); exit(1); } got += r; }
+}
+
+static void *up_worker(void *arg) {
+    UpCtx *u = arg;
+    CK(cuCtxSetCurrent(u->cu->ctx));
+    CUstream s; CK(cuStreamCreate(&s, CU_STREAM_NON_BLOCKING));
+    void *buf[UP_NBUF]; CUevent ev[UP_NBUF]; CUdeviceptr scr[UP_NBUF] = {0};
+    for (int i = 0; i < UP_NBUF; i++) { buf[i] = cu_thp_alloc(UP_CHUNK); cu_thp_pin(buf[i], UP_CHUNK, 0); CK(cuEventCreate(&ev[i], CU_EVENT_DISABLE_TIMING)); CK(cuEventRecord(ev[i], s)); }
+    for (int k = 0;; k++) {
+        pthread_mutex_lock(&u->mu); int i = u->next++; pthread_mutex_unlock(&u->mu);
+        if (i >= u->nch) break;
+        const UpChunk *c = &u->ch[i]; const GTensor *t = c->j->t; size_t n = c->b1 - c->b0;
+        int b = k % UP_NBUF;
+        CK(cuEventSynchronize(ev[b]));   // the previous copy out of this buffer has finished
+        read_full(u->fd, buf[b], n, (size_t)(t->data - u->base) + c->b0);
+        if (t->type != GT_Q6_K) {
+            CK(cuMemcpyHtoDAsync(c->j->dst + c->b0, buf[b], n, s));
+        } else {
+            if (!scr[b]) CK(cuMemAlloc(&scr[b], UP_CHUNK));
+            CK(cuMemcpyHtoDAsync(scr[b], buf[b], n, s));
+            CUdeviceptr dst = c->j->dst;
+            unsigned nbk = (unsigned)(t->nbytes / sizeof(BlockQ6K)), i0 = (unsigned)(c->b0 / sizeof(BlockQ6K)), m = (unsigned)(n / sizeof(BlockQ6K));
+            void *a[] = {&scr[b], &dst, &nbk, &i0, &m};
+            CK(cuLaunchKernel(u->cu->repack_q6k, (m + 127) / 128, 1, 1, 128, 1, 1, 0, s, a, NULL));
+        }
+        CK(cuEventRecord(ev[b], s));
+    }
+    CK(cuStreamSynchronize(s));
+    for (int i = 0; i < UP_NBUF; i++) { CK(cuMemHostUnregister(buf[i])); CK(cuEventDestroy(ev[i])); if (scr[i]) CK(cuMemFree(scr[i])); }
+    CK(cuStreamDestroy(s));
+    return NULL;
+}
+
+void cu_upload_all(Cu *cu, int fd, const uint8_t *base, const UpJob *jobs, int n, int threads) {
+    int cap = 0; for (int i = 0; i < n; i++) cap += (int)(jobs[i].t->nbytes / (UP_CHUNK / 2)) + 2;
+    UpCtx u = {cu, fd, base, malloc(sizeof(UpChunk) * cap), 0, 0, PTHREAD_MUTEX_INITIALIZER};
+    for (int i = 0; i < n; i++) {
+        const GTensor *t = jobs[i].t;
+        size_t unit = t->type == GT_Q6_K ? sizeof(BlockQ6K) : 4096, step = UP_CHUNK / unit * unit;
+        for (size_t b = 0; b < t->nbytes; b += step)
+            u.ch[u.nch++] = (UpChunk){&jobs[i], b, b + step < t->nbytes ? b + step : t->nbytes};
+    }
+    pthread_t th[16]; if (threads > 16) threads = 16;
+    for (int i = 0; i < threads; i++) pthread_create(&th[i], NULL, up_worker, &u);
+    for (int i = 0; i < threads; i++) pthread_join(th[i], NULL);
+    free(u.ch);
 }

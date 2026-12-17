@@ -9,7 +9,7 @@ typedef struct {
     int tq, tk, tv, to, tg, tu, td; // ggml types
 } DevLayer;
 
-#define QE_NGRAPH 5   // batch sizes 1, 8, 16, 32, 64
+#define QE_NGRAPH 7   // batch sizes 1, 2, 4, 8, 16, 32, 64
 
 typedef struct {
     Cu cu;
@@ -17,15 +17,18 @@ typedef struct {
     Qwen3W w;
     Tokenizer *tok;
     int ctx;      // KV slots per sequence
-    int bmax;     // sequences allocated (1 or a multiple of 8)
+    int bmax;     // sequences allocated (a graph batch size)
     DevLayer *L;
+    CUdeviceptr arena; void *embd_host;
     CUdeviceptr embd, out_norm, out; int t_out;
     // activations, token-major [bmax][...]
     CUdeviceptr x, q, k, v, att, gbuf, ubuf, logits;
     Q8Buf hq;
     CUdeviceptr *kc, *vc, rope;            // kc[l]: [bmax][ctx][n_kv*128] fp16
     CUdeviceptr state, prompt, hist;       // [bmax][4], [bmax][ctx], [bmax][ctx]
-    CUgraphExec step[QE_NGRAPH];
+    CUdeviceptr pstate;                    // [64][4] prefill rows
+    CUgraphExec step[QE_NGRAPH], pre[10];  // pre: prefill graphs for 2, 4, 8, 16, ..., 64 positions
+    int exact;                             // capturing a prefill graph: multi-token matvec for every B
     double load_s;
     size_t weight_bytes;
 } Engine;

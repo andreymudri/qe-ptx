@@ -1116,3 +1116,76 @@ USENEXT:
 EXIT:
 	ret;
 }
+
+// repack_q6k(src, dst, nbk, i0, m): GGML Q6_K blocks (AoS: ql[128] qh[64] scales[16] d) i0..i0+m-1, read from
+// src (block i0 at src), scattered into the SoA tensor at dst: ql | qh | scales | d, nbk blocks in total.
+// One thread per block; 2-byte moves (210-byte blocks are only 2-byte aligned). Used once, at load time.
+.visible .entry repack_q6k(
+	.param .u64 p_src, .param .u64 p_dst, .param .u32 p_nbk, .param .u32 p_i0, .param .u32 p_m)
+{
+	.reg .pred  %p<3>;
+	.reg .b32   %r<10>;
+	.reg .b64   %rd<12>;
+	.reg .b16   %h;
+	ld.param.u64    %rd1, [p_src];
+	ld.param.u64    %rd2, [p_dst];
+	ld.param.u32    %r1, [p_nbk];
+	ld.param.u32    %r2, [p_i0];
+	ld.param.u32    %r3, [p_m];
+	mov.u32         %r4, %ctaid.x;
+	mov.u32         %r5, %ntid.x;
+	mov.u32         %r6, %tid.x;
+	mad.lo.u32      %r4, %r4, %r5, %r6;
+	setp.ge.u32     %p1, %r4, %r3;
+	@%p1 bra        RQ_DONE;
+	mul.wide.u32    %rd3, %r4, 210;
+	add.u64         %rd3, %rd1, %rd3;
+	add.u32         %r7, %r2, %r4;
+	cvt.u64.u32     %rd4, %r7;
+	cvt.u64.u32     %rd5, %r1;
+	mul.lo.u64      %rd6, %rd4, 128;
+	add.u64         %rd6, %rd2, %rd6;
+	mul.lo.u64      %rd7, %rd5, 128;
+	add.u64         %rd7, %rd2, %rd7;
+	mul.lo.u64      %rd8, %rd4, 64;
+	add.u64         %rd7, %rd7, %rd8;
+	mul.lo.u64      %rd8, %rd5, 192;
+	add.u64         %rd8, %rd2, %rd8;
+	mul.lo.u64      %rd9, %rd4, 16;
+	add.u64         %rd8, %rd8, %rd9;
+	mul.lo.u64      %rd9, %rd5, 208;
+	add.u64         %rd9, %rd2, %rd9;
+	mul.lo.u64      %rd10, %rd4, 2;
+	add.u64         %rd9, %rd9, %rd10;
+	mov.u32         %r8, 0;
+RQ_QL:
+	ld.global.u16   %h, [%rd3];
+	st.global.u16   [%rd6], %h;
+	add.u64         %rd3, %rd3, 2;
+	add.u64         %rd6, %rd6, 2;
+	add.u32         %r8, %r8, 1;
+	setp.lt.u32     %p2, %r8, 64;
+	@%p2 bra        RQ_QL;
+	mov.u32         %r8, 0;
+RQ_QH:
+	ld.global.u16   %h, [%rd3];
+	st.global.u16   [%rd7], %h;
+	add.u64         %rd3, %rd3, 2;
+	add.u64         %rd7, %rd7, 2;
+	add.u32         %r8, %r8, 1;
+	setp.lt.u32     %p2, %r8, 32;
+	@%p2 bra        RQ_QH;
+	mov.u32         %r8, 0;
+RQ_SC:
+	ld.global.u16   %h, [%rd3];
+	st.global.u16   [%rd8], %h;
+	add.u64         %rd3, %rd3, 2;
+	add.u64         %rd8, %rd8, 2;
+	add.u32         %r8, %r8, 1;
+	setp.lt.u32     %p2, %r8, 8;
+	@%p2 bra        RQ_SC;
+	ld.global.u16   %h, [%rd3];
+	st.global.u16   [%rd9], %h;
+RQ_DONE:
+	ret;
+}

@@ -62,7 +62,7 @@ int main(int argc, char **argv) {
     GGUF g; if (gguf_open(&g, argv[1])) return 2;
     Qwen3W w; qwen3_bind(&w, &g, 512);
     const Qwen3Cfg *c = &w.c;
-    Cu cu; cu_init(&cu, slurp(argv[2]), slurp(argv[3]));
+    Cu cu; cu_init(&cu, slurp(argv[2]), slurp(argv[3]), slurp(argv[4]));
     const int D = c->dim, F = c->ffn, HD = c->head_dim, KVD = c->n_kv * HD, QD = c->n_head * HD;
     srand(1);
 

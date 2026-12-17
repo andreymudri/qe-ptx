@@ -10,22 +10,30 @@ void cu_check(CUresult r, const char *what, const char *file, int line);
 typedef struct {
     CUcontext ctx;
     CUstream st;
-    CUmodule mod, mod_mma;
-    CUfunction embed_q4k, rmsnorm_q8, q8_act, mv_q4k, mv_q6k, qk_norm_rope, attn_decode, argmax_step;
+    CUmodule mod, mod_mma, mod_mv;
+    CUfunction repack_q6k, embed_q4k, rmsnorm_q8, q8_act, mv_q4k, mv_q6k, qk_norm_rope, attn_decode, argmax_step;
     CUfunction gemm[2][4];   // [0]=Q4_K [1]=Q6_K ; tiles of 8,16,32,64 tokens
     CUfunction splitk_reduce;
+    CUfunction mvn[2][3];    // multi-token matvecs [Q4_K,Q6_K][2,4,8 tokens per CTA]
     CUdeviceptr ws; size_t ws_bytes;
 } Cu;
 
 typedef struct { CUdeviceptr q; CUdeviceptr d; CUdeviceptr s; } Q8Buf;  // int8 values, f32 scales, f32 scaled sums
 
-void cu_init(Cu *cu, const char *ptx, const char *ptx_mma);
+void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv);
 CUdeviceptr cu_alloc(size_t bytes);
 void cu_h2d(CUdeviceptr d, const void *h, size_t n);
 void cu_d2h(void *h, CUdeviceptr d, size_t n);
 // Upload a tensor. Q4_K/F32 as-is; Q6_K repacked to SoA (ql | qh | scales | d), same byte count.
 CUdeviceptr cu_upload_tensor(const GTensor *t);
 Q8Buf cu_q8_alloc(int n);
+// Bulk upload of tensors (file -> device) by `threads` pread workers through pinned buffers; Q6_K tensors are
+// repacked to SoA on the GPU (repack_q6k). base = the file mapping the tensors' data pointers point into.
+typedef struct { const GTensor *t; CUdeviceptr dst; } UpJob;
+// 2 MB-aligned anonymous memory advised for transparent huge pages; cu_thp_pin faults it in and registers it
+void *cu_thp_alloc(size_t n);
+void cu_thp_pin(void *p, size_t n, int devmap);
+void cu_upload_all(Cu *cu, int fd, const uint8_t *base, const UpJob *jobs, int n, int threads);
 
 // launchers (all async on cu->st)
 // B = number of sequences (grid.y); per-sequence buffers are contiguous. ctx = KV/prompt slots per sequence.
@@ -34,6 +42,8 @@ void k_rmsnorm_q8(Cu *cu, int B, CUdeviceptr x, CUdeviceptr w, int n, float eps,
 void k_q8_act(Cu *cu, int B, int op, CUdeviceptr x, CUdeviceptr y, int n, Q8Buf o);
 void k_matvec(Cu *cu, int type, CUdeviceptr w, int rows, int cols, Q8Buf x, CUdeviceptr y, int acc);
 // batched: ntok in {8,16,32,64}; x token-major [ntok][cols] q8, y token-major [ntok][rows]
+// multi-token dp4a matvec, bit-identical per token to k_matvec: ntok in {2,4} or a multiple of 8
+void k_matvec_nt(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf x, CUdeviceptr y, int acc);
 void k_gemm(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf x, CUdeviceptr y, int acc);
 // Q8Buf view of token t of a token-major q8 buffer with n values per token
 Q8Buf q8_at(Q8Buf b, int n, int t);

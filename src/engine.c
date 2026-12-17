@@ -4,42 +4,71 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <pthread.h>
+#include <unistd.h>
 #include <time.h>
 
-// The PTX kernels are assembled into the binary (no files needed at run time).
-__asm__(".section .rodata\n.global qe_ptx\nqe_ptx:\n.incbin \"src/kernels.ptx\"\n.byte 0\n"
-        ".global qe_ptx_mma\nqe_ptx_mma:\n.incbin \"src/kernels_mma.ptx\"\n.byte 0\n.previous\n");
-extern const char qe_ptx[], qe_ptx_mma[];
+// The PTX kernels, assembled by ptxas at build time (build/*.cubin), are embedded in the binary.
+__asm__(".section .rodata\n.balign 8\n.global qe_ptx\nqe_ptx:\n.incbin \"build/kernels.cubin\"\n.byte 0\n"
+        ".balign 8\n.global qe_ptx_mma\nqe_ptx_mma:\n.incbin \"build/kernels_mma.cubin\"\n.byte 0\n"
+        ".balign 8\n.global qe_ptx_mv\nqe_ptx_mv:\n.incbin \"build/kernels_mv.cubin\"\n.byte 0\n.previous\n");
+extern const char qe_ptx[], qe_ptx_mma[], qe_ptx_mv[];
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
-static const int GRAPH_B[QE_NGRAPH] = {1, 8, 16, 32, 64};
+static const int GRAPH_B[QE_NGRAPH] = {1, 2, 4, 8, 16, 32, 64};
 // smallest graph batch >= B (B <= 64)
 static int graph_round(int B) { int i = 0; while (i < QE_NGRAPH - 1 && GRAPH_B[i] < B) i++; return GRAPH_B[i]; }
+
+// Weights are sub-allocated from one device arena; uploads are queued and run in bulk (cu_upload_all).
+static UpJob up_jobs[512]; static int up_n; static CUdeviceptr up_next;
+static void *cu_init_thread(void *a) { Engine *e = a; cu_init(&e->cu, qe_ptx, qe_ptx_mma, qe_ptx_mv); return NULL; }
 
 static CUdeviceptr up(Engine *e, const GTensor *t, int *type) {
     if (type) *type = t->type;
     e->weight_bytes += t->nbytes;
-    return cu_upload_tensor(t);
+    CUdeviceptr d = up_next; up_next += (t->nbytes + 255) & ~(size_t)255;
+    up_jobs[up_n++] = (UpJob){t, d};
+    return d;
 }
 
-// y[B][rows] (+)= W x : matvec for one sequence, int8 tensor-core GEMM for 8..64
+// token_embd -> mapped pinned host memory (a decode step reads one 2.3 KB row of its 350 MB), filled by
+// pread on its own thread while the device uploads run
+static void *embd_fill(void *a) {
+    Engine *e = a; const GTensor *t = e->w.embd;
+    CK(cuCtxSetCurrent(e->cu.ctx));
+    e->embd_host = cu_thp_alloc(t->nbytes);
+    size_t off = (size_t)(t->data - e->g.base), got = 0;
+    while (got < t->nbytes) {
+        ssize_t r = pread(e->g.fd, (uint8_t *)e->embd_host + got, t->nbytes - got, off + got);
+        if (r <= 0) { perror("pread token_embd"); exit(1); }
+        got += r;
+    }
+    cu_thp_pin(e->embd_host, t->nbytes, 1);
+    return NULL;
+}
+
+// y[B][rows] (+)= W x. B = 1: matvec; B <= 8 or any B with exact: multi-token matvec, bit-identical per row
+// to the B = 1 path (prefill, small batches); otherwise the int8 tensor-core GEMM.
 static void mm(Engine *e, int B, int type, CUdeviceptr w, int rows, int cols, CUdeviceptr y, int acc) {
     if (B == 1) k_matvec(&e->cu, type, w, rows, cols, e->hq, y, acc);
+    else if (B <= 8 || e->exact) k_matvec_nt(&e->cu, type, w, rows, cols, B, e->hq, y, acc);
     else k_gemm(&e->cu, type, w, rows, cols, B, e->hq, y, acc);
 }
 
-static void enqueue_step(Engine *e, int B) {
+// One forward step for B rows. state: [B][4] (tok, pos, ...). kvctx: KV slots per row's cache; 0 makes every
+// row use row 0's cache (prefill: the rows are consecutive positions of one sequence). head: output + argmax.
+static void enqueue_body(Engine *e, int B, CUdeviceptr state, int kvctx, int head) {
     Cu *cu = &e->cu; const Qwen3Cfg *c = &e->w.c;
-    const int D = c->dim, F = c->ffn, HD = c->head_dim, QD = c->n_head * HD, KVD = c->n_kv * HD, ctx = e->ctx;
-    k_embed(cu, B, e->embd, D / 256, e->state, e->x);
+    const int D = c->dim, F = c->ffn, HD = c->head_dim, QD = c->n_head * HD, KVD = c->n_kv * HD, ctx = kvctx;
+    k_embed(cu, B, e->embd, D / 256, state, e->x);
     for (int l = 0; l < c->n_layer; l++) {
         DevLayer *L = &e->L[l];
         k_rmsnorm_q8(cu, B, e->x, L->attn_norm, D, c->eps, e->hq);
         mm(e, B, L->tq, L->q, QD, D, e->q, 0);
         mm(e, B, L->tk, L->k, KVD, D, e->k, 0);
         mm(e, B, L->tv, L->v, KVD, D, e->v, 0);
-        k_qk_norm_rope(cu, B, ctx, e->q, e->k, e->v, L->q_norm, L->k_norm, e->rope, e->state, e->kc[l], e->vc[l], c->eps, c->n_head, c->n_kv);
-        k_attn(cu, B, ctx, e->q, e->kc[l], e->vc[l], e->state, e->att, c->n_head, c->n_kv, 1.0f / sqrtf((float)HD));
+        k_qk_norm_rope(cu, B, ctx, e->q, e->k, e->v, L->q_norm, L->k_norm, e->rope, state, e->kc[l], e->vc[l], c->eps, c->n_head, c->n_kv);
+        k_attn(cu, B, ctx, e->q, e->kc[l], e->vc[l], state, e->att, c->n_head, c->n_kv, 1.0f / sqrtf((float)HD));
         k_q8_act(cu, B, 0, e->att, 0, QD, e->hq);
         mm(e, B, L->to, L->o, D, QD, e->x, 1);
         k_rmsnorm_q8(cu, B, e->x, L->ffn_norm, D, c->eps, e->hq);
@@ -48,9 +77,42 @@ static void enqueue_step(Engine *e, int B) {
         k_q8_act(cu, B, 1, e->gbuf, e->ubuf, F, e->hq);
         mm(e, B, L->td, L->down, D, F, e->x, 1);
     }
+    if (!head) return;
     k_rmsnorm_q8(cu, B, e->x, e->out_norm, D, c->eps, e->hq);
     mm(e, B, e->t_out, e->out, c->vocab, D, e->logits, 0);
-    k_argmax_step(cu, B, ctx, e->logits, c->vocab, e->state, e->prompt, e->hist);
+    k_argmax_step(cu, B, e->ctx, e->logits, c->vocab, state, e->prompt, e->hist);
+}
+static void enqueue_step(Engine *e, int B) { enqueue_body(e, B, e->state, e->ctx, 1); }
+
+// prefill rows for a chunk of m positions: 2, 4, or a multiple of 8 (multi-token matvec shapes)
+static int prefill_rows(int m) { return m <= 2 ? 2 : m <= 4 ? 4 : (m + 7) / 8 * 8; }
+// Prefill graph for B consecutive prompt positions of sequence 0 (state in e->pstate); exact (multi-token matvec)
+static CUgraphExec prefill_graph(Engine *e, int B) {
+    int i = B == 2 ? 0 : B == 4 ? 1 : 1 + B / 8;
+    if (!e->pre[i]) {
+        CUgraph graph;
+        CK(cuStreamBeginCapture(e->cu.st, CU_STREAM_CAPTURE_MODE_GLOBAL));
+        e->exact = 1;
+        enqueue_body(e, B, e->pstate, 0, 0);
+        e->exact = 0;
+        CK(cuStreamEndCapture(e->cu.st, &graph));
+        CK(cuGraphInstantiate(&e->pre[i], graph, 0));
+        CK(cuGraphDestroy(graph));
+    }
+    return e->pre[i];
+}
+
+// Writes the KV cache of positions 0..n-1 of sequence 0 from tokens p[0..n-1], up to 64 positions per graph.
+// Bit-identical to n single-token steps (same kernels per row, multi-token matvec). Padding rows repeat the
+// last real row (same slot, same values).
+static void prefill(Engine *e, const int *p, int n) {
+    int st[64 * 4];
+    for (int c0 = 0; c0 < n; c0 += 64) {
+        int m = n - c0 < 64 ? n - c0 : 64, B = prefill_rows(m);
+        for (int i = 0; i < B; i++) { int j = i < m ? i : m - 1; st[4 * i] = p[c0 + j]; st[4 * i + 1] = c0 + j; st[4 * i + 2] = 0; st[4 * i + 3] = 0; }
+        CK(cuMemcpyHtoDAsync(e->pstate, st, 16 * B, e->cu.st));   // pageable: staged before return, st reusable
+        CK(cuGraphLaunch(prefill_graph(e, B), e->cu.st));
+    }
 }
 
 static CUgraphExec graph_for(Engine *e, int B) {
@@ -74,13 +136,20 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     if (bmax > 64) { fprintf(stderr, "bmax > 64 unsupported\n"); return -1; }
     bmax = graph_round(bmax);
     e->ctx = ctx; e->bmax = bmax;
+    pthread_t cth; pthread_create(&cth, NULL, cu_init_thread, e);   // driver init + context overlap the parsing below
     if (gguf_open(&e->g, path)) return -1;
     qwen3_bind(&e->w, &e->g, ctx);
     e->tok = tok_load(&e->g);
-    cu_init(&e->cu, qe_ptx, qe_ptx_mma);
+    double ta = now();
+    pthread_join(cth, NULL);
+    CK(cuCtxSetCurrent(e->cu.ctx));
+    double tb = now();
     const Qwen3Cfg *c = &e->w.c;
     const int D = c->dim, F = c->ffn, HD = c->head_dim, QD = c->n_head * HD, KVD = c->n_kv * HD;
-    e->embd = up(e, e->w.embd, NULL);
+    size_t arena = 0;
+    for (int i = 0; i < e->g.nt; i++) if (&e->g.t[i] != e->w.embd) arena += (e->g.t[i].nbytes + 255) & ~(size_t)255;
+    CK(cuMemAlloc(&e->arena, arena)); up_next = e->arena; up_n = 0;
+    pthread_t eth; pthread_create(&eth, NULL, embd_fill, e);
     e->out_norm = up(e, e->w.out_norm, NULL);
     e->out = up(e, e->w.out, &e->t_out);
     e->L = calloc(c->n_layer, sizeof(DevLayer));
@@ -91,12 +160,19 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
         L->q_norm = up(e, W->q_norm, NULL); L->k_norm = up(e, W->k_norm, NULL);
         L->q = up(e, W->q, &L->tq); L->k = up(e, W->k, &L->tk); L->v = up(e, W->v, &L->tv); L->o = up(e, W->o, &L->to);
         L->gate = up(e, W->gate, &L->tg); L->up = up(e, W->up, &L->tu); L->down = up(e, W->down, &L->td);
-        e->kc[l] = cu_alloc((size_t)2 * bmax * ctx * KVD); e->vc[l] = cu_alloc((size_t)2 * bmax * ctx * KVD);
+        CK(cuMemAlloc(&e->kc[l], (size_t)2 * bmax * ctx * KVD)); CK(cuMemAlloc(&e->vc[l], (size_t)2 * bmax * ctx * KVD));   // no zeroing: attention reads only written slots
     }
-    size_t B = bmax;
+    double tu = now();
+    cu_upload_all(&e->cu, e->g.fd, e->g.base, up_jobs, up_n, getenv("QE_UPTHREADS") ? atoi(getenv("QE_UPTHREADS")) : 2);
+    double tj = now();
+    pthread_join(eth, NULL);
+    if (getenv("QE_TIMING")) fprintf(stderr, "[load] upload_all %.3f  embd wait %.3f\n", tj - tu, now() - tj);
+    CK(cuMemHostGetDevicePointer(&e->embd, e->embd_host, 0));
+    double tc = now();
+    size_t B = bmax < 64 ? 64 : bmax;   // activation rows: prefill runs up to 64 positions at once
     e->x = cu_alloc(4 * B * D); e->q = cu_alloc(4 * B * QD); e->k = cu_alloc(4 * B * KVD); e->v = cu_alloc(4 * B * KVD);
     e->att = cu_alloc(4 * B * QD); e->gbuf = cu_alloc(4 * B * F); e->ubuf = cu_alloc(4 * B * F);
-    e->logits = cu_alloc(4 * B * c->vocab);
+    e->logits = cu_alloc(4 * (size_t)bmax * c->vocab);
     e->hq = cu_q8_alloc((int)B * (F > QD ? F : QD));
     // exact RoPE table, double precision on the host
     float *rope = malloc(sizeof(float) * 2 * ctx * (HD / 2));
@@ -106,11 +182,16 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
             rope[(p * (HD / 2) + i) * 2] = (float)cos(th); rope[(p * (HD / 2) + i) * 2 + 1] = (float)sin(th);
         }
     e->rope = cu_alloc(sizeof(float) * 2 * ctx * (HD / 2)); cu_h2d(e->rope, rope, sizeof(float) * 2 * ctx * (HD / 2)); free(rope);
-    e->state = cu_alloc(16 * B); e->prompt = cu_alloc(4 * B * ctx); e->hist = cu_alloc(4 * B * ctx);
+    e->state = cu_alloc(16 * (size_t)bmax); e->pstate = cu_alloc(16 * 64);
+    e->prompt = cu_alloc(4 * (size_t)bmax * ctx); e->hist = cu_alloc(4 * (size_t)bmax * ctx);
+    double td = now();
     graph_for(e, 1);
     // weights live on the GPU and the tokenizer copied its strings: drop the 5 GB file mapping
     gguf_close(&e->g);
     e->load_s = now() - t0;
+    if (getenv("QE_TIMING"))
+        fprintf(stderr, "[load] open+tok %.3f  cu_init %.3f  alloc+kv %.3f  upload %.3f  bufs %.3f  graph+close %.3f\n",
+                ta - t0, tb - ta, tu - tb, tc - tu, td - tc, now() - td);
     return 0;
 }
 
@@ -119,12 +200,14 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
     if (np < 1 || n_gen < 1 || np + n_gen > e->ctx) { fprintf(stderr, "prompt+gen exceeds ctx %d\n", e->ctx); return 0; }
     Cu *cu = &e->cu;
     CUgraphExec g = graph_for(e, 1);
-    int st[4] = {prompt[0], 0, 0, np};
+    int st[4] = {prompt[np - 1], np - 1, 0, np};
     cu_h2d(e->prompt, prompt, sizeof(int) * np);
     cu_h2d(e->state, st, 16);
+    if (np > 1) prefill_graph(e, prefill_rows(np - 1 < 64 ? np - 1 : 64));   // capture outside the timing
     CUevent ev0, ev1, ev2; CK(cuEventCreate(&ev0, 0)); CK(cuEventCreate(&ev1, 0)); CK(cuEventCreate(&ev2, 0));
     CK(cuEventRecord(ev0, cu->st));
-    for (int i = 0; i < np; i++) CK(cuGraphLaunch(g, cu->st));   // after these, hist[np] = first token
+    prefill(e, prompt, np - 1);                 // KV of positions 0..np-2
+    CK(cuGraphLaunch(g, cu->st));               // last prompt token -> hist[np] = first generated token
     CK(cuEventRecord(ev1, cu->st));
     int n = 1;
     if (on_token || stop_eos) {
