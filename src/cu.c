@@ -164,18 +164,21 @@ void k_matvec_nt(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, 
         t0 += T;
     }
 }
-// n <= 3 Q4_K / Q6_K matvecs (acc = 0) on the same x in one launch (ordmv_mix): segment
+// n <= 3 Q4_K / Q6_K matvecs (acc = 0) on rmsnorm_q8(x, nw, eps) in one launch (ordmv_mix; every CTA normalizes x itself,
+// bit-identical to k_rmsnorm_q8): segment
 // g's CTAs follow g-1's, each with its own split (split_for), workspace third and counters, so every y equals
 // k_matvec_nt's bit for bit.
-void k_matvec_multi(Cu *cu, int n, int ntok, int cols, Q8Buf x, const int *type, const CUdeviceptr *w, const int *rows, const CUdeviceptr *y) {
+void k_matvec_multi(Cu *cu, int n, int ntok, int cols, CUdeviceptr x, CUdeviceptr nw, float eps, const int *type, const CUdeviceptr *w,
+                    const int *rows, const CUdeviceptr *y) {
+    if (cols > 4096) { fprintf(stderr, "k_matvec_multi: cols > 4096\n"); exit(1); }
     unsigned nb = cols / 256, a = 0, ctas = 0;
     for (int g = 0; g < n; g++) if (type[g] != GT_Q4_K && type[g] != GT_Q6_K) { fprintf(stderr, "k_matvec_multi: bad type\n"); exit(1); }
     const int np = 9;   // parameters per segment
     struct { CUdeviceptr w, y, ws, cnt; unsigned rows, kc, ny, nrb, ty; } sg[3];
     for (int t0 = 0; t0 < ntok;) {
         int T = ntok - t0 >= 4 ? 4 : ntok - t0 >= 2 ? 2 : 1, i = T == 4 ? 2 : T == 2 ? 1 : 0;
-        Q8Buf xt = q8_at(x, cols, t0);
-        void *args[5 + 9 * 3] = {&xt.q, &xt.d, &xt.s, &nb, &a};
+        CUdeviceptr xt = x + (size_t)t0 * cols * 4;
+        void *args[5 + 9 * 3] = {&xt, &nw, &eps, &nb, &a};
         ctas = 0;
         for (int g = 0; g < 3; g++) {
             int split = g < n ? split_for(rows[g], nb) : 1;

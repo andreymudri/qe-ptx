@@ -96,13 +96,13 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int kvctx, int hea
     prof(e, "embed");
     for (int l = 0; l < c->n_layer; l++) {
         DevLayer *L = &e->L[l];
-        k_rmsnorm_q8(cu, B, e->x, L->attn_norm, D, c->eps, e->hq);
-        prof(e, "rmsnorm");
-        if (B < 8 && !getenv("QE_NOMULTI")) {   // q, k, v in one launch
+        if (B < 8 && !getenv("QE_NOMULTI")) {   // rmsnorm, q, k, v in one launch (every CTA normalizes x itself)
             CUdeviceptr ww[3] = {L->q, L->k, L->v}, yy[3] = {e->q, e->k, e->v}; int rr[3] = {QD, KVD, KVD}, ty[3] = {L->tq, L->tk, L->tv};
-            k_matvec_multi(cu, 3, B, D, e->hq, ty, ww, rr, yy);
+            k_matvec_multi(cu, 3, B, D, e->x, L->attn_norm, c->eps, ty, ww, rr, yy);
             prof(e, "mm_qkv");
         } else {
+            k_rmsnorm_q8(cu, B, e->x, L->attn_norm, D, c->eps, e->hq);
+            prof(e, "rmsnorm");
             mm(e, B, L->tq, L->q, QD, D, e->q, 0);
             prof(e, "mm_q");
             mm(e, B, L->tk, L->k, KVD, D, e->k, 0);
@@ -133,16 +133,10 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int kvctx, int hea
         } else {
             k_rmsnorm_q8(cu, B, e->x, L->ffn_norm, D, c->eps, e->hq);
             prof(e, "rmsnorm");
-            if (B < 8 && !getenv("QE_NOMULTI")) {   // gate and up in one launch
-                CUdeviceptr ww[2] = {L->gate, L->up}, yy[2] = {e->gbuf, e->ubuf}; int rr[2] = {F, F}, ty[2] = {L->tg, L->tu};
-                k_matvec_multi(cu, 2, B, D, e->hq, ty, ww, rr, yy);
-                prof(e, "mm_gate_up");
-            } else {
-                mm(e, B, L->tg, L->gate, F, D, e->gbuf, 0);
-                prof(e, "mm_gate");
-                mm(e, B, L->tu, L->up, F, D, e->ubuf, 0);
-                prof(e, "mm_up");
-            }
+            mm(e, B, L->tg, L->gate, F, D, e->gbuf, 0);
+            prof(e, "mm_gate");
+            mm(e, B, L->tu, L->up, F, D, e->ubuf, 0);
+            prof(e, "mm_up");
             k_q8_act(cu, B, 1, e->gbuf, e->ubuf, F, e->hq);
             prof(e, "silu_q8");
         }

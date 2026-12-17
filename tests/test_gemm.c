@@ -13,6 +13,7 @@ static char *slurp(const char *p) {
     char *b = malloc(n + 1); if (fread(b, 1, n, f) != (size_t)n) exit(2); b[n] = 0; fclose(f); return b;
 }
 static int fails;
+static Cu g_cu;
 // k_matvec_nt (ntok tokens) vs ntok k_matvec calls: must match bit for bit, with acc=0 and acc=1
 static void run_mv(Cu *cu, const char *name, const GTensor *t, int ntok) {
     int rows = (int)t->dims[1], cols = (int)t->dims[0];
@@ -80,38 +81,42 @@ static void run(Cu *cu, const char *name, const GTensor *t, int ntok) {
     fails += !ok;
     cuMemFree(w); cuMemFree(xd); cuMemFree(yg); cuMemFree(ym); cuMemFree(q.q); cuMemFree(q.d); cuMemFree(q.s); free(x); free(y0); free(a); free(b);
 }
-// k_matvec_multi (n Q4_K matrices, one launch) vs separate k_matvec_nt calls: bit for bit
+static const GTensor *g_nw; static float g_eps;   // the norm weight and eps the fused-norm launches are tested with
+// f32 activations with a few large outliers (like the residual stream), and their rmsnorm_q8 through k_rmsnorm_q8
+static CUdeviceptr x_random(int ntok, int n, Q8Buf *q, CUdeviceptr *nw) {
+    float *x = malloc(sizeof(float) * ntok * n);
+    for (int i = 0; i < ntok * n; i++) x[i] = ((float)rand() / RAND_MAX * 2 - 1) * (i % 97 == 0 ? 20.0f : 1.0f);
+    CUdeviceptr xd = cu_alloc(sizeof(float) * ntok * n); cu_h2d(xd, x, sizeof(float) * ntok * n); free(x);
+    *nw = cu_upload_tensor(g_nw); *q = cu_q8_alloc(ntok * n);
+    k_rmsnorm_q8(&g_cu, ntok, xd, *nw, n, g_eps, *q);
+    return xd;
+}
+// k_matvec_multi (rmsnorm + n matrices, one launch) vs k_rmsnorm_q8 + separate k_matvec_nt calls: bit for bit
 static void run_multi(Cu *cu, int n, const GTensor *const *t, int ntok) {
-    int cols = (int)t[0]->dims[0], ok = 1, rows[3]; CUdeviceptr w[3], y0[3], y1[3];
-    float *x = malloc(sizeof(float) * ntok * cols);
-    for (int i = 0; i < ntok * cols; i++) x[i] = (float)rand() / RAND_MAX * 2 - 1;
-    CUdeviceptr xd = cu_alloc(sizeof(float) * ntok * cols); cu_h2d(xd, x, sizeof(float) * ntok * cols);
-    Q8Buf q = cu_q8_alloc(ntok * cols); k_q8_act(cu, ntok, 0, xd, 0, cols, q);
+    int cols = (int)t[0]->dims[0], ok = 1, rows[3], ty[3]; CUdeviceptr w[3], y0[3], y1[3], nw; Q8Buf q;
+    CUdeviceptr xd = x_random(ntok, cols, &q, &nw);
     for (int g = 0; g < n; g++) {
-        rows[g] = (int)t[g]->dims[1]; w[g] = cu_upload_weight(t[g]);
+        rows[g] = (int)t[g]->dims[1]; ty[g] = t[g]->type; w[g] = cu_upload_weight(t[g]);
         y0[g] = cu_alloc(4 * (size_t)ntok * rows[g]); y1[g] = cu_alloc(4 * (size_t)ntok * rows[g]);
         k_matvec_nt(cu, t[g]->type, w[g], rows[g], cols, ntok, q, y0[g], 0);
     }
-    int ty[3]; for (int g = 0; g < n; g++) ty[g] = t[g]->type;
-    k_matvec_multi(cu, n, ntok, cols, q, ty, w, rows, y1);
+    k_matvec_multi(cu, n, ntok, cols, xd, nw, g_eps, ty, w, rows, y1);
     CK(cuStreamSynchronize(cu->st));
     for (int g = 0; g < n; g++) {
         size_t m = 4 * (size_t)ntok * rows[g]; float *a = malloc(m), *b = malloc(m);
         cu_d2h(a, y0[g], m); cu_d2h(b, y1[g], m); ok &= !memcmp(a, b, m); free(a); free(b);
         cuMemFree(w[g]); cuMemFree(y0[g]); cuMemFree(y1[g]);
     }
-    printf("matvec_multi n=%d B=%d types %d/%d/%d bit-identical to %d separate matvecs: %s\n", n, ntok, t[0]->type, t[1]->type, n > 2 ? t[2]->type : 0, n, ok ? "yes ok" : "NO FAIL");
+    printf("matvec_multi (fused rmsnorm) n=%d B=%d types %d/%d/%d bit-identical to rmsnorm_q8 + %d matvecs: %s\n",
+           n, ntok, t[0]->type, t[1]->type, n > 2 ? t[2]->type : 0, n, ok ? "yes ok" : "NO FAIL");
     fails += !ok;
-    cuMemFree(xd); cuMemFree(q.q); cuMemFree(q.d); cuMemFree(q.s); free(x);
+    cuMemFree(xd); cuMemFree(nw); cuMemFree(q.q); cuMemFree(q.d); cuMemFree(q.s);
 }
-// k_ffn_gu (gate, up, silu*up, q8 in one launch) vs two k_matvec_nt + k_q8_act op 1: q, d and s bit for bit
+// k_ffn_gu (gate, up, silu*up, q8 in one launch) vs two k_matvec_nt + k_q8_act op 1, on rmsnorm_q8 activations
 static void run_gu(Cu *cu, const GTensor *g, const GTensor *u, int ntok) {
-    int F = (int)g->dims[1], D = (int)g->dims[0], ok = 1;
-    float *x = malloc(sizeof(float) * ntok * D);
-    for (int i = 0; i < ntok * D; i++) x[i] = (float)rand() / RAND_MAX * 2 - 1;
-    CUdeviceptr xd = cu_alloc(sizeof(float) * ntok * D); cu_h2d(xd, x, sizeof(float) * ntok * D);
-    Q8Buf q = cu_q8_alloc(ntok * D), h0 = cu_q8_alloc(ntok * F), h1 = cu_q8_alloc(ntok * F);
-    k_q8_act(cu, ntok, 0, xd, 0, D, q);
+    int F = (int)g->dims[1], D = (int)g->dims[0], ok = 1; CUdeviceptr nw; Q8Buf q;
+    CUdeviceptr xd = x_random(ntok, D, &q, &nw);
+    Q8Buf h0 = cu_q8_alloc(ntok * F), h1 = cu_q8_alloc(ntok * F);
     CUdeviceptr wg = cu_upload_weight(g), wu = cu_upload_weight(u), yg = cu_alloc(4 * (size_t)ntok * F), yu = cu_alloc(4 * (size_t)ntok * F);
     k_matvec_nt(cu, g->type, wg, F, D, ntok, q, yg, 0); k_matvec_nt(cu, u->type, wu, F, D, ntok, q, yu, 0);
     k_q8_act(cu, ntok, 1, yg, yu, F, h0);
@@ -123,8 +128,8 @@ static void run_gu(Cu *cu, const GTensor *g, const GTensor *u, int ntok) {
     cu_d2h(a, h0.s, n / 8); cu_d2h(b, h1.s, n / 8); ok &= !memcmp(a, b, n / 8);
     printf("ffn_gu B=%d %dx%d bit-identical to 2x matvec + q8_act: %s\n", ntok, F, D, ok ? "yes ok" : "NO FAIL");
     fails += !ok;
-    free(a); free(b); free(x);
-    cuMemFree(xd); cuMemFree(wg); cuMemFree(wu); cuMemFree(yg); cuMemFree(yu);
+    free(a); free(b);
+    cuMemFree(xd); cuMemFree(nw); cuMemFree(wg); cuMemFree(wu); cuMemFree(yg); cuMemFree(yu);
     Q8Buf all[3] = {q, h0, h1}; for (int i = 0; i < 3; i++) { cuMemFree(all[i].q); cuMemFree(all[i].d); cuMemFree(all[i].s); }
 }
 // the engine's bulk upload (pread chunks + GPU repack_q{4,6}k_il) vs the host repack of cu_upload_weight: every byte
@@ -190,7 +195,9 @@ static void run_rms(Cu *cu, const GTensor *nw, float eps) {
 int main(int argc, char **argv) {
     GGUF g; if (gguf_open(&g, argv[1])) return 2;
     Qwen3W w; qwen3_bind(&w, &g, 64);
-    Cu cu; cu_init(&cu, slurp(argv[2]), slurp(argv[3]), slurp(argv[4]));
+    cu_init(&g_cu, slurp(argv[2]), slurp(argv[3]), slurp(argv[4]));
+#define cu g_cu
+    g_nw = w.L[0].attn_norm; g_eps = w.c.eps;
     int l4 = 0; while (l4 < w.c.n_layer && w.L[l4].down->type != 12) l4++;   // a layer whose ffn_down is Q4_K
     run_rms(&cu, w.L[0].attn_norm, w.c.eps);
     {   // Q4_K and Q6_K tensors of several sizes (all > one 2 MB upload chunk), the norms (not repacked)

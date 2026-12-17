@@ -53,8 +53,10 @@ void k_q8_act(Cu *cu, int B, int op, CUdeviceptr x, CUdeviceptr y, int n, Q8Buf 
 // the same fp32 order with the same split-K (split_for), so their results are bit-identical token by token.
 void k_matvec(Cu *cu, int type, CUdeviceptr w, int rows, int cols, Q8Buf x, CUdeviceptr y, int acc);
 void k_matvec_nt(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf x, CUdeviceptr y, int acc);
-// n <= 3 Q4_K / Q6_K k_matvec_nt (acc = 0) on the same x in one launch, bit-identical to separate calls
-void k_matvec_multi(Cu *cu, int n, int ntok, int cols, Q8Buf x, const int *type, const CUdeviceptr *w, const int *rows, const CUdeviceptr *y);
+// n <= 3 Q4_K / Q6_K k_matvec_nt (acc = 0) on rmsnorm_q8(x, nw, eps) (f32 x, token-major, cols <= 4096) in one launch;
+// bit-identical to k_rmsnorm_q8 + separate k_matvec_nt calls
+void k_matvec_multi(Cu *cu, int n, int ntok, int cols, CUdeviceptr x, CUdeviceptr nw, float eps, const int *type, const CUdeviceptr *w,
+                    const int *rows, const CUdeviceptr *y);
 void k_gemm(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf x, CUdeviceptr y, int acc);
 // h = q8(silu(Wg x) * (Wu x)), Q4_K Wg/Wu with split_for(F) == 1, x must not alias h; bit-identical to two
 // k_matvec_nt + k_q8_act op 1

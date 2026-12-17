@@ -38,7 +38,9 @@ def q4k_scales(L, H, j):
 MSEG = 3   # segments of the multi-matrix variant
 
 
-def head(name, T, regs, multi=False, typed=False, gu=False):
+def head(name, T, regs, multi=False, typed=False, gu=False, norm=False):
+    """norm: the activations are rmsnorm_q8(x, nw, eps) computed by every CTA from the f32 x (p_xq = x, token stride
+    nb*256 floats; p_xd = nw; p_eps), only the CTA's K-slice quantized, into the same shared-memory staging"""
     if not multi:
         P = ["\t.param .u64 p_w, .param .u64 p_xq, .param .u64 p_xd, .param .u64 p_xs, .param .u64 p_y,",
              "\t.param .u32 p_rows, .param .u32 p_nb, .param .u32 p_acc, .param .u32 p_kc, .param .u64 p_ws, .param .u64 p_cnt"
@@ -48,7 +50,11 @@ def head(name, T, regs, multi=False, typed=False, gu=False):
         P += [f"\t.param .u64 p_w{g}, .param .u64 p_y{g}, .param .u64 p_ws{g}, .param .u64 p_cnt{g}, .param .u32 p_rows{g}, "
               f".param .u32 p_kc{g}, .param .u32 p_ny{g}, .param .u32 p_nrb{g}" + (f", .param .u32 p_ty{g}" if typed else "")
               + ("," if g < MSEG - 1 else ")") for g in range(MSEG)]
-    L = [f".visible .entry {name}_t{T}("] + P + ["{",
+    if norm:
+        P = [l.replace(".param .u64 p_xs", ".param .f32 p_eps") for l in P]
+        regs = regs + ["\t.reg .f32 %eps, %nrm, %nv, %nwt, %na<8>, %nx<32>, %qv<4>, %qw<4>, %qa<4>, %qd<4>;",
+                       "\t.reg .b32 %nq, %nt, %nb<4>, %qi<4>, %qs<4>;", "\t.reg .b64 %ad;", "\t.reg .pred %pu<4>;"]
+    L = [f".visible .entry {name}_t{T}("] + P + ["{"] + (["\t.shared .align 4 .f32 sred[32];"] if norm else []) + [
          "\t.shared .u32 slast;",
          f"\t.shared .align 16 .b8 sx[{T*KMAX*256}];", f"\t.shared .align 16 .b8 sd[{T*KMAX*32}];", f"\t.shared .align 16 .b8 ss[{T*KMAX*32}];",
          "\t.reg .pred %p<4>;",
@@ -60,7 +66,8 @@ def head(name, T, regs, multi=False, typed=False, gu=False):
          "\t.reg .f32 %d, %dm, %f<12>, %dx<2>, %xs<2>;",
          "\t.reg .f32 " + ", ".join(f"%a{t}" for t in range(T)) + ";",
          "\t.reg .b16 %hl, %hh;"] + regs
-    L += ["\tld.param.u64 %xq, [p_xq];", "\tld.param.u64 %xd, [p_xd];", "\tld.param.u64 %xs, [p_xs];",
+    L += ["\tld.param.u64 %xq, [p_xq];", "\tld.param.u64 %xd, [p_xd];",
+          "\tld.param.f32 %eps, [p_eps];" if norm else "\tld.param.u64 %xs, [p_xs];",
           "\tld.param.u32 %nb, [p_nb];", "\tld.param.u32 %accf, [p_acc];"]
     if not multi:
         L += ["\tld.param.u64 %w, [p_w];", "\tld.param.u64 %y, [p_y];", "\tld.param.u32 %rows, [p_rows];", "\tld.param.u32 %kc, [p_kc];",
@@ -82,8 +89,10 @@ def head(name, T, regs, multi=False, typed=False, gu=False):
           "\tmov.u32 %b0, %cy;", "\tmul.lo.u32 %b0, %b0, %kc;", "\tadd.u32 %bend, %b0, %kc;", "\tmin.u32 %bend, %bend, %nb;",
           "\tsub.u32 %nk, %bend, %b0;", "\tmov.u32 %tx, %tid.x;", "\tmov.u32 %row, %cx;", "\tshl.b32 %row, %row, 7;",
           "\tadd.u32 %row, %row, %tx;"]
+    if norm:
+        L += norm_stage(T)
     # stage x (nk*256 bytes per token), dx and xs (nk*32 bytes per token) of this slice: token t at sx + t*KMAX*256 ...
-    for t in range(T):
+    for t in (range(0) if norm else range(T)):
         L += ["\tshl.b32 %t1, %nk, 4;", "\tmov.u32 %i, %tx;",
               f"SX{t}:", "\tsetp.ge.u32 %p1, %i, %t1;", f"\t@%p1 bra SD{t};",
               f"\tmul.lo.u32 %t0, %K, {t};", "\tshl.b32 %t2, %b0, 8;", "\tadd.u32 %t0, %t0, %t2;",
@@ -101,6 +110,71 @@ def head(name, T, regs, multi=False, typed=False, gu=False):
     L += ["\tbar.sync 0;", "\tshr.u32 %t0, %row, 5;", "\tmul.lo.u32 %t0, %t0, %nb;", "\tadd.u32 %t0, %t0, %b0;",   # %t0 = unit u
           "\tand.b32 %t2, %row, 31;", "\tshl.b32 %t2, %t2, 4;"]   # %t2 = r*16
     L += [f"\tmov.f32 %a{t}, 0f00000000;" for t in range(T)]
+    return L
+
+
+def norm_stage(T):
+    """rmsnorm_q8 (src/kernels.ptx, one CTA of 1024 threads) emulated by 128 threads, bit for bit: thread l runs the fma
+    chains of virtual threads l + 128m (m < 8; elements vt + 1024k < n), whose lanes are l's lane, so the warp
+    butterflies are the original's; sred[virtual warp] then gets the same butterfly in every warp, k = rcp.rn(sqrt.rn(
+    sum / n + eps)); v = (x * k) * w and the q8 of the CTA's blocks b0..bend-1 go to sx/sd/ss as the staging does."""
+    L = ["\tand.b32 %ci, %tx, 31;", "\tshr.u32 %nt, %tx, 5;"]
+    for t in range(T):
+        L += [f"\tmul.lo.u32 %t0, %K, {4*t};", "\tcvt.u64.u32 %t64, %t0;", "\tadd.u64 %u64, %xq, %t64;"]   # x row of token t
+        L += [f"\tmov.f32 %na{m}, 0f00000000;" for m in range(8)]
+        # all 32 loads first (independent), then the chains in the original order; n = %K <= 4096, n % 1024 == 0 is not
+        # assumed: element vt + 1024k exists iff < n (predicated as in rmsnorm_q8)
+        L += ["\tmul.wide.u32 %t64, %tx, 4;", "\tadd.u64 %t64, %u64, %t64;"]
+        for m in range(8):
+            for k in range(4):
+                L += [f"\tmov.f32 %nx{8*k+m}, 0f00000000;", f"\tadd.u32 %t0, %tx, {128*m + 1024*k};", "\tsetp.lt.u32 %p1, %t0, %K;",
+                      f"\t@%p1 ld.global.f32 %nx{8*k+m}, [%t64+{4*(128*m + 1024*k)}];"]
+        for m in range(8):
+            for k in range(4):
+                L += [f"\tadd.u32 %t0, %tx, {128*m + 1024*k};", "\tsetp.lt.u32 %p1, %t0, %K;",
+                      f"\t@%p1 fma.rn.f32 %na{m}, %nx{8*k+m}, %nx{8*k+m}, %na{m};"]
+        for m in range(8):
+            for b in (16, 8, 4, 2, 1):
+                L += [f"\tshfl.sync.bfly.b32 %nv, %na{m}, {b}, 31, -1;", f"\tadd.f32 %na{m}, %na{m}, %nv;"]
+        L += ["\tsetp.eq.u32 %p2, %ci, 0;"]
+        for m in range(8):
+            L += [f"\tadd.u32 %t0, %nt, {4*m};", "\tshl.b32 %t0, %t0, 2;", "\tmov.u32 %t1, sred;", "\tadd.u32 %t0, %t0, %t1;",
+                  f"\t@%p2 st.shared.f32 [%t0], %na{m};"]
+        L += ["\tbar.sync 0;", "\tshl.b32 %t0, %ci, 2;", "\tmov.u32 %t1, sred;", "\tadd.u32 %t0, %t0, %t1;", "\tld.shared.f32 %nrm, [%t0];"]
+        for b in (16, 8, 4, 2, 1):
+            L += [f"\tshfl.sync.bfly.b32 %nv, %nrm, {b}, 31, -1;", "\tadd.f32 %nrm, %nrm, %nv;"]
+        L += ["\tcvt.rn.f32.u32 %nv, %K;", "\tdiv.rn.f32 %nrm, %nrm, %nv;", "\tadd.f32 %nrm, %nrm, %eps;", "\tsqrt.rn.f32 %nrm, %nrm;",
+              "\trcp.rn.f32 %nrm, %nrm;", "\tbar.sync 0;"]
+        # q8 blocks i of the slice (element b0*256 + i*32 + lane): warp nt takes i = nt + 4j; U = 4 blocks per pass, computed
+        # on min(i, nq - 1) (warp-uniform) with predicated stores, so the shuffles always run on the full warp
+        L += ["\tshl.b32 %nq, %nk, 3;", "\tsub.u32 %t2, %nq, 1;", "\tmov.u32 %i, %nt;", f"NQ{t}:", "\tsetp.ge.u32 %p1, %i, %nq;", f"\t@%p1 bra NE{t};"]
+        for u in range(4):
+            L += [f"\tadd.u32 %nb{u}, %i, {4*u};", f"\tmin.u32 %nb{u}, %nb{u}, %t2;",
+                  "\tshl.b32 %t0, %b0, 8;", f"\tshl.b32 %t1, %nb{u}, 5;", "\tadd.u32 %t0, %t0, %t1;", "\tadd.u32 %t0, %t0, %ci;",
+                  "\tmul.wide.u32 %t64, %t0, 4;", "\tadd.u64 %ad, %u64, %t64;", f"\tld.global.f32 %qv{u}, [%ad];",
+                  "\tadd.u64 %ad, %xd, %t64;", f"\tld.global.nc.f32 %qw{u}, [%ad];"]
+        for u in range(4):
+            L += [f"\tmul.f32 %qv{u}, %qv{u}, %nrm;", f"\tmul.f32 %qv{u}, %qv{u}, %qw{u};", f"\tabs.f32 %qa{u}, %qv{u};"]
+        for b in (16, 8, 4, 2, 1):
+            for u in range(4):
+                L += [f"\tshfl.sync.bfly.b32 %qw{u}, %qa{u}, {b}, 31, -1;", f"\tmax.f32 %qa{u}, %qa{u}, %qw{u};"]
+        for u in range(4):
+            L += [f"\tdiv.rn.f32 %qd{u}, %qa{u}, 0f42FE0000;", f"\tsetp.gt.f32 %p3, %qa{u}, 0f00000000;", f"\tdiv.rn.f32 %qw{u}, 0f42FE0000, %qa{u};",
+                  f"\tselp.f32 %qw{u}, %qw{u}, 0f00000000, %p3;", f"\tmul.f32 %qw{u}, %qv{u}, %qw{u};", f"\tcvt.rni.s32.f32 %qi{u}, %qw{u};"]
+        for u in range(4):
+            L += [f"\tadd.u32 %t0, %i, {4*u};", f"\tsetp.lt.u32 %pu{u}, %t0, %nq;",
+                  f"\tshl.b32 %t0, %nb{u}, 5;", "\tadd.u32 %t0, %t0, %ci;", "\tmov.u32 %t1, sx;", f"\tadd.u32 %t1, %t1, {t*KMAX*256};",
+                  "\tadd.u32 %t0, %t0, %t1;", f"\t@%pu{u} st.shared.u8 [%t0], %qi{u};"]
+        for b in (16, 8, 4, 2, 1):
+            for u in range(4):
+                L += [f"\tshfl.sync.bfly.b32 %qs{u}, %qi{u}, {b}, 31, -1;", f"\tadd.s32 %qi{u}, %qi{u}, %qs{u};"]
+        L += ["\tsetp.eq.u32 %p2, %ci, 0;"]
+        for u in range(4):
+            L += [f"\tand.pred %p3, %pu{u}, %p2;", f"\tshl.b32 %t0, %nb{u}, 2;",
+                  "\tmov.u32 %t1, sd;", f"\tadd.u32 %t1, %t1, {t*KMAX*32};", "\tadd.u32 %t1, %t1, %t0;", f"\t@%p3 st.shared.f32 [%t1], %qd{u};",
+                  f"\tcvt.rn.f32.s32 %qw{u}, %qi{u};", f"\tmul.f32 %qw{u}, %qw{u}, %qd{u};",
+                  "\tmov.u32 %t1, ss;", f"\tadd.u32 %t1, %t1, {t*KMAX*32};", "\tadd.u32 %t1, %t1, %t0;", f"\t@%p3 st.shared.f32 [%t1], %qw{u};"]
+        L += ["\tadd.u32 %i, %i, 16;", f"\tbra.uni NQ{t};", f"NE{t}:"]
     return L
 
 
@@ -152,9 +226,9 @@ def body(L, hlen, tag):
 
 
 def gen_mix(T):
-    """ordmv_mix: MSEG matrices on the same x in one launch (head(multi=True)), with p_ty<g> (0 Q4_K, 1 Q6_K) per
-    segment selecting the Q4_K or the Q6_K loop: q, k and v of a layer whatever v's type"""
-    L = head("ordmv_mix", T, Q4_REGS + Q6_REGS, multi=True, typed=True)
+    """ordmv_mix: MSEG matrices on rmsnorm_q8(x) (head norm) in one launch (head(multi=True)), with p_ty<g> (0 Q4_K,
+    1 Q6_K) per segment selecting the Q4_K or the Q6_K loop: q, k and v of a layer whatever v's type"""
+    L = head("ordmv_mix", T, Q4_REGS + Q6_REGS, multi=True, typed=True, norm=True)
     L += ["\tsetp.ne.u32 %pq6, %ty, 0;", "\t@%pq6 bra Q6B;"]
     L += body(gen_q4k(T), len(head("x", T, Q4_REGS)), "4")
     L += ["Q6B:"] + body(gen_q6k(T), len(head("x", T, Q6_REGS)), "6")
@@ -166,8 +240,11 @@ def gen_gu(T):
     """ordmv_gu(wg, xq, xd, xs, hq, F, nb, 0, kc = nb, 0, 0, wu, hd, hs): no split; a CTA runs the Q4_K loop for its 128
     gate rows, then for the same 128 up rows (same float chains as ordmv_q4k), then h = silu(g) * u quantized to q8
     with q8_act op 1's exact instructions: a warp's 32 lanes are one 32-element q8 block. Token t's h goes to
-    hq + t*F, hd/hs + t*F/32 floats. x must not alias hq (the CTAs that still stage x would read h)."""
-    L = head("ordmv_gu", T, Q4_REGS + ["\t.reg .b64 %wu, %hd, %hs;", "\t.reg .f32 " + ", ".join(f"%g{t}" for t in range(T)) + ";"], gu=True)
+    hq + t*F, hd/hs + t*F/32 floats. x must not alias hq (the CTAs that still stage x would read h). (A variant that
+    normalizes x itself, like ordmv_mix, was 3 us slower per launch than rmsnorm_q8 + this kernel: every CTA of a
+    split-1 matrix quantizes all of x.)"""
+    L = head("ordmv_gu", T, Q4_REGS + ["\t.reg .b64 %wu, %hd, %hs;", "\t.reg .f32 " + ", ".join(f"%g{t}" for t in range(T)) + ";"],
+             gu=True)
     L += ["\tld.param.u64 %wu, [p_wu];", "\tld.param.u64 %hd, [p_hd];", "\tld.param.u64 %hs, [p_hs];"]
     hl = len(head("x", T, Q4_REGS))
     L += [l.replace("bra EPI", "bra MID") for l in body(gen_q4k(T), hl, "G")]
