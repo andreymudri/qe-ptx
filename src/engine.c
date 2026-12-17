@@ -98,11 +98,10 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int kvctx, int hea
         DevLayer *L = &e->L[l];
         k_rmsnorm_q8(cu, B, e->x, L->attn_norm, D, c->eps, e->hq);
         prof(e, "rmsnorm");
-        if (B < 8 && L->tq == GT_Q4_K && L->tk == GT_Q4_K && !getenv("QE_NOMULTI")) {   // q, k (and a Q4_K v) in one launch
-            CUdeviceptr ww[3] = {L->q, L->k, L->v}, yy[3] = {e->q, e->k, e->v}; int rr[3] = {QD, KVD, KVD}, n = L->tv == GT_Q4_K ? 3 : 2;
-            k_matvec_multi(cu, n, B, D, e->hq, ww, rr, yy);
+        if (B < 8 && !getenv("QE_NOMULTI")) {   // q, k, v in one launch
+            CUdeviceptr ww[3] = {L->q, L->k, L->v}, yy[3] = {e->q, e->k, e->v}; int rr[3] = {QD, KVD, KVD}, ty[3] = {L->tq, L->tk, L->tv};
+            k_matvec_multi(cu, 3, B, D, e->hq, ty, ww, rr, yy);
             prof(e, "mm_qkv");
-            if (n == 2) { mm(e, B, L->tv, L->v, KVD, D, e->v, 0); prof(e, "mm_v"); }
         } else {
             mm(e, B, L->tq, L->q, QD, D, e->q, 0);
             prof(e, "mm_q");
@@ -126,9 +125,9 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int kvctx, int hea
         prof(e, "mm_o");
         k_rmsnorm_q8(cu, B, e->x, L->ffn_norm, D, c->eps, e->hq);
         prof(e, "rmsnorm");
-        if (B < 8 && L->tg == GT_Q4_K && L->tu == GT_Q4_K && !getenv("QE_NOMULTI")) {   // gate and up in one launch
-            CUdeviceptr ww[2] = {L->gate, L->up}, yy[2] = {e->gbuf, e->ubuf}; int rr[2] = {F, F};
-            k_matvec_multi(cu, 2, B, D, e->hq, ww, rr, yy);
+        if (B < 8 && !getenv("QE_NOMULTI")) {   // gate and up in one launch
+            CUdeviceptr ww[2] = {L->gate, L->up}, yy[2] = {e->gbuf, e->ubuf}; int rr[2] = {F, F}, ty[2] = {L->tg, L->tu};
+            k_matvec_multi(cu, 2, B, D, e->hq, ty, ww, rr, yy);
             prof(e, "mm_gate_up");
         } else {
             mm(e, B, L->tg, L->gate, F, D, e->gbuf, 0);

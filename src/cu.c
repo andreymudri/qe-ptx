@@ -54,6 +54,7 @@ void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
         for (int i = 0; i < 3; i++) {
             char n[32]; snprintf(n, sizeof n, "ordmv_q%dk_t%d", k ? 6 : 4, 1 << i); CK(cuModuleGetFunction(&cu->ordmv[k][i], cu->mod_mv, n));
             if (!k) { snprintf(n, sizeof n, "ordmv_q4k_m_t%d", 1 << i); CK(cuModuleGetFunction(&cu->ordmv_m[i], cu->mod_mv, n)); }
+            if (!k) { snprintf(n, sizeof n, "ordmv_mix_t%d", 1 << i); CK(cuModuleGetFunction(&cu->ordmv_mix[i], cu->mod_mv, n)); }
         }
     }
     cu->ws_bytes = (size_t)4 << 20;    // split-K partials: split * ntok * rows floats; max over the model's shapes = 4 MiB
@@ -163,15 +164,18 @@ void k_matvec_nt(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, 
         t0 += T;
     }
 }
-// n <= 3 Q4_K matvecs (acc = 0) on the same x in one launch (ordmv_q4k_m): segment g's CTAs follow g-1's, each with its
-// own split (split_for), workspace third and counters, so every y equals k_matvec_nt's bit for bit.
-void k_matvec_multi(Cu *cu, int n, int ntok, int cols, Q8Buf x, const CUdeviceptr *w, const int *rows, const CUdeviceptr *y) {
+// n <= 3 Q4_K / Q6_K matvecs (acc = 0) on the same x in one launch (ordmv_q4k_m, or ordmv_mix if one is Q6_K): segment
+// g's CTAs follow g-1's, each with its own split (split_for), workspace third and counters, so every y equals
+// k_matvec_nt's bit for bit.
+void k_matvec_multi(Cu *cu, int n, int ntok, int cols, Q8Buf x, const int *type, const CUdeviceptr *w, const int *rows, const CUdeviceptr *y) {
     unsigned nb = cols / 256, a = 0, ctas = 0;
-    struct { CUdeviceptr w, y, ws, cnt; unsigned rows, kc, ny, nrb; } sg[3];
+    int mix = 0; for (int g = 0; g < n; g++) { if (type[g] != GT_Q4_K && type[g] != GT_Q6_K) { fprintf(stderr, "k_matvec_multi: bad type\n"); exit(1); } mix |= type[g] == GT_Q6_K; }
+    int np = mix ? 9 : 8;
+    struct { CUdeviceptr w, y, ws, cnt; unsigned rows, kc, ny, nrb, ty; } sg[3];
     for (int t0 = 0; t0 < ntok;) {
         int T = ntok - t0 >= 4 ? 4 : ntok - t0 >= 2 ? 2 : 1, i = T == 4 ? 2 : T == 2 ? 1 : 0;
         Q8Buf xt = q8_at(x, cols, t0);
-        void *args[5 + 8 * 3] = {&xt.q, &xt.d, &xt.s, &nb, &a};
+        void *args[5 + 9 * 3] = {&xt.q, &xt.d, &xt.s, &nb, &a};
         ctas = 0;
         for (int g = 0; g < 3; g++) {
             int split = g < n ? split_for(rows[g], nb) : 1;
@@ -182,10 +186,12 @@ void k_matvec_multi(Cu *cu, int n, int ntok, int cols, Q8Buf x, const CUdevicept
             sg[g].ws = cu->ws + g * (cu->ws_bytes / 3 & ~(size_t)255); sg[g].cnt = cu->cnt + 4 * (size_t)g * (QE_NCNT / 3);
             sg[g].rows = g < n ? rows[g] : 0; sg[g].kc = (nb + split - 1) / split; sg[g].ny = split; sg[g].nrb = g < n ? rows[g] / 128 : 0;
             ctas += sg[g].ny * sg[g].nrb;
-            void **p = args + 5 + 8 * g;
+            sg[g].ty = g < n && type[g] == GT_Q6_K;
+            void **p = args + 5 + np * g;
             p[0] = &sg[g].w; p[1] = &sg[g].y; p[2] = &sg[g].ws; p[3] = &sg[g].cnt; p[4] = &sg[g].rows; p[5] = &sg[g].kc; p[6] = &sg[g].ny; p[7] = &sg[g].nrb;
+            if (mix) p[8] = &sg[g].ty;
         }
-        CK(cuLaunchKernel(cu->ordmv_m[i], ctas, 1, 1, 128, 1, 1, 0, cu->st, args, NULL));
+        CK(cuLaunchKernel(mix ? cu->ordmv_mix[i] : cu->ordmv_m[i], ctas, 1, 1, 128, 1, 1, 0, cu->st, args, NULL));
         t0 += T;
     }
 }

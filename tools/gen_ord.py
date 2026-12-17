@@ -38,20 +38,21 @@ def q4k_scales(L, H, j):
 MSEG = 3   # segments of the multi-matrix variant
 
 
-def head(name, T, regs, multi=False):
+def head(name, T, regs, multi=False, typed=False):
     if not multi:
         P = ["\t.param .u64 p_w, .param .u64 p_xq, .param .u64 p_xd, .param .u64 p_xs, .param .u64 p_y,",
              "\t.param .u32 p_rows, .param .u32 p_nb, .param .u32 p_acc, .param .u32 p_kc, .param .u64 p_ws, .param .u64 p_cnt)"]
     else:   # MSEG matrices with the same x: segment s = (w, y, ws, cnt, rows, kc, nsplit, row blocks); CTAs of s follow s-1's
         P = ["\t.param .u64 p_xq, .param .u64 p_xd, .param .u64 p_xs, .param .u32 p_nb, .param .u32 p_acc,"]
         P += [f"\t.param .u64 p_w{g}, .param .u64 p_y{g}, .param .u64 p_ws{g}, .param .u64 p_cnt{g}, .param .u32 p_rows{g}, "
-              f".param .u32 p_kc{g}, .param .u32 p_ny{g}, .param .u32 p_nrb{g}" + ("," if g < MSEG - 1 else ")") for g in range(MSEG)]
+              f".param .u32 p_kc{g}, .param .u32 p_ny{g}, .param .u32 p_nrb{g}" + (f", .param .u32 p_ty{g}" if typed else "")
+              + ("," if g < MSEG - 1 else ")") for g in range(MSEG)]
     L = [f".visible .entry {name}_t{T}("] + P + ["{",
          "\t.shared .u32 slast;",
          f"\t.shared .align 16 .b8 sx[{T*KMAX*256}];", f"\t.shared .align 16 .b8 sd[{T*KMAX*32}];", f"\t.shared .align 16 .b8 ss[{T*KMAX*32}];",
          "\t.reg .pred %p<4>;",
          "\t.reg .b64 %w, %xq, %xd, %xs, %y, %t64, %u64, %ws, %cnt;",
-         "\t.reg .b32 %cx, %cy, %ny, %nrb;",
+         "\t.reg .b32 %cx, %cy, %ny, %nrb, %ty;", "\t.reg .pred %pq6;",
          "\t.reg .b32 %rows, %nb, %accf, %kc, %b0, %bend, %nk, %tx, %row, %i, %k, %t0, %t1, %t2, %ci, %ch, %lo, %hi, %raw, %sgn,"
          " %sxk, %sdk, %ssk, %K, %tok;",
          "\t.reg .b32 %X<16>;",
@@ -73,6 +74,8 @@ def head(name, T, regs, multi=False):
             L += [f"\t{pr}ld.param.u64 %w, [p_w{g}];", f"\t{pr}ld.param.u64 %y, [p_y{g}];", f"\t{pr}ld.param.u64 %ws, [p_ws{g}];",
                   f"\t{pr}ld.param.u64 %cnt, [p_cnt{g}];", f"\t{pr}ld.param.u32 %rows, [p_rows{g}];", f"\t{pr}ld.param.u32 %kc, [p_kc{g}];",
                   f"\t{pr}ld.param.u32 %ny, [p_ny{g}];", f"\t{pr}ld.param.u32 %nrb, [p_nrb{g}];"]
+            if typed:
+                L += [f"\t{pr}ld.param.u32 %ty, [p_ty{g}];"]
         L += ["\trem.u32 %cx, %i, %nrb;", "\tdiv.u32 %cy, %i, %nrb;"]
     L += ["\tshl.b32 %K, %nb, 8;",
           "\tmov.u32 %b0, %cy;", "\tmul.lo.u32 %b0, %b0, %kc;", "\tadd.u32 %bend, %b0, %kc;", "\tmin.u32 %bend, %bend, %nb;",
@@ -136,11 +139,31 @@ def stage_ptrs(L, t):
           "\tmov.u32 %ssk, ss;", "\tadd.u32 %ssk, %ssk, %ci;", f"\tadd.u32 %ssk, %ssk, {t*KMAX*32};"]
 
 
+Q4_REGS = ["\t.reg .b64 %pw;", "\t.reg .b32 %sc<2>, %m<2>, %by<3>, %H<4>, %Q<32>, %N<36>, %QL<8>, %QH<8>;"]
+Q6_REGS = ["\t.reg .b64 %pql, %pqh, %psc, %pdd;",
+           "\t.reg .b32 %NL<32>, %NH<16>, %NS<4>, %ND, %CL<32>, %CH<16>, %CS<4>, %CD, %A<8>, %c<2>;"]
+
+
+def body(L, hlen, tag):
+    """the main loop of a generated kernel (between its head and EPI), LOOP renamed to LOOP<tag>"""
+    out = L[hlen:L.index("EPI:")]
+    return [l.replace("LOOP", "LOOP" + tag) for l in out]
+
+
+def gen_mix(T):
+    """ordmv_mix: like ordmv_q4k_m, with p_ty<g> (0 Q4_K, 1 Q6_K) per segment: q, k and a Q6_K v in one launch"""
+    L = head("ordmv_mix", T, Q4_REGS + Q6_REGS, multi=True, typed=True)
+    L += ["\tsetp.ne.u32 %pq6, %ty, 0;", "\t@%pq6 bra Q6B;"]
+    L += body(gen_q4k(T), len(head("x", T, Q4_REGS)), "4")
+    L += ["Q6B:"] + body(gen_q6k(T), len(head("x", T, Q6_REGS)), "6")
+    tail(L, T)
+    return L
+
+
 def gen_q4k(T, multi=False):
     N = [f"%N{i}" for i in range(36)]
     C = [f"%H{i}" for i in range(4)] + [f"%Q{i}" for i in range(32)]
-    L = head("ordmv_q4k_m" if multi else "ordmv_q4k", T,
-             ["\t.reg .b64 %pw;", "\t.reg .b32 %sc<2>, %m<2>, %by<3>, %H<4>, %Q<32>, %N<36>, %QL<8>, %QH<8>;"], multi)
+    L = head("ordmv_q4k_m" if multi else "ordmv_q4k", T, Q4_REGS, multi)
     L += ["\tmul.wide.u32 %t64, %t0, 4608;", "\tadd.u64 %pw, %w, %t64;", "\tcvt.u64.u32 %t64, %t2;", "\tadd.u64 %pw, %pw, %t64;",
           "\tmov.u32 %k, 0;", "\tsetp.gt.u32 %p2, %nk, 0;"]
     def load(dst):   # the block at %pw (9 chunks), predicated on %p2
@@ -178,8 +201,7 @@ def gen_q6k(T):
     # registers: QLn 32 (ql chunks 0..7), QHn 16 (qh chunks 0..3), Sn 4 (scales), Dn (d)
     N = [f"%NL{i}" for i in range(32)] + [f"%NH{i}" for i in range(16)] + [f"%NS{i}" for i in range(4)] + ["%ND"]
     C = [f"%CL{i}" for i in range(32)] + [f"%CH{i}" for i in range(16)] + [f"%CS{i}" for i in range(4)] + ["%CD"]
-    L = head("ordmv_q6k", T, ["\t.reg .b64 %pql, %pqh, %psc, %pdd;",
-                              "\t.reg .b32 %NL<32>, %NH<16>, %NS<4>, %ND, %CL<32>, %CH<16>, %CS<4>, %CD, %A<8>, %c<2>;"])
+    L = head("ordmv_q6k", T, Q6_REGS)
     L += ["\tmul.lo.u32 %t1, %rows, %nb;",                                  # nbk
           "\tcvt.u64.u32 %u64, %t2;",                                       # r*16
           "\tmul.wide.u32 %t64, %t0, 4096;", "\tadd.u64 %pql, %w, %t64;", "\tadd.u64 %pql, %pql, %u64;",
@@ -315,7 +337,7 @@ def main():
     out = ["// GENERATED by tools/gen_ord.py — interleaved weight repacking and matvecs in the GEMM's float order.",
            ".version 8.0", ".target sm_75", ".address_size 64", REPACK] + gen_repack_q6k()
     for T in (1, 2, 4):
-        out += gen_q4k(T) + gen_q6k(T) + gen_q4k(T, multi=True)
+        out += gen_q4k(T) + gen_q6k(T) + gen_q4k(T, multi=True) + gen_mix(T)
     open(OUT, "w").write("\n".join(out) + "\n")
 
 

@@ -92,14 +92,15 @@ static void run_multi(Cu *cu, int n, const GTensor *const *t, int ntok) {
         y0[g] = cu_alloc(4 * (size_t)ntok * rows[g]); y1[g] = cu_alloc(4 * (size_t)ntok * rows[g]);
         k_matvec_nt(cu, t[g]->type, w[g], rows[g], cols, ntok, q, y0[g], 0);
     }
-    k_matvec_multi(cu, n, ntok, cols, q, w, rows, y1);
+    int ty[3]; for (int g = 0; g < n; g++) ty[g] = t[g]->type;
+    k_matvec_multi(cu, n, ntok, cols, q, ty, w, rows, y1);
     CK(cuStreamSynchronize(cu->st));
     for (int g = 0; g < n; g++) {
         size_t m = 4 * (size_t)ntok * rows[g]; float *a = malloc(m), *b = malloc(m);
         cu_d2h(a, y0[g], m); cu_d2h(b, y1[g], m); ok &= !memcmp(a, b, m); free(a); free(b);
         cuMemFree(w[g]); cuMemFree(y0[g]); cuMemFree(y1[g]);
     }
-    printf("matvec_multi n=%d B=%d bit-identical to %d separate matvecs: %s\n", n, ntok, n, ok ? "yes ok" : "NO FAIL");
+    printf("matvec_multi n=%d B=%d types %d/%d/%d bit-identical to %d separate matvecs: %s\n", n, ntok, t[0]->type, t[1]->type, n > 2 ? t[2]->type : 0, n, ok ? "yes ok" : "NO FAIL");
     fails += !ok;
     cuMemFree(xd); cuMemFree(q.q); cuMemFree(q.d); cuMemFree(q.s); free(x);
 }
@@ -153,7 +154,9 @@ int main(int argc, char **argv) {
     run_rms(&cu, w.L[0].attn_norm, w.c.eps);
     int lv4 = 0; while (lv4 < w.c.n_layer && w.L[lv4].v->type != 12) lv4++;   // a layer whose attn_v is Q4_K
     const GTensor *qkv[3] = {w.L[lv4].q, w.L[lv4].k, w.L[lv4].v}, *gu[2] = {w.L[0].gate, w.L[0].up};
-    for (int b = 1; b <= 5; b++) { run_multi(&cu, 3, qkv, b); run_multi(&cu, 2, gu, b); }
+    int lv6 = 0; while (lv6 < w.c.n_layer && w.L[lv6].v->type != 14) lv6++;   // a layer whose attn_v is Q6_K
+    const GTensor *qkv6[3] = {w.L[lv6].q, w.L[lv6].k, w.L[lv6].v}, *mix[3] = {w.L[lv6].v, w.L[lv6].q, w.L[lv6].v};
+    for (int b = 1; b <= 5; b++) { run_multi(&cu, 3, qkv, b); run_multi(&cu, 3, qkv6, b); run_multi(&cu, 3, mix, b); run_multi(&cu, 2, gu, b); }
     int ms[] = {1, 2, 3, 4, 7, 16};
     for (int i = 0; i < 6; i++) {
         run_mv(&cu, "attn_q", w.L[0].q, ms[i]); run_mv(&cu, "attn_v", w.L[0].v, ms[i]); run_mv(&cu, "ffn_up", w.L[0].up, ms[i]);
