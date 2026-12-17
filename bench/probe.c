@@ -1,5 +1,5 @@
 // Hardware ceiling probes for the roofline proofs. Driver API only, kernels are hand-written PTX.
-// Usage: probe <bench_dir> [model_path] [hold_seconds]
+// Usage: probe <bench_dir> [model_path|""] [hold_seconds] [imma_hold_seconds]
 // Prints one JSON object to stdout.
 #define _GNU_SOURCE
 #include <cuda.h>
@@ -36,7 +36,8 @@ static int cmpd(const void *a, const void *b) { double x = *(double *)a, y = *(d
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : "bench";
     const char *model = argc > 2 ? argv[2] : NULL;
-    double hold = argc > 3 ? atof(argv[3]) : 0;
+    double hold = argc > 3 ? atof(argv[3]) : 0, ihold = argc > 4 ? atof(argv[4]) : 0;
+    if (model && !*model) model = NULL;
     CK(cuInit(0)); CUdevice dev; CK(cuDeviceGet(&dev, 0)); CUcontext ctx; CK(cuCtxCreate(&ctx, NULL, 0, dev));
     char name[256]; cuDeviceGetName(name, sizeof name, dev);
     int sms, clk, memclk, busw, l2;
@@ -46,11 +47,13 @@ int main(int argc, char **argv) {
     cuDeviceGetAttribute(&busw, CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, dev);
     cuDeviceGetAttribute(&l2, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, dev);
     CUmodule mbw = load(dir, "probe_bw.ptx"), mmma = load(dir, "probe_mma.ptx");
-    CUfunction fbw, fmma, ffma, fimma;
+    CUfunction fbw, fmma, ffma, fimma, fi4, fb1;
     CK(cuModuleGetFunction(&fbw, mbw, "bw_read"));
     CK(cuModuleGetFunction(&fmma, mmma, "mma_peak"));
     CK(cuModuleGetFunction(&ffma, mmma, "fma_peak"));
     CK(cuModuleGetFunction(&fimma, mmma, "imma_peak"));
+    CK(cuModuleGetFunction(&fi4, mmma, "i4mma_peak"));
+    CK(cuModuleGetFunction(&fb1, mmma, "b1mma_peak"));
 
     // ---- bandwidth: 1 GiB buffer, far larger than the 4 MiB L2
     size_t bytes = 1ull << 30, nvec = bytes / 16;
@@ -83,7 +86,7 @@ int main(int argc, char **argv) {
     if (hold > 0) { double t0 = now(); while (now() - t0 < hold) { CK(cuLaunchKernel(fbw, grid, 1, 1, block, 1, 1, 0, 0, bargs, 0)); CK(cuCtxSynchronize()); } }
 
     // ---- tensor-core peak
-    unsigned iters = 20000; double mma_best = 0, fma_best = 0, imma_best = 0;
+    unsigned iters = 20000; double mma_best = 0, fma_best = 0, imma_best = 0, i4_best = 0, b1_best = 0;
     for (int rep = 0; rep < 5; rep++) {
         void *a[] = {&iters, &out}; unsigned g = sms * 8, b = 256;
         CK(cuEventRecord(e0, 0)); CK(cuLaunchKernel(fmma, g, 1, 1, b, 1, 1, 0, 0, a, 0));
@@ -98,6 +101,23 @@ int main(int argc, char **argv) {
         CK(cuEventRecord(e1, 0)); CK(cuEventSynchronize(e1)); CK(cuEventElapsedTime(&ms, e0, e1));
         flops = (double)g * (b / 32) * iters * 8 * 2048.0;
         t = flops / (ms * 1e-3) / 1e12; if (t > imma_best) imma_best = t;
+        CK(cuEventRecord(e0, 0)); CK(cuLaunchKernel(fi4, g, 1, 1, b, 1, 1, 0, 0, a, 0));
+        CK(cuEventRecord(e1, 0)); CK(cuEventSynchronize(e1)); CK(cuEventElapsedTime(&ms, e0, e1));
+        flops = (double)g * (b / 32) * iters * 8 * 4096.0;
+        t = flops / (ms * 1e-3) / 1e12; if (t > i4_best) i4_best = t;
+        CK(cuEventRecord(e0, 0)); CK(cuLaunchKernel(fb1, g, 1, 1, b, 1, 1, 0, 0, a, 0));
+        CK(cuEventRecord(e1, 0)); CK(cuEventSynchronize(e1)); CK(cuEventElapsedTime(&ms, e0, e1));
+        flops = (double)g * (b / 32) * iters * 8 * 16384.0;
+        t = flops / (ms * 1e-3) / 1e12; if (t > b1_best) b1_best = t;
+    }
+
+    // optional imma hold: sustained int8 tensor-core load for `ihold` seconds (external power sampler),
+    // reporting the throughput actually sustained during the window (clocks may drop at the power cap)
+    double ihold_tops = 0;
+    if (ihold > 0) {
+        unsigned g = sms * 8, b = 256; void *a[] = {&iters, &out}; long n = 0; double t0 = now();
+        while (now() - t0 < ihold) { CK(cuLaunchKernel(fimma, g, 1, 1, b, 1, 1, 0, 0, a, 0)); CK(cuCtxSynchronize()); n++; }
+        ihold_tops = (double)n * g * (b / 32) * iters * 8 * 2048.0 / (now() - t0) / 1e12;
     }
 
     // ---- PCIe host->device, pinned 256 MiB
@@ -119,9 +139,9 @@ int main(int argc, char **argv) {
 
     printf("{\"device\":\"%s\",\"sms\":%d,\"core_clock_khz\":%d,\"mem_clock_khz\":%d,\"bus_bits\":%d,\"l2_bytes\":%d,"
            "\"spec_bw_gbs\":%.1f,\"bw_best_gbs\":%.1f,\"bw_median_gbs\":%.1f,\"bw_grid\":%.0f,"
-           "\"mma_f16_f32acc_tflops\":%.2f,\"imma_s8_tops\":%.2f,\"fp32_fma_tflops\":%.2f,\"pcie_h2d_gbs\":%.2f,"
-           "\"model_file_bytes\":%lld,\"model_read_gbs\":%.2f}\n",
+           "\"mma_f16_f32acc_tflops\":%.2f,\"imma_s8_tops\":%.2f,\"imma_s4_tops\":%.2f,\"bmma_b1_tops\":%.2f,\"fp32_fma_tflops\":%.2f,\"pcie_h2d_gbs\":%.2f,"
+           "\"model_file_bytes\":%lld,\"model_read_gbs\":%.2f,\"imma_hold_tops\":%.2f}\n",
            name, sms, clk, memclk, busw, l2, 2.0 * memclk * 1e3 * busw / 8 / 1e9, bw_best, bw_med, best_cfg_grid,
-           mma_best, imma_best, fma_best, pcie_best, file_bytes, file_gbs);
+           mma_best, imma_best, i4_best, b1_best, fma_best, pcie_best, file_bytes, file_gbs, ihold_tops);
     return 0;
 }

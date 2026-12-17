@@ -13,6 +13,10 @@ pid=$(sample build/power_idle.csv); sleep 10; kill $pid
 pid=$(sample build/power_busy.csv)
 nice -n 19 build/probe bench "$MODEL" 15 > build/probe.json
 kill $pid
+# busy int8 tensor cores: 15 s sustained imma, sampled separately
+pid=$(sample build/power_imma.csv)
+nice -n 19 build/probe bench "" 0 15 > build/probe_imma.json
+kill $pid
 python3 -I - build/probe.json build/power_idle.csv build/power_busy.csv "$(uptime)" "$(nvidia-smi --query-gpu=power.limit,driver_version --format=csv,noheader)" <<'PY'
 import json, sys, statistics as st
 probe = json.load(open(sys.argv[1]))
@@ -26,6 +30,10 @@ probe.update({
   "busy_sm_clock_mhz_median": st.median(r[1] for r in hot),
   "uptime": sys.argv[4], "power_limit_driver": sys.argv[5],
 })
+imma = [r for r in rows("build/power_imma.csv")[-120:] if r[3] >= 90]  # last 12 s = inside the 15 s hold
+probe.update({"imma_hold_tops": json.load(open("build/probe_imma.json"))["imma_hold_tops"],
+  "busy_imma_power_w_median": st.median(r[0] for r in imma), "busy_imma_samples": len(imma),
+  "busy_imma_sm_clock_mhz_median": st.median(r[1] for r in imma)})
 import datetime; probe["date"] = datetime.datetime.now().isoformat(timespec="seconds")
 json.dump(probe, open("results/hw.json", "w"), indent=1); print(json.dumps(probe, indent=1))
 PY

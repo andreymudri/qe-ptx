@@ -1,0 +1,6 @@
+{
+ "tensors": 399,
+ "W_token_bytes": 4671768832,
+ "W_resident_bytes": 5021827072,
+ "P_matmul_params": 7568097280
+}
