@@ -183,7 +183,7 @@ theorem binary_1000x_witness : 387672 * 1000 ≤ 41123760 + 662383402 := by deci
 
 /-! ## 5. The measured engine is consistent with the ceilings -/
 
-/-- qe single-stream 76.21 tok/s ≤ 96.26; batched 563.8 tok/s ≤ 9661; 0.3828 tok/J ≤ 4.315. -/
-theorem measured_within : 7621 ≤ 9626 ∧ 5638 ≤ 96610 ∧ 3828 ≤ 43150 := by decide
+/-- qe (results/engine.json): single-stream 76.32 tok/s ≤ 96.26; batched 564.8 tok/s ≤ 9661; 0.3837 tok/J ≤ 4.315. -/
+theorem measured_within : 7632 ≤ 9626 ∧ 5648 ≤ 96610 ∧ 3837 ≤ 43150 := by decide
 
 end Roofline

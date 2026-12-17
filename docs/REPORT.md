@@ -25,7 +25,7 @@ Ceilings are the Lean theorems in `proofs/Roofline.lean`. "Needed" is 1000 × Ol
 | Single-stream tok/J, any schedule | 0.321 | n/a | n/a | 161 | 502× | **No** | `single_energy_not_1000x_any_schedule` |
 | Batched tok/J (best N) | 2.246 (N=16) | **2.840** (N=32) | 1.26× | 161 | 72× | **No** (needs 2,246) | `batched_energy_not_1000x` |
 | Cold start → first token | 4.358 s | **2.11 s** | 2.1× faster | ≥ 46.6 ms | 94× | **No** (needs 4.4 ms) | `startup_floor`, `startup_not_1000x` |
-| VRAM | 4,744 MiB (ctx 512/slot) | 6,146 MiB (ctx 4096) | n/a | 1000× less forces ≤ 3.44 tok/s | n/a | **No** at ≥ 1/10 of Ollama's speed | `vram_1000x_ceiling`, `vram_not_1000x` |
+| VRAM | 4,744 MiB (ctx 512/slot) | 6,210 MiB (ctx 4096) | n/a | 1000× less forces ≤ 3.44 tok/s | n/a | **No** at ≥ 1/10 of Ollama's speed | `vram_1000x_ceiling`, `vram_not_1000x` |
 | Host RSS | 1.02 GB | **220 MB** | 4.6× smaller | no proof (mostly the CUDA driver context) | n/a | not decided | n/a |
 | Binary + libraries | 703.5 MB | **387.7 KB** | **1,815× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
 
@@ -38,7 +38,7 @@ Batched sweep (aggregate tok/s and tok/J, same 3 prompts cycled, 256 tokens each
 | 4 | 140.3 | 134.0 | 0.96 | 0.707 | 0.673 |
 | 8 | 164.9 | 266.4 | 1.62 | 0.838 | 1.337 |
 | 16 | 427.4 | 421.1 | 0.99 | 2.246 | 2.122 |
-| 32 | 254.9 (801 MiB offloaded to CPU) | 564.8 | 2.22 | 2.026 | 2.840 |
+| 32 | 254.9 | 564.8 | 2.22 | 2.026 | 2.840 |
 
 ## Where the ceilings come from
 
@@ -55,6 +55,11 @@ All constants are integers in the theorems, with their sources:
 | Idle board power | 22.31 W | same |
 | Sustained int8 power | 180.96 W at 128.48 TOPS → 2.47 pJ/MAC marginal | same |
 | PCIe | 16 GB/s bound (gen3 x16 15.75; measured 13.14) | same |
+
+The proven ceilings use the *larger* of measured and device-attribute peak values (pin bandwidth, max-clock
+tensor rate, PCIe gen3 x16), so they are upper bounds even if a better kernel beats our probes. With the
+measured constants alone the ceilings are tighter: 91.4 tok/s single-stream (425.3 GB/s) and 8,621 tok/s
+for any schedule (130.49 TOPS). Every "No" verdict holds under both.
 
 Model assumptions, stated as hypotheses of each theorem:
 
