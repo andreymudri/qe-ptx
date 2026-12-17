@@ -57,10 +57,9 @@ static void *pf_thread(void *arg) {
 }
 
 // token_embd -> mapped pinned host memory (a decode step reads one 2.3 KB row of its 350 MB), filled by
-// pread on its own thread while the device uploads run
+// pread on its own thread from t = 0 (no context needed: it overlaps cuInit); pinned once the context exists
 static void *embd_fill(void *a) {
     Engine *e = a; const GTensor *t = e->w.embd;
-    CK(cuCtxSetCurrent(e->cu.ctx));
     e->embd_host = cu_thp_alloc(t->nbytes);
     size_t off = (size_t)(t->data - e->g.base), got = 0;
     while (got < t->nbytes) {
@@ -68,7 +67,6 @@ static void *embd_fill(void *a) {
         if (r <= 0) { perror("pread token_embd"); exit(1); }
         got += r;
     }
-    cu_thp_pin(e->embd_host, t->nbytes, 1);
     return NULL;
 }
 
@@ -283,6 +281,7 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
         qsort(pf.off, pf.n, sizeof(size_t), pf_cmp);
         for (int i = 0; i < npf; i++) pthread_create(&pth[i], NULL, pf_thread, NULL);
     }
+    pthread_t eth; pthread_create(&eth, NULL, embd_fill, e);
     e->tok = tok_load(&e->g);
     double ta = now();
     pthread_join(cth, NULL);
@@ -293,7 +292,6 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     size_t arena = 0;
     for (int i = 0; i < e->g.nt; i++) if (&e->g.t[i] != e->w.embd) arena += (e->g.t[i].nbytes + 255) & ~(size_t)255;
     CK(cuMemAlloc(&e->arena, arena)); up_next = e->arena; up_n = 0;
-    pthread_t eth; pthread_create(&eth, NULL, embd_fill, e);
     e->out_norm = up(e, e->w.out_norm, NULL);
     e->out = up(e, e->w.out, &e->t_out);
     e->L = calloc(c->n_layer, sizeof(DevLayer));
@@ -308,6 +306,7 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     cu_upload_all(&e->cu, e->g.fd, e->g.base, up_jobs, up_n, getenv("QE_UPTHREADS") ? atoi(getenv("QE_UPTHREADS")) : 2);
     double tj = now();
     pthread_join(eth, NULL);
+    cu_thp_pin(e->embd_host, e->w.embd->nbytes, 1);
     for (int i = 0; i < npf; i++) pthread_join(pth[i], NULL);
     free(pf.off);
     if (getenv("QE_TIMING")) fprintf(stderr, "[load] upload_all %.3f  embd wait %.3f\n", tj - tu, now() - tj);
