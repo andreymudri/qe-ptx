@@ -13,6 +13,8 @@ typedef struct {
     CUmodule mod, mod_mma;
     CUfunction embed_q4k, rmsnorm_q8, q8_act, mv_q4k, mv_q6k, qk_norm_rope, attn_decode, argmax_step;
     CUfunction gemm[2][4];   // [0]=Q4_K [1]=Q6_K ; tiles of 8,16,32,64 tokens
+    CUfunction splitk_reduce;
+    CUdeviceptr ws; size_t ws_bytes;
 } Cu;
 
 typedef struct { CUdeviceptr q; CUdeviceptr d; CUdeviceptr s; } Q8Buf;  // int8 values, f32 scales, f32 scaled sums

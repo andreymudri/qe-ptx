@@ -3,6 +3,48 @@
 .target sm_75
 .address_size 64
 
+// splitk_reduce(ws, y, n, nsplit, acc): y[i] (+)= sum_{s<nsplit} ws[s*n + i], summed in split order
+// (deterministic, unlike atomics). grid = n/256, block = 256.
+.visible .entry splitk_reduce(
+	.param .u64 p_ws, .param .u64 p_y, .param .u32 p_n, .param .u32 p_ns, .param .u32 p_acc)
+{
+	.reg .pred %p<3>;
+	.reg .b32 %r<8>;
+	.reg .f32 %f<3>;
+	.reg .b64 %rd<8>;
+	ld.param.u64 %rd1, [p_ws];
+	ld.param.u64 %rd2, [p_y];
+	ld.param.u32 %r1, [p_n];
+	ld.param.u32 %r2, [p_ns];
+	ld.param.u32 %r3, [p_acc];
+	mov.u32 %r4, %ctaid.x;
+	mov.u32 %r5, %tid.x;
+	mad.lo.u32 %r4, %r4, 256, %r5;
+	setp.ge.u32 %p1, %r4, %r1;
+	@%p1 bra DONE;
+	mul.wide.u32 %rd3, %r4, 4;
+	add.u64 %rd4, %rd1, %rd3;
+	mul.wide.u32 %rd5, %r1, 4;
+	mov.f32 %f1, 0f00000000;
+	mov.u32 %r6, 0;
+LOOP:
+	ld.global.f32 %f2, [%rd4];
+	add.f32 %f1, %f1, %f2;
+	add.u64 %rd4, %rd4, %rd5;
+	add.u32 %r6, %r6, 1;
+	setp.lt.u32 %p2, %r6, %r2;
+	@%p2 bra LOOP;
+	add.u64 %rd6, %rd2, %rd3;
+	setp.eq.u32 %p2, %r3, 0;
+	@%p2 bra STORE;
+	ld.global.f32 %f2, [%rd6];
+	add.f32 %f1, %f1, %f2;
+STORE:
+	st.global.f32 [%rd6], %f1;
+DONE:
+	ret;
+}
+
 .visible .entry gemm_q4k_nt1(
 	.param .u64 p_w, .param .u64 p_xq, .param .u64 p_xd, .param .u64 p_xs, .param .u64 p_y,
 	.param .u32 p_rows, .param .u32 p_nb, .param .u32 p_acc, .param .u32 p_kc)
@@ -326,13 +368,21 @@ SKIPS:
 	add.u32 %b, %b, 1;
 	bra.uni LOOP;
 DONE:
+	setp.gt.u32 %pl, %nsplit, 1;
+	@!%pl bra.uni EPI;
+	mov.u32 %t1, %ctaid.y;
+	mul.lo.u32 %t1, %t1, 8;
+	mul.wide.u32 %p1, %t1, %rows;
+	shl.b64 %p1, %p1, 2;
+	add.u64 %y, %y, %p1;
+EPI:
 	shl.b32 %t0, %q, 1;
 	add.u32 %t0, %t0, 0;
 	mad.lo.u32 %t0, %t0, %rows, %row;
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a0_0;
+	@%pl st.global.f32 [%p0], %a0_0;
 	@%pl bra.uni NEXT0_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -345,7 +395,7 @@ NEXT0_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a0_1;
+	@%pl st.global.f32 [%p0], %a0_1;
 	@%pl bra.uni NEXT0_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -838,13 +888,21 @@ SKIPS:
 	add.u32 %b, %b, 1;
 	bra.uni LOOP;
 DONE:
+	setp.gt.u32 %pl, %nsplit, 1;
+	@!%pl bra.uni EPI;
+	mov.u32 %t1, %ctaid.y;
+	mul.lo.u32 %t1, %t1, 8;
+	mul.wide.u32 %p1, %t1, %rows;
+	shl.b64 %p1, %p1, 2;
+	add.u64 %y, %y, %p1;
+EPI:
 	shl.b32 %t0, %q, 1;
 	add.u32 %t0, %t0, 0;
 	mad.lo.u32 %t0, %t0, %rows, %row;
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a0_0;
+	@%pl st.global.f32 [%p0], %a0_0;
 	@%pl bra.uni NEXT0_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -857,7 +915,7 @@ NEXT0_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a0_1;
+	@%pl st.global.f32 [%p0], %a0_1;
 	@%pl bra.uni NEXT0_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -1284,13 +1342,21 @@ SKIPS:
 	add.u32 %b, %b, 1;
 	bra.uni LOOP;
 DONE:
+	setp.gt.u32 %pl, %nsplit, 1;
+	@!%pl bra.uni EPI;
+	mov.u32 %t1, %ctaid.y;
+	mul.lo.u32 %t1, %t1, 16;
+	mul.wide.u32 %p1, %t1, %rows;
+	shl.b64 %p1, %p1, 2;
+	add.u64 %y, %y, %p1;
+EPI:
 	shl.b32 %t0, %q, 1;
 	add.u32 %t0, %t0, 0;
 	mad.lo.u32 %t0, %t0, %rows, %row;
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a0_0;
+	@%pl st.global.f32 [%p0], %a0_0;
 	@%pl bra.uni NEXT0_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -1303,7 +1369,7 @@ NEXT0_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a0_1;
+	@%pl st.global.f32 [%p0], %a0_1;
 	@%pl bra.uni NEXT0_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -1316,7 +1382,7 @@ NEXT0_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a1_0;
+	@%pl st.global.f32 [%p0], %a1_0;
 	@%pl bra.uni NEXT1_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -1329,7 +1395,7 @@ NEXT1_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a1_1;
+	@%pl st.global.f32 [%p0], %a1_1;
 	@%pl bra.uni NEXT1_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -1944,13 +2010,21 @@ SKIPS:
 	add.u32 %b, %b, 1;
 	bra.uni LOOP;
 DONE:
+	setp.gt.u32 %pl, %nsplit, 1;
+	@!%pl bra.uni EPI;
+	mov.u32 %t1, %ctaid.y;
+	mul.lo.u32 %t1, %t1, 16;
+	mul.wide.u32 %p1, %t1, %rows;
+	shl.b64 %p1, %p1, 2;
+	add.u64 %y, %y, %p1;
+EPI:
 	shl.b32 %t0, %q, 1;
 	add.u32 %t0, %t0, 0;
 	mad.lo.u32 %t0, %t0, %rows, %row;
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a0_0;
+	@%pl st.global.f32 [%p0], %a0_0;
 	@%pl bra.uni NEXT0_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -1963,7 +2037,7 @@ NEXT0_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a0_1;
+	@%pl st.global.f32 [%p0], %a0_1;
 	@%pl bra.uni NEXT0_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -1976,7 +2050,7 @@ NEXT0_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a1_0;
+	@%pl st.global.f32 [%p0], %a1_0;
 	@%pl bra.uni NEXT1_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -1989,7 +2063,7 @@ NEXT1_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a1_1;
+	@%pl st.global.f32 [%p0], %a1_1;
 	@%pl bra.uni NEXT1_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -2625,13 +2699,21 @@ SKIPS:
 	add.u32 %b, %b, 1;
 	bra.uni LOOP;
 DONE:
+	setp.gt.u32 %pl, %nsplit, 1;
+	@!%pl bra.uni EPI;
+	mov.u32 %t1, %ctaid.y;
+	mul.lo.u32 %t1, %t1, 32;
+	mul.wide.u32 %p1, %t1, %rows;
+	shl.b64 %p1, %p1, 2;
+	add.u64 %y, %y, %p1;
+EPI:
 	shl.b32 %t0, %q, 1;
 	add.u32 %t0, %t0, 0;
 	mad.lo.u32 %t0, %t0, %rows, %row;
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a0_0;
+	@%pl st.global.f32 [%p0], %a0_0;
 	@%pl bra.uni NEXT0_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -2644,7 +2726,7 @@ NEXT0_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a0_1;
+	@%pl st.global.f32 [%p0], %a0_1;
 	@%pl bra.uni NEXT0_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -2657,7 +2739,7 @@ NEXT0_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a1_0;
+	@%pl st.global.f32 [%p0], %a1_0;
 	@%pl bra.uni NEXT1_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -2670,7 +2752,7 @@ NEXT1_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a1_1;
+	@%pl st.global.f32 [%p0], %a1_1;
 	@%pl bra.uni NEXT1_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -2683,7 +2765,7 @@ NEXT1_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a2_0;
+	@%pl st.global.f32 [%p0], %a2_0;
 	@%pl bra.uni NEXT2_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -2696,7 +2778,7 @@ NEXT2_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a2_1;
+	@%pl st.global.f32 [%p0], %a2_1;
 	@%pl bra.uni NEXT2_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -2709,7 +2791,7 @@ NEXT2_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a3_0;
+	@%pl st.global.f32 [%p0], %a3_0;
 	@%pl bra.uni NEXT3_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -2722,7 +2804,7 @@ NEXT3_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a3_1;
+	@%pl st.global.f32 [%p0], %a3_1;
 	@%pl bra.uni NEXT3_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -3602,13 +3684,21 @@ SKIPS:
 	add.u32 %b, %b, 1;
 	bra.uni LOOP;
 DONE:
+	setp.gt.u32 %pl, %nsplit, 1;
+	@!%pl bra.uni EPI;
+	mov.u32 %t1, %ctaid.y;
+	mul.lo.u32 %t1, %t1, 32;
+	mul.wide.u32 %p1, %t1, %rows;
+	shl.b64 %p1, %p1, 2;
+	add.u64 %y, %y, %p1;
+EPI:
 	shl.b32 %t0, %q, 1;
 	add.u32 %t0, %t0, 0;
 	mad.lo.u32 %t0, %t0, %rows, %row;
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a0_0;
+	@%pl st.global.f32 [%p0], %a0_0;
 	@%pl bra.uni NEXT0_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -3621,7 +3711,7 @@ NEXT0_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a0_1;
+	@%pl st.global.f32 [%p0], %a0_1;
 	@%pl bra.uni NEXT0_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -3634,7 +3724,7 @@ NEXT0_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a1_0;
+	@%pl st.global.f32 [%p0], %a1_0;
 	@%pl bra.uni NEXT1_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -3647,7 +3737,7 @@ NEXT1_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a1_1;
+	@%pl st.global.f32 [%p0], %a1_1;
 	@%pl bra.uni NEXT1_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -3660,7 +3750,7 @@ NEXT1_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a2_0;
+	@%pl st.global.f32 [%p0], %a2_0;
 	@%pl bra.uni NEXT2_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -3673,7 +3763,7 @@ NEXT2_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a2_1;
+	@%pl st.global.f32 [%p0], %a2_1;
 	@%pl bra.uni NEXT2_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -3686,7 +3776,7 @@ NEXT2_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a3_0;
+	@%pl st.global.f32 [%p0], %a3_0;
 	@%pl bra.uni NEXT3_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -3699,7 +3789,7 @@ NEXT3_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a3_1;
+	@%pl st.global.f32 [%p0], %a3_1;
 	@%pl bra.uni NEXT3_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -4753,13 +4843,21 @@ SKIPS:
 	add.u32 %b, %b, 1;
 	bra.uni LOOP;
 DONE:
+	setp.gt.u32 %pl, %nsplit, 1;
+	@!%pl bra.uni EPI;
+	mov.u32 %t1, %ctaid.y;
+	mul.lo.u32 %t1, %t1, 64;
+	mul.wide.u32 %p1, %t1, %rows;
+	shl.b64 %p1, %p1, 2;
+	add.u64 %y, %y, %p1;
+EPI:
 	shl.b32 %t0, %q, 1;
 	add.u32 %t0, %t0, 0;
 	mad.lo.u32 %t0, %t0, %rows, %row;
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a0_0;
+	@%pl st.global.f32 [%p0], %a0_0;
 	@%pl bra.uni NEXT0_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -4772,7 +4870,7 @@ NEXT0_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a0_1;
+	@%pl st.global.f32 [%p0], %a0_1;
 	@%pl bra.uni NEXT0_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -4785,7 +4883,7 @@ NEXT0_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a1_0;
+	@%pl st.global.f32 [%p0], %a1_0;
 	@%pl bra.uni NEXT1_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -4798,7 +4896,7 @@ NEXT1_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a1_1;
+	@%pl st.global.f32 [%p0], %a1_1;
 	@%pl bra.uni NEXT1_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -4811,7 +4909,7 @@ NEXT1_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a2_0;
+	@%pl st.global.f32 [%p0], %a2_0;
 	@%pl bra.uni NEXT2_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -4824,7 +4922,7 @@ NEXT2_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a2_1;
+	@%pl st.global.f32 [%p0], %a2_1;
 	@%pl bra.uni NEXT2_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -4837,7 +4935,7 @@ NEXT2_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a3_0;
+	@%pl st.global.f32 [%p0], %a3_0;
 	@%pl bra.uni NEXT3_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -4850,7 +4948,7 @@ NEXT3_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a3_1;
+	@%pl st.global.f32 [%p0], %a3_1;
 	@%pl bra.uni NEXT3_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -4863,7 +4961,7 @@ NEXT3_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a4_0;
+	@%pl st.global.f32 [%p0], %a4_0;
 	@%pl bra.uni NEXT4_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -4876,7 +4974,7 @@ NEXT4_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a4_1;
+	@%pl st.global.f32 [%p0], %a4_1;
 	@%pl bra.uni NEXT4_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -4889,7 +4987,7 @@ NEXT4_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a5_0;
+	@%pl st.global.f32 [%p0], %a5_0;
 	@%pl bra.uni NEXT5_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -4902,7 +5000,7 @@ NEXT5_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a5_1;
+	@%pl st.global.f32 [%p0], %a5_1;
 	@%pl bra.uni NEXT5_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -4915,7 +5013,7 @@ NEXT5_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a6_0;
+	@%pl st.global.f32 [%p0], %a6_0;
 	@%pl bra.uni NEXT6_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -4928,7 +5026,7 @@ NEXT6_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a6_1;
+	@%pl st.global.f32 [%p0], %a6_1;
 	@%pl bra.uni NEXT6_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -4941,7 +5039,7 @@ NEXT6_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a7_0;
+	@%pl st.global.f32 [%p0], %a7_0;
 	@%pl bra.uni NEXT7_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -4954,7 +5052,7 @@ NEXT7_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a7_1;
+	@%pl st.global.f32 [%p0], %a7_1;
 	@%pl bra.uni NEXT7_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -6364,13 +6462,21 @@ SKIPS:
 	add.u32 %b, %b, 1;
 	bra.uni LOOP;
 DONE:
+	setp.gt.u32 %pl, %nsplit, 1;
+	@!%pl bra.uni EPI;
+	mov.u32 %t1, %ctaid.y;
+	mul.lo.u32 %t1, %t1, 64;
+	mul.wide.u32 %p1, %t1, %rows;
+	shl.b64 %p1, %p1, 2;
+	add.u64 %y, %y, %p1;
+EPI:
 	shl.b32 %t0, %q, 1;
 	add.u32 %t0, %t0, 0;
 	mad.lo.u32 %t0, %t0, %rows, %row;
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a0_0;
+	@%pl st.global.f32 [%p0], %a0_0;
 	@%pl bra.uni NEXT0_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -6383,7 +6489,7 @@ NEXT0_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a0_1;
+	@%pl st.global.f32 [%p0], %a0_1;
 	@%pl bra.uni NEXT0_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -6396,7 +6502,7 @@ NEXT0_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a1_0;
+	@%pl st.global.f32 [%p0], %a1_0;
 	@%pl bra.uni NEXT1_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -6409,7 +6515,7 @@ NEXT1_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a1_1;
+	@%pl st.global.f32 [%p0], %a1_1;
 	@%pl bra.uni NEXT1_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -6422,7 +6528,7 @@ NEXT1_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a2_0;
+	@%pl st.global.f32 [%p0], %a2_0;
 	@%pl bra.uni NEXT2_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -6435,7 +6541,7 @@ NEXT2_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a2_1;
+	@%pl st.global.f32 [%p0], %a2_1;
 	@%pl bra.uni NEXT2_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -6448,7 +6554,7 @@ NEXT2_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a3_0;
+	@%pl st.global.f32 [%p0], %a3_0;
 	@%pl bra.uni NEXT3_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -6461,7 +6567,7 @@ NEXT3_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a3_1;
+	@%pl st.global.f32 [%p0], %a3_1;
 	@%pl bra.uni NEXT3_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -6474,7 +6580,7 @@ NEXT3_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a4_0;
+	@%pl st.global.f32 [%p0], %a4_0;
 	@%pl bra.uni NEXT4_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -6487,7 +6593,7 @@ NEXT4_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a4_1;
+	@%pl st.global.f32 [%p0], %a4_1;
 	@%pl bra.uni NEXT4_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -6500,7 +6606,7 @@ NEXT4_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a5_0;
+	@%pl st.global.f32 [%p0], %a5_0;
 	@%pl bra.uni NEXT5_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -6513,7 +6619,7 @@ NEXT5_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a5_1;
+	@%pl st.global.f32 [%p0], %a5_1;
 	@%pl bra.uni NEXT5_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -6526,7 +6632,7 @@ NEXT5_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a6_0;
+	@%pl st.global.f32 [%p0], %a6_0;
 	@%pl bra.uni NEXT6_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -6539,7 +6645,7 @@ NEXT6_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a6_1;
+	@%pl st.global.f32 [%p0], %a6_1;
 	@%pl bra.uni NEXT6_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -6552,7 +6658,7 @@ NEXT6_1:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a7_0;
+	@%pl st.global.f32 [%p0], %a7_0;
 	@%pl bra.uni NEXT7_0;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];
@@ -6565,7 +6671,7 @@ NEXT7_0:
 	mul.wide.u32 %p0, %t0, 4;
 	add.u64 %p0, %y, %p0;
 	setp.gt.u32 %pl, %nsplit, 1;
-	@%pl red.global.add.f32 [%p0], %a7_1;
+	@%pl st.global.f32 [%p0], %a7_1;
 	@%pl bra.uni NEXT7_1;
 	setp.ne.u32 %pa, %accf, 0;
 	@%pa ld.global.f32 %f0, [%p0];

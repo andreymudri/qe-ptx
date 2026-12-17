@@ -6,7 +6,7 @@ MODEL   ?= /var/lib/ollama/blobs/sha256-d3d1f4bba1791055f8906f95aa63fc80d03ddde9
 
 SRC = src/main.c src/engine.c src/cu.c src/gguf.c src/tokenizer.c src/quant.c src/ref.c
 
-qe: $(SRC) src/*.h src/kernels.ptx
+qe: $(SRC) src/*.h src/kernels.ptx src/kernels_mma.ptx
 	$(CC) $(CFLAGS) -I$(CUDA)/include $(SRC) -o $@ -lcuda -lm
 	strip $@
 
@@ -16,16 +16,21 @@ build/test_tokenizer: tests/test_tokenizer.c src/gguf.c src/tokenizer.c
 build/test_ref: tests/test_ref.c src/gguf.c src/tokenizer.c src/quant.c src/ref.c
 	@mkdir -p build; $(CC) $(CFLAGS) -fopenmp $^ -o $@ -lm
 
+build/test_gemm: tests/test_gemm.c src/cu.c src/gguf.c src/quant.c src/ref.c
+	@mkdir -p build; $(CC) $(CFLAGS) -I$(CUDA)/include $^ -o $@ -lcuda -lm
+
 build/test_kernels: tests/test_kernels.c src/cu.c src/gguf.c src/quant.c src/ref.c
 	@mkdir -p build; $(CC) $(CFLAGS) -fopenmp -I$(CUDA)/include $^ -o $@ -lcuda -lm
 
 ptxcheck:
 	$(CUDA)/bin/ptxas -arch=sm_75 src/kernels.ptx -o /dev/null
+	$(CUDA)/bin/ptxas -arch=sm_75 src/kernels_mma.ptx -o /dev/null
 
 # fast tests (GPU kernels + tokenizer); the CPU-reference greedy test is `make test-ref` (~90 s)
-test: qe build/test_tokenizer build/test_kernels ptxcheck
+test: qe build/test_tokenizer build/test_kernels build/test_gemm ptxcheck
 	python3 -I tests/tok_cases.py | build/test_tokenizer $(MODEL)
-	build/test_kernels $(MODEL) src/kernels.ptx
+	build/test_kernels $(MODEL) src/kernels.ptx src/kernels_mma.ptx
+	build/test_gemm $(MODEL) src/kernels.ptx src/kernels_mma.ptx
 	python3 -I tests/test_engine.py
 
 test-ref: build/test_ref

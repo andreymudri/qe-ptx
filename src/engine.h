@@ -1,4 +1,4 @@
-// qe engine: weights resident on the GPU, one decode step = one CUDA graph replay.
+// qe engine: weights resident on the GPU, one decode step (for B sequences) = one CUDA graph replay.
 #pragma once
 #include "cu.h"
 #include "ref.h"
@@ -9,27 +9,33 @@ typedef struct {
     int tq, tk, tv, to, tg, tu, td; // ggml types
 } DevLayer;
 
+#define QE_NGRAPH 5   // batch sizes 1, 8, 16, 32, 64
+
 typedef struct {
     Cu cu;
     GGUF g;
     Qwen3W w;
     Tokenizer *tok;
-    int ctx;
+    int ctx;      // KV slots per sequence
+    int bmax;     // sequences allocated (1 or a multiple of 8)
     DevLayer *L;
     CUdeviceptr embd, out_norm, out; int t_out;
-    // activations
+    // activations, token-major [bmax][...]
     CUdeviceptr x, q, k, v, att, gbuf, ubuf, logits;
     Q8Buf hq;
-    CUdeviceptr *kc, *vc, rope;
-    CUdeviceptr state, prompt, hist;
-    CUgraphExec step;
+    CUdeviceptr *kc, *vc, rope;            // kc[l]: [bmax][ctx][n_kv*128] fp16
+    CUdeviceptr state, prompt, hist;       // [bmax][4], [bmax][ctx], [bmax][ctx]
+    CUgraphExec step[QE_NGRAPH];
     double load_s;
     size_t weight_bytes;
 } Engine;
 
-int engine_load(Engine *e, const char *model_path, int ctx);
-// Generate: prompt ids -> out ids (n_gen tokens). Stops early at EOS if stop_eos. Returns number generated.
-// t_prefill / t_decode receive seconds spent in the prompt steps and in the generation steps.
+int engine_load(Engine *e, const char *model_path, int ctx, int bmax);
+// Single sequence. Stops early at EOS if stop_eos. Returns number generated.
 // on_token (may be NULL) is called per generated token; it forces a per-token sync.
 int engine_generate(Engine *e, const int *prompt, int n_prompt, int n_gen, int stop_eos, int *out,
                     double *t_prefill, double *t_decode, void (*on_token)(Engine *, int));
+// B independent sequences in lock-step (B <= bmax). out[s*n_gen + i] = i-th generated token of sequence s.
+// *t_total = GPU time of all steps (prefill + generation).
+void engine_generate_batch(Engine *e, int B, const int *const *prompts, const int *n_prompt, int n_gen, int *out,
+                           double *t_total);

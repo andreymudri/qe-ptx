@@ -1,5 +1,6 @@
 // qe: qwen3 inference with hand-written PTX kernels.
-//   qe [-m model.gguf] [-p prompt] [-n tokens] [--raw] [--ctx N] [--bench] [--ids] [--json]
+//   qe [-m model.gguf] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json]
+// With --batch B, sequence s uses prompt s % (number of -p) and all B run in lock-step.
 #include "engine.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,44 +20,80 @@ static long rss_kb(void) {
     return v;
 }
 
+static char *chat(const char *p, int raw) {
+    if (raw) return strdup(p);
+    const char *pre = "<|im_start|>user\n", *post = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
+    char *t = malloc(strlen(pre) + strlen(p) + strlen(post) + 1);
+    strcpy(t, pre); strcat(t, p); strcat(t, post);
+    return t;
+}
+
 int main(int argc, char **argv) {
-    const char *model = DEFAULT_MODEL, *prompt = "Hello! Who are you?";
-    int n = 256, ctx = 4096, raw = 0, bench = 0, ids = 0, json = 0;
+    const char *model = DEFAULT_MODEL, *prompts[64]; int nprompts = 0;
+    int n = 256, ctx = 0, raw = 0, bench = 0, ids = 0, json = 0, batch = 1;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-m") && i + 1 < argc) model = argv[++i];
-        else if (!strcmp(argv[i], "-p") && i + 1 < argc) prompt = argv[++i];
+        else if (!strcmp(argv[i], "-p") && i + 1 < argc && nprompts < 64) prompts[nprompts++] = argv[++i];
         else if (!strcmp(argv[i], "-n") && i + 1 < argc) n = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) ctx = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--raw")) raw = 1;
         else if (!strcmp(argv[i], "--bench")) bench = 1;
         else if (!strcmp(argv[i], "--ids")) ids = 1;
         else if (!strcmp(argv[i], "--json")) json = 1;
-        else { fprintf(stderr, "usage: %s [-m model] [-p prompt] [-n tokens] [--raw] [--ctx N] [--bench] [--ids] [--json]\n", argv[0]); return 2; }
+        else {
+            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json]\n", argv[0]);
+            return 2;
+        }
     }
+    if (!nprompts) prompts[nprompts++] = "Hello! Who are you?";
+    if (batch < 1 || batch > 64) { fprintf(stderr, "--batch must be 1..64\n"); return 2; }
+    if (!ctx) ctx = batch == 1 ? 4096 : 320;   // KV slots per sequence (batch: fits B=32 in 8 GB with fp16 KV)
     Engine e;
-    if (engine_load(&e, model, ctx)) return 1;
-    char *text;
-    if (raw) text = strdup(prompt);
-    else {  // Qwen3 chat template, thinking disabled
-        const char *pre = "<|im_start|>user\n", *post = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n";
-        text = malloc(strlen(pre) + strlen(prompt) + strlen(post) + 1);
-        strcpy(text, pre); strcat(text, prompt); strcat(text, post);
+    if (engine_load(&e, model, ctx, batch)) return 1;
+    size_t fr, tot;
+    if (batch == 1 && nprompts == 1) {
+        int *p = malloc(sizeof(int) * ctx), *out = malloc(sizeof(int) * (n + 1));
+        char *text = chat(prompts[0], raw);
+        int np = tok_encode(e.tok, text, 1, p, ctx);
+        double tp, td;
+        int got = engine_generate(&e, p, np, n, !bench, out, &tp, &td, bench ? NULL : print_tok);
+        if (bench) for (int i = 0; i < got; i++) print_tok(&e, out[i]);
+        printf("\n");
+        if (ids) { printf("ids:"); for (int i = 0; i < got; i++) printf(" %d", out[i]); printf("\n"); }
+        cuMemGetInfo(&fr, &tot);
+        double dec = got > 1 ? (got - 1) / td : 0;
+        if (json)
+            printf("{\"load_s\":%.3f,\"prompt_tokens\":%d,\"prefill_s\":%.4f,\"prefill_tok_s\":%.1f,\"gen_tokens\":%d,"
+                   "\"decode_s\":%.4f,\"decode_tok_s\":%.2f,\"weight_bytes\":%zu,\"rss_kb\":%ld,\"vram_used_mib\":%.0f}\n",
+                   e.load_s, np, tp, np / tp, got, td, dec, e.weight_bytes, rss_kb(), (tot - fr) / 1048576.0);
+        else
+            fprintf(stderr, "[qe] load %.2f s | prompt %d tok in %.3f s (%.0f tok/s) | gen %d tok, %.2f tok/s | RSS %ld MiB\n",
+                    e.load_s, np, tp, np / tp, got, dec, rss_kb() / 1024);
+        return 0;
     }
-    int *p = malloc(sizeof(int) * ctx), *out = malloc(sizeof(int) * (n + 1));
-    int np = tok_encode(e.tok, text, 1, p, ctx);
-    double tp, td;
-    int got = engine_generate(&e, p, np, n, !bench, out, &tp, &td, bench ? NULL : print_tok);
-    if (bench) for (int i = 0; i < got; i++) print_tok(&e, out[i]);
-    printf("\n");
-    if (ids) { printf("ids:"); for (int i = 0; i < got; i++) printf(" %d", out[i]); printf("\n"); }
-    size_t fr, tot; cuMemGetInfo(&fr, &tot);
-    double dec = got > 1 ? (got - 1) / td : 0;
+    // batched: B sequences in lock-step, fixed n tokens each (no EOS stop)
+    int *tp[64], np[64];
+    for (int s = 0; s < batch; s++) {
+        tp[s] = malloc(sizeof(int) * ctx);
+        np[s] = tok_encode(e.tok, chat(prompts[s % nprompts], raw), 1, tp[s], ctx);
+    }
+    int *out = malloc(sizeof(int) * (size_t)batch * n);
+    double tt;
+    engine_generate_batch(&e, batch, (const int *const *)tp, np, n, out, &tt);
+    cuMemGetInfo(&fr, &tot);
+    if (!bench)
+        for (int s = 0; s < batch; s++) {
+            printf("--- [%d] ", s);
+            for (int i = 0; i < n; i++) { if (out[(size_t)s * n + i] == tok_eos(e.tok)) break; print_tok(&e, out[(size_t)s * n + i]); }
+            printf("\n");
+        }
+    if (ids) for (int s = 0; s < batch; s++) { printf("ids[%d]:", s); for (int i = 0; i < n; i++) printf(" %d", out[(size_t)s * n + i]); printf("\n"); }
     if (json)
-        printf("{\"load_s\":%.3f,\"prompt_tokens\":%d,\"prefill_s\":%.4f,\"prefill_tok_s\":%.1f,\"gen_tokens\":%d,"
-               "\"decode_s\":%.4f,\"decode_tok_s\":%.2f,\"weight_bytes\":%zu,\"rss_kb\":%ld,\"vram_used_mib\":%.0f}\n",
-               e.load_s, np, tp, np / tp, got, td, dec, e.weight_bytes, rss_kb(), (tot - fr) / 1048576.0);
+        printf("{\"batch\":%d,\"gen_tokens_per_seq\":%d,\"total_s\":%.4f,\"aggregate_tok_s\":%.1f,\"load_s\":%.3f,\"ctx\":%d,"
+               "\"rss_kb\":%ld,\"vram_used_mib\":%.0f}\n",
+               batch, n, tt, (double)batch * n / tt, e.load_s, ctx, rss_kb(), (tot - fr) / 1048576.0);
     else
-        fprintf(stderr, "[qe] load %.2f s | prompt %d tok in %.3f s (%.0f tok/s) | gen %d tok, %.2f tok/s | RSS %ld MiB\n",
-                e.load_s, np, tp, np / tp, got, dec, rss_kb() / 1024);
+        fprintf(stderr, "[qe] batch %d x %d tok in %.3f s: %.1f tok/s aggregate | load %.2f s\n", batch, n, tt, (double)batch * n / tt, e.load_s);
     return 0;
 }

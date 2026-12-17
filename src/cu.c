@@ -37,6 +37,9 @@ void cu_init(Cu *cu, const char *ptx, const char *ptx_mma) {
         snprintf(n, sizeof n, "gemm_q4k_nt%d", nts[i]); CK(cuModuleGetFunction(&cu->gemm[0][i], cu->mod_mma, n));
         snprintf(n, sizeof n, "gemm_q6k_nt%d", nts[i]); CK(cuModuleGetFunction(&cu->gemm[1][i], cu->mod_mma, n));
     }
+    CK(cuModuleGetFunction(&cu->splitk_reduce, cu->mod_mma, "splitk_reduce"));
+    cu->ws_bytes = (size_t)64 << 20;   // split-K partials: split * ntok * rows floats
+    cu->ws = cu_alloc(cu->ws_bytes);
 }
 
 CUdeviceptr cu_alloc(size_t n) {
@@ -101,11 +104,22 @@ void k_gemm(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf
     int i = ntok == 8 ? 0 : ntok == 16 ? 1 : ntok == 32 ? 2 : ntok == 64 ? 3 : -1;
     if (i < 0 || rows % 64 || (type != GT_Q4_K && type != GT_Q6_K)) { fprintf(stderr, "k_gemm: bad shape/type\n"); exit(1); }
     unsigned r = rows, nb = cols / 256, a = acc;
-    // split-K so that every SM has enough warps in flight: aim for >= ~8 CTAs (64 warps) per SM
+    // split-K so that every SM has enough warps in flight (>= 4 CTAs per SM). Partials go to a
+    // workspace and are summed in split order by splitk_reduce: deterministic, unlike float atomics.
     int ctas = rows / 64, split = 1;
-    while (ctas * split < 34 * 8 && split * 2 <= (int)nb) split *= 2;
+    while (ctas * split < 34 * 4 && split * 2 <= (int)nb) split *= 2;
     unsigned kc = (nb + split - 1) / split;
-    if (split > 1 && !acc) CK(cuMemsetD32Async(y, 0, (size_t)ntok * rows, cu->st));
-    void *args[] = {&w, &x.q, &x.d, &x.s, &y, &r, &nb, &a, &kc};
+    split = (nb + kc - 1) / kc;
+    CUdeviceptr dst = y;
+    if (split > 1) {
+        if ((size_t)split * ntok * rows * 4 > cu->ws_bytes) { fprintf(stderr, "k_gemm: workspace too small\n"); exit(1); }
+        dst = cu->ws;
+    }
+    void *args[] = {&w, &x.q, &x.d, &x.s, &dst, &r, &nb, &a, &kc};
     CK(cuLaunchKernel(cu->gemm[type == GT_Q6_K][i], rows / 64, split, 1, 256, 1, 1, 0, cu->st, args, NULL));
+    if (split > 1) {
+        unsigned n = ntok * rows, ns = split;
+        void *ra[] = {&cu->ws, &y, &n, &ns, &a};
+        CK(cuLaunchKernel(cu->splitk_reduce, (n + 255) / 256, 1, 1, 256, 1, 1, 0, cu->st, ra, NULL));
+    }
 }
