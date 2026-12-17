@@ -111,10 +111,15 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int kvctx, int hea
         }
         k_qk_norm_rope(cu, B, ctx, e->q, e->k, e->v, L->q_norm, L->k_norm, e->rope, state, e->kc[l], e->vc[l], c->eps, c->n_head, c->n_kv);
         prof(e, "qknorm_rope");
-        k_attn(cu, B, ctx, e->q, e->kc[l], e->vc[l], state, e->att, c->n_head, c->n_kv, 1.0f / sqrtf((float)HD));
-        prof(e, "attn");
-        k_q8_act(cu, B, 0, e->att, 0, QD, e->hq);
-        prof(e, "q8_act");
+        if (!getenv("QE_NOFUSE")) {   // attention writes its output as q8 itself
+            k_attn(cu, B, ctx, e->q, e->kc[l], e->vc[l], state, e->att, c->n_head, c->n_kv, 1.0f / sqrtf((float)HD), &e->hq);
+            prof(e, "attn_q8");
+        } else {
+            k_attn(cu, B, ctx, e->q, e->kc[l], e->vc[l], state, e->att, c->n_head, c->n_kv, 1.0f / sqrtf((float)HD), NULL);
+            prof(e, "attn");
+            k_q8_act(cu, B, 0, e->att, 0, QD, e->hq);
+            prof(e, "q8_act");
+        }
         mm(e, B, L->to, L->o, D, QD, e->x, 1);
         prof(e, "mm_o");
         if (B == 1 && L->tg == GT_Q4_K && L->tu == GT_Q4_K && F % 32 == 0 && !getenv("QE_NOFUSE")) {

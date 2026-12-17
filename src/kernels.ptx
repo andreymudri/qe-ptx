@@ -920,16 +920,21 @@ WRITEK:
 }
 
 // ---------------------------------------------------------------------------------------------
-// attn_decode(q, kc, vc, state, out, nkv, grp, scale): grid = n_head CTAs, 256 threads (8 warps).
+// attn_decode(q, kc, vc, state, out, nkv, grp, scale, ctx, oq, od, os): grid = n_head CTAs, 256 threads (8 warps).
 // Scores for positions 0..pos in shared memory (max 4096), softmax, weighted V sum.
 .visible .entry attn_decode(
 	.param .u64 p_q, .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_state, .param .u64 p_out,
-	.param .u32 p_nkv, .param .u32 p_grp, .param .f32 p_scale, .param .u32 p_ctx)
+	.param .u32 p_nkv, .param .u32 p_grp, .param .f32 p_scale, .param .u32 p_ctx,
+	.param .u64 p_oq, .param .u64 p_od, .param .u64 p_os)
 {
 	.reg .pred %p<8>;
+	.reg .pred %pq<4>;
 	.reg .b32  %r<56>;
+	.reg .b32  %rq<8>;
 	.reg .f32  %f<48>;
+	.reg .f32  %fq<8>;
 	.reg .b64  %rd<24>;
+	.reg .b64  %rdq<4>;
 	.reg .b16  %h<4>;
 	.shared .align 16 .f32 sc[4096];
 	.shared .align 16 .f32 part[1024];      // [8 warps][128 dims]
@@ -1115,6 +1120,47 @@ VDONE:
 	mul.wide.u32 %rd11, %r36, 4;
 	add.u64 %rd11, %rd5, %rd11;
 	st.global.f32 [%rd11], %f27;
+	// optional q8 output (oq != 0): warp w < 4 holds dims 32w..32w+31 of this head = one q8 block; the
+	// instructions are q8_act op 0's, applied to the same value (bit-identical to a separate q8_act)
+	ld.param.u64 %rdq0, [p_oq];
+	setp.eq.u64 %pq0, %rdq0, 0;
+	@%pq0 bra DONE;
+	mul.lo.u32 %rq0, %r41, %r42;
+	add.u32 %rq0, %rq0, %r4;
+	shl.b32 %rq0, %rq0, 7;
+	add.u32 %rq0, %rq0, %r6;                // element seq*QD + head*128 + tid
+	abs.f32 %fq0, %f27;
+	shfl.sync.bfly.b32 %fq1, %fq0, 16, 31, -1; max.f32 %fq0, %fq0, %fq1;
+	shfl.sync.bfly.b32 %fq1, %fq0, 8, 31, -1;  max.f32 %fq0, %fq0, %fq1;
+	shfl.sync.bfly.b32 %fq1, %fq0, 4, 31, -1;  max.f32 %fq0, %fq0, %fq1;
+	shfl.sync.bfly.b32 %fq1, %fq0, 2, 31, -1;  max.f32 %fq0, %fq0, %fq1;
+	shfl.sync.bfly.b32 %fq1, %fq0, 1, 31, -1;  max.f32 %fq0, %fq0, %fq1;
+	div.rn.f32 %fq2, %fq0, 0f42FE0000;
+	setp.gt.f32 %pq1, %fq0, 0f00000000;
+	div.rn.f32 %fq3, 0f42FE0000, %fq0;
+	selp.f32 %fq3, %fq3, 0f00000000, %pq1;
+	mul.f32 %fq4, %f27, %fq3;
+	cvt.rni.s32.f32 %rq1, %fq4;
+	cvt.u64.u32 %rdq1, %rq0;
+	add.u64 %rdq1, %rdq0, %rdq1;
+	st.global.u8 [%rdq1], %rq1;
+	shfl.sync.bfly.b32 %rq2, %rq1, 16, 31, -1; add.s32 %rq1, %rq1, %rq2;
+	shfl.sync.bfly.b32 %rq2, %rq1, 8, 31, -1;  add.s32 %rq1, %rq1, %rq2;
+	shfl.sync.bfly.b32 %rq2, %rq1, 4, 31, -1;  add.s32 %rq1, %rq1, %rq2;
+	shfl.sync.bfly.b32 %rq2, %rq1, 2, 31, -1;  add.s32 %rq1, %rq1, %rq2;
+	shfl.sync.bfly.b32 %rq2, %rq1, 1, 31, -1;  add.s32 %rq1, %rq1, %rq2;
+	setp.ne.u32 %pq2, %r8, 0;
+	@%pq2 bra DONE;
+	shr.u32 %rq3, %rq0, 5;
+	mul.wide.u32 %rdq2, %rq3, 4;
+	ld.param.u64 %rdq3, [p_od];
+	add.u64 %rdq3, %rdq3, %rdq2;
+	st.global.f32 [%rdq3], %fq2;
+	cvt.rn.f32.s32 %fq5, %rq1;
+	mul.f32 %fq5, %fq5, %fq2;
+	ld.param.u64 %rdq3, [p_os];
+	add.u64 %rdq3, %rdq3, %rdq2;
+	st.global.f32 [%rdq3], %fq5;
 DONE:
 	ret;
 }

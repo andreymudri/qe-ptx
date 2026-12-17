@@ -120,8 +120,10 @@ void k_qk_norm_rope(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr k, CUdevi
     L(qk_norm_rope, nh + nkv, B, 32, &q, &k, &v, &qn, &kn, &rope, &state, &kc, &vc, &eps, &a, &b, &c);
 }
 void k_attn(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr kc, CUdeviceptr vc, CUdeviceptr state, CUdeviceptr out,
-            int nh, int nkv, float scale) {
-    unsigned a = nkv, g = nh / nkv, c = ctx; L(attn_decode, nh, B, 256, &q, &kc, &vc, &state, &out, &a, &g, &scale, &c);
+            int nh, int nkv, float scale, const Q8Buf *oq) {
+    unsigned a = nkv, g = nh / nkv, c = ctx;
+    CUdeviceptr zq = 0, xq = oq ? oq->q : zq, xd = oq ? oq->d : zq, xs = oq ? oq->s : zq;
+    L(attn_decode, nh, B, 256, &q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs);
 }
 void k_argmax_step(Cu *cu, int B, int ctx, CUdeviceptr logits, int n, CUdeviceptr state, CUdeviceptr prompt, CUdeviceptr hist) {
     unsigned nn = n, c = ctx; L(argmax_step, B, 1, 1024, &logits, &nn, &state, &prompt, &hist, &c);

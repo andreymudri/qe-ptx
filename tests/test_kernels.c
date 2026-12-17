@@ -145,7 +145,17 @@ int main(int argc, char **argv) {
     // 5. attention over positions 0..5 (uses the fp16 cache contents as ground truth)
     CUdeviceptr att = cu_alloc(4 * QD);
     float scale = 1.0f / sqrtf((float)HD);
-    k_attn(&cu, 1, CTX, qd, kc, vc, state, att, c->n_head, c->n_kv, scale); CK(cuStreamSynchronize(cu.st));
+    Q8Buf aq = cu_q8_alloc(QD), aq2 = cu_q8_alloc(QD);
+    k_attn(&cu, 1, CTX, qd, kc, vc, state, att, c->n_head, c->n_kv, scale, &aq); CK(cuStreamSynchronize(cu.st));
+    {   // the fused q8 output must be byte-identical to k_q8_act on the f32 output
+        k_q8_act(&cu, 1, 0, att, 0, QD, aq2); CK(cuStreamSynchronize(cu.st));
+        uint8_t *a1 = malloc(QD), *a2 = malloc(QD); float *f1 = malloc(QD / 8), *f2 = malloc(QD / 8); int ok = 1;
+        cu_d2h(a1, aq.q, QD); cu_d2h(a2, aq2.q, QD); ok &= !memcmp(a1, a2, QD);
+        cu_d2h(f1, aq.d, QD / 8); cu_d2h(f2, aq2.d, QD / 8); ok &= !memcmp(f1, f2, QD / 8);
+        cu_d2h(f1, aq.s, QD / 8); cu_d2h(f2, aq2.s, QD / 8); ok &= !memcmp(f1, f2, QD / 8);
+        printf("%-34s %s\n", "attn_decode q8 output == q8_act", ok ? "ok" : "FAIL"); if (!ok) fails++;
+        free(a1); free(a2); free(f1); free(f2);
+    }
     float *ar = calloc(QD, 4), *ag = malloc(4 * QD); cu_d2h(ag, att, 4 * QD);
     for (int h = 0; h < c->n_head; h++) {
         int kvh = h / (c->n_head / c->n_kv); double s[6], mx = -1e30, den = 0;
