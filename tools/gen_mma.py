@@ -84,17 +84,28 @@ def stage_load(L, NT, pred):
           "\tadd.u64 %p1, %p0, %sg64;", "\t@%pv ld.global.nc.v2.f32 {%U2, %U3}, [%p1];"]
 
 
-def stage_commit(L, NT):
-    """bar; staging registers -> smem tiles; bar."""
+def stage_commit(L, NT, v2w=False):
+    """bar; staging registers -> smem tiles; bar.
+    v2w (Q4_K): the weights are loaded as 8 contiguous bytes per lane, so lane q's fragments of chunk pair
+    (2s, 2s+1) cover x bytes 32*(s>>1)... : global chunk cg, word w goes to tile word (q*20 + c) with
+    q = 2*(cg&1) + (w>>1), c = 4*(cg>>2) + 2*((cg>>1)&1) + (w&1). Integer dot products are order-free, so the
+    result is bit-identical to the default layout."""
     NTOK = 8 * NT
     L.append("\tbar.sync 0;")
     for it in range((NTOK * 16 + 255) // 256):
         L += [f"\tadd.u32 %t0, %tx, {256*it};", f"\tsetp.lt.u32 %pv, %t0, {NTOK*16};",
               "\tshr.u32 %t1, %t0, 4;", "\tand.b32 %t2, %t0, 15;",
-              "\tmov.u32 %sxw, sx;", f"\tmul.lo.u32 %t1, %t1, {XS};", "\tadd.u32 %sxw, %sxw, %t1;",
-              "\tshl.b32 %t2, %t2, 2;", "\tadd.u32 %sxw, %sxw, %t2;",
-              f"\t@%pv st.shared.u32 [%sxw], %X{4*it};", f"\t@%pv st.shared.u32 [%sxw+{QS}], %X{4*it+1};",
-              f"\t@%pv st.shared.u32 [%sxw+{2*QS}], %X{4*it+2};", f"\t@%pv st.shared.u32 [%sxw+{3*QS}], %X{4*it+3};"]
+              "\tmov.u32 %sxw, sx;", f"\tmul.lo.u32 %t1, %t1, {XS};", "\tadd.u32 %sxw, %sxw, %t1;"]
+        if not v2w:
+            L += ["\tshl.b32 %t2, %t2, 2;", "\tadd.u32 %sxw, %sxw, %t2;",
+                  f"\t@%pv st.shared.u32 [%sxw], %X{4*it};", f"\t@%pv st.shared.u32 [%sxw+{QS}], %X{4*it+1};",
+                  f"\t@%pv st.shared.u32 [%sxw+{2*QS}], %X{4*it+2};", f"\t@%pv st.shared.u32 [%sxw+{3*QS}], %X{4*it+3};"]
+        else:   # word offset q0*20 + c0, q0 = 2*(cg&1), c0 = 4*(cg>>2) + 2*((cg>>1)&1); w = 1, 2, 3 at +1, +20, +21 words
+            L += ["\tand.b32 %t0, %t2, 1;", f"\tmul.lo.u32 %t0, %t0, {2*QS};", "\tadd.u32 %sxw, %sxw, %t0;",
+                  "\tshr.u32 %t0, %t2, 2;", "\tshl.b32 %t0, %t0, 4;", "\tadd.u32 %sxw, %sxw, %t0;",
+                  "\tshr.u32 %t0, %t2, 1;", "\tand.b32 %t0, %t0, 1;", "\tshl.b32 %t0, %t0, 3;", "\tadd.u32 %sxw, %sxw, %t0;",
+                  f"\t@%pv st.shared.u32 [%sxw], %X{4*it};", f"\t@%pv st.shared.u32 [%sxw+4], %X{4*it+1};",
+                  f"\t@%pv st.shared.u32 [%sxw+{QS}], %X{4*it+2};", f"\t@%pv st.shared.u32 [%sxw+{QS+4}], %X{4*it+3};"]
     L += [f"\tsetp.lt.u32 %pv, %tx, {NTOK*4};",
           "\tshr.u32 %t1, %tx, 2;", "\tand.b32 %t2, %tx, 3;",
           "\tmov.u32 %ssw, ss;", f"\tmul.lo.u32 %t1, %t1, {SS};", "\tadd.u32 %ssw, %ssw, %t1;",
@@ -126,17 +137,17 @@ def gen_q4k(NT):
     L = header("gemm_q4k", NT, ["\t.reg .b64 %hdr, %qo;", "\t.reg .b32 %W<12>, %Wc<12>;"])
     prologue(L, NT)
     L += ["\tmul.lo.u32 %t0, %row, %nb;", "\tadd.u32 %t0, %t0, %b0;", "\tmul.wide.u32 %p0, %t0, 144;", "\tadd.u64 %hdr, %w, %p0;",
-          "\tshl.b32 %t1, %q, 2;", "\tadd.u32 %t1, %t1, 16;", "\tcvt.u64.u32 %qo, %t1;",
+          "\tshl.b32 %t1, %q, 3;", "\tadd.u32 %t1, %t1, 16;", "\tcvt.u64.u32 %qo, %t1;",
           "\tsetp.lt.u32 %pn, %b0, %bend;"]
     def wload():   # header v4 + this lane's 8 qs words of block at %hdr, predicated on %pn
         out = ["\t@%pn ld.global.nc.v4.u32 {%W0, %W1, %W2, %W3}, [%hdr];", "\tadd.u64 %p0, %hdr, %qo;"]
-        for j in range(4):
-            out += [f"\t@%pn ld.global.nc.u32 %W{4+2*j}, [%p0+{32*j}];", f"\t@%pn ld.global.nc.u32 %W{5+2*j}, [%p0+{32*j+16}];"]
+        for j in range(4):   # 8 contiguous bytes: low/high nibbles of x elements 64j + 8q .. +7 and 64j + 32 + 8q .. +7
+            out += [f"\t@%pn ld.global.nc.v2.u32 {{%W{4+2*j}, %W{5+2*j}}}, [%p0+{32*j}];"]
         return out
     L += wload()
     stage_load(L, NT, "%pn")
     L += ["\tmov.u32 %b, %b0;", "LOOP:", "\tsetp.ge.u32 %pl, %b, %bend;", "\t@%pl bra DONE;"]
-    stage_commit(L, NT)
+    stage_commit(L, NT, v2w=True)
     L += [f"\tmov.b32 %Wc{i}, %W{i};" for i in range(12)]
     # prefetch block b+1 while computing block b
     L += ["\tadd.u32 %t0, %b, 1;", "\tsetp.lt.u32 %pn, %t0, %bend;", "\tadd.u64 %hdr, %hdr, 144;"]
