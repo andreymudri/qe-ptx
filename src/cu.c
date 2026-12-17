@@ -17,6 +17,7 @@ void cu_check(CUresult r, const char *what, const char *file, int line) {
 // All transfers go through cu_stream and are synchronous: the compute stream is non-blocking, so
 // legacy-stream copies (which may return before the DMA lands) would race with kernels.
 static CUstream cu_stream;
+#define QE_NCNT 4096   // ordmv split-K counters: row blocks of 128 rows
 
 void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
     cu->kv8 = 0;
@@ -52,10 +53,12 @@ void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
         CK(cuModuleGetFunction(&cu->repack_il[k], cu->mod_mv, k ? "repack_q6k_il" : "repack_q4k_il"));
         for (int i = 0; i < 3; i++) {
             char n[32]; snprintf(n, sizeof n, "ordmv_q%dk_t%d", k ? 6 : 4, 1 << i); CK(cuModuleGetFunction(&cu->ordmv[k][i], cu->mod_mv, n));
+            if (!k) { snprintf(n, sizeof n, "ordmv_q4k_m_t%d", 1 << i); CK(cuModuleGetFunction(&cu->ordmv_m[i], cu->mod_mv, n)); }
         }
     }
     cu->ws_bytes = (size_t)4 << 20;    // split-K partials: split * ntok * rows floats; max over the model's shapes = 4 MiB
     cu->ws = cu_alloc(cu->ws_bytes);
+    cu->cnt = cu_alloc(4 * QE_NCNT); CK(cuMemsetD32(cu->cnt, 0, QE_NCNT));
 }
 
 CUdeviceptr cu_alloc(size_t n) {
@@ -146,17 +149,43 @@ static void reduce(Cu *cu, int split, int n, CUdeviceptr y, unsigned acc) {
     CK(cuLaunchKernel(cu->splitk_reduce, (nn + 255) / 256, 1, 1, 256, 1, 1, 0, cu->st, ra, NULL));
 }
 void k_matvec_nt(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf x, CUdeviceptr y, int acc) {
-    if (rows % 128 || cols % 256 || (type != GT_Q4_K && type != GT_Q6_K)) { fprintf(stderr, "k_matvec_nt: bad shape/type\n"); exit(1); }
+    if (rows % 128 || rows / 128 > QE_NCNT || cols % 256 || (type != GT_Q4_K && type != GT_Q6_K)) { fprintf(stderr, "k_matvec_nt: bad shape/type\n"); exit(1); }
     unsigned r = rows, nb = cols / 256, a = acc;
     int split = split_for(rows, nb); unsigned kc = (nb + split - 1) / split;
     for (int t0 = 0; t0 < ntok;) {
         int T = ntok - t0 >= 4 ? 4 : ntok - t0 >= 2 ? 2 : 1, i = T == 4 ? 2 : T == 2 ? 1 : 0;
         Q8Buf xt = q8_at(x, cols, t0);
-        CUdeviceptr yt = y + (size_t)t0 * rows * 4, dst = split > 1 ? cu->ws : yt;
+        CUdeviceptr yt = y + (size_t)t0 * rows * 4;
         if ((size_t)split * T * rows * 4 > cu->ws_bytes) { fprintf(stderr, "k_matvec_nt: workspace too small\n"); exit(1); }
-        void *args[] = {&w, &xt.q, &xt.d, &xt.s, &dst, &r, &nb, &a, &kc};
+        // split-K: partials in cu->ws, summed in slice order by the row block's last CTA (as splitk_reduce does)
+        void *args[] = {&w, &xt.q, &xt.d, &xt.s, &yt, &r, &nb, &a, &kc, &cu->ws, &cu->cnt};
         CK(cuLaunchKernel(cu->ordmv[type == GT_Q6_K][i], rows / 128, split, 1, 128, 1, 1, 0, cu->st, args, NULL));
-        if (split > 1) reduce(cu, split, T * rows, yt, a);
+        t0 += T;
+    }
+}
+// n <= 3 Q4_K matvecs (acc = 0) on the same x in one launch (ordmv_q4k_m): segment g's CTAs follow g-1's, each with its
+// own split (split_for), workspace third and counters, so every y equals k_matvec_nt's bit for bit.
+void k_matvec_multi(Cu *cu, int n, int ntok, int cols, Q8Buf x, const CUdeviceptr *w, const int *rows, const CUdeviceptr *y) {
+    unsigned nb = cols / 256, a = 0, ctas = 0;
+    struct { CUdeviceptr w, y, ws, cnt; unsigned rows, kc, ny, nrb; } sg[3];
+    for (int t0 = 0; t0 < ntok;) {
+        int T = ntok - t0 >= 4 ? 4 : ntok - t0 >= 2 ? 2 : 1, i = T == 4 ? 2 : T == 2 ? 1 : 0;
+        Q8Buf xt = q8_at(x, cols, t0);
+        void *args[5 + 8 * 3] = {&xt.q, &xt.d, &xt.s, &nb, &a};
+        ctas = 0;
+        for (int g = 0; g < 3; g++) {
+            int split = g < n ? split_for(rows[g], nb) : 1;
+            if (g < n && (rows[g] % 128 || rows[g] / 128 > QE_NCNT / 3 || (size_t)split * T * rows[g] * 4 > cu->ws_bytes / 3)) {
+                fprintf(stderr, "k_matvec_multi: bad shape\n"); exit(1);
+            }
+            sg[g].w = g < n ? w[g] : 0; sg[g].y = g < n ? y[g] + (size_t)t0 * rows[g] * 4 : 0;
+            sg[g].ws = cu->ws + g * (cu->ws_bytes / 3 & ~(size_t)255); sg[g].cnt = cu->cnt + 4 * (size_t)g * (QE_NCNT / 3);
+            sg[g].rows = g < n ? rows[g] : 0; sg[g].kc = (nb + split - 1) / split; sg[g].ny = split; sg[g].nrb = g < n ? rows[g] / 128 : 0;
+            ctas += sg[g].ny * sg[g].nrb;
+            void **p = args + 5 + 8 * g;
+            p[0] = &sg[g].w; p[1] = &sg[g].y; p[2] = &sg[g].ws; p[3] = &sg[g].cnt; p[4] = &sg[g].rows; p[5] = &sg[g].kc; p[6] = &sg[g].ny; p[7] = &sg[g].nrb;
+        }
+        CK(cuLaunchKernel(cu->ordmv_m[i], ctas, 1, 1, 128, 1, 1, 0, cu->st, args, NULL));
         t0 += T;
     }
 }

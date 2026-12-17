@@ -80,6 +80,29 @@ static void run(Cu *cu, const char *name, const GTensor *t, int ntok) {
     fails += !ok;
     cuMemFree(w); cuMemFree(xd); cuMemFree(yg); cuMemFree(ym); cuMemFree(q.q); cuMemFree(q.d); cuMemFree(q.s); free(x); free(y0); free(a); free(b);
 }
+// k_matvec_multi (n Q4_K matrices, one launch) vs separate k_matvec_nt calls: bit for bit
+static void run_multi(Cu *cu, int n, const GTensor *const *t, int ntok) {
+    int cols = (int)t[0]->dims[0], ok = 1, rows[3]; CUdeviceptr w[3], y0[3], y1[3];
+    float *x = malloc(sizeof(float) * ntok * cols);
+    for (int i = 0; i < ntok * cols; i++) x[i] = (float)rand() / RAND_MAX * 2 - 1;
+    CUdeviceptr xd = cu_alloc(sizeof(float) * ntok * cols); cu_h2d(xd, x, sizeof(float) * ntok * cols);
+    Q8Buf q = cu_q8_alloc(ntok * cols); k_q8_act(cu, ntok, 0, xd, 0, cols, q);
+    for (int g = 0; g < n; g++) {
+        rows[g] = (int)t[g]->dims[1]; w[g] = cu_upload_weight(t[g]);
+        y0[g] = cu_alloc(4 * (size_t)ntok * rows[g]); y1[g] = cu_alloc(4 * (size_t)ntok * rows[g]);
+        k_matvec_nt(cu, t[g]->type, w[g], rows[g], cols, ntok, q, y0[g], 0);
+    }
+    k_matvec_multi(cu, n, ntok, cols, q, w, rows, y1);
+    CK(cuStreamSynchronize(cu->st));
+    for (int g = 0; g < n; g++) {
+        size_t m = 4 * (size_t)ntok * rows[g]; float *a = malloc(m), *b = malloc(m);
+        cu_d2h(a, y0[g], m); cu_d2h(b, y1[g], m); ok &= !memcmp(a, b, m); free(a); free(b);
+        cuMemFree(w[g]); cuMemFree(y0[g]); cuMemFree(y1[g]);
+    }
+    printf("matvec_multi n=%d B=%d bit-identical to %d separate matvecs: %s\n", n, ntok, n, ok ? "yes ok" : "NO FAIL");
+    fails += !ok;
+    cuMemFree(xd); cuMemFree(q.q); cuMemFree(q.d); cuMemFree(q.s); free(x);
+}
 // rmsnorm_q8 vs a host emulation of its exact float sequence (fma chain per thread, butterfly sums,
 // div.rn / sqrt.rn / rcp.rn, round-to-nearest-even): every byte and scale must match
 #pragma GCC push_options
@@ -128,6 +151,9 @@ int main(int argc, char **argv) {
     Cu cu; cu_init(&cu, slurp(argv[2]), slurp(argv[3]), slurp(argv[4]));
     int l4 = 0; while (l4 < w.c.n_layer && w.L[l4].down->type != 12) l4++;   // a layer whose ffn_down is Q4_K
     run_rms(&cu, w.L[0].attn_norm, w.c.eps);
+    int lv4 = 0; while (lv4 < w.c.n_layer && w.L[lv4].v->type != 12) lv4++;   // a layer whose attn_v is Q4_K
+    const GTensor *qkv[3] = {w.L[lv4].q, w.L[lv4].k, w.L[lv4].v}, *gu[2] = {w.L[0].gate, w.L[0].up};
+    for (int b = 1; b <= 5; b++) { run_multi(&cu, 3, qkv, b); run_multi(&cu, 2, gu, b); }
     int ms[] = {1, 2, 3, 4, 7, 16};
     for (int i = 0; i < 6; i++) {
         run_mv(&cu, "attn_q", w.L[0].q, ms[i]); run_mv(&cu, "attn_v", w.L[0].v, ms[i]); run_mv(&cu, "ffn_up", w.L[0].up, ms[i]);

@@ -35,24 +35,48 @@ def q4k_scales(L, H, j):
                   f"\tshr.u32 %m{k}, %by0, 4;", "\tshl.b32 %by2, %by2, 4;", f"\tor.b32 %m{k}, %m{k}, %by2;"]
 
 
-def head(name, T, regs):
-    L = [f".visible .entry {name}_t{T}(",
-         "\t.param .u64 p_w, .param .u64 p_xq, .param .u64 p_xd, .param .u64 p_xs, .param .u64 p_y,",
-         "\t.param .u32 p_rows, .param .u32 p_nb, .param .u32 p_acc, .param .u32 p_kc)", "{",
+MSEG = 3   # segments of the multi-matrix variant
+
+
+def head(name, T, regs, multi=False):
+    if not multi:
+        P = ["\t.param .u64 p_w, .param .u64 p_xq, .param .u64 p_xd, .param .u64 p_xs, .param .u64 p_y,",
+             "\t.param .u32 p_rows, .param .u32 p_nb, .param .u32 p_acc, .param .u32 p_kc, .param .u64 p_ws, .param .u64 p_cnt)"]
+    else:   # MSEG matrices with the same x: segment s = (w, y, ws, cnt, rows, kc, nsplit, row blocks); CTAs of s follow s-1's
+        P = ["\t.param .u64 p_xq, .param .u64 p_xd, .param .u64 p_xs, .param .u32 p_nb, .param .u32 p_acc,"]
+        P += [f"\t.param .u64 p_w{g}, .param .u64 p_y{g}, .param .u64 p_ws{g}, .param .u64 p_cnt{g}, .param .u32 p_rows{g}, "
+              f".param .u32 p_kc{g}, .param .u32 p_ny{g}, .param .u32 p_nrb{g}" + ("," if g < MSEG - 1 else ")") for g in range(MSEG)]
+    L = [f".visible .entry {name}_t{T}("] + P + ["{",
+         "\t.shared .u32 slast;",
          f"\t.shared .align 16 .b8 sx[{T*KMAX*256}];", f"\t.shared .align 16 .b8 sd[{T*KMAX*32}];", f"\t.shared .align 16 .b8 ss[{T*KMAX*32}];",
          "\t.reg .pred %p<4>;",
-         "\t.reg .b64 %w, %xq, %xd, %xs, %y, %t64, %u64;",
+         "\t.reg .b64 %w, %xq, %xd, %xs, %y, %t64, %u64, %ws, %cnt;",
+         "\t.reg .b32 %cx, %cy, %ny, %nrb;",
          "\t.reg .b32 %rows, %nb, %accf, %kc, %b0, %bend, %nk, %tx, %row, %i, %k, %t0, %t1, %t2, %ci, %ch, %lo, %hi, %raw, %sgn,"
          " %sxk, %sdk, %ssk, %K, %tok;",
          "\t.reg .b32 %X<16>;",
          "\t.reg .f32 %d, %dm, %f<12>, %dx<2>, %xs<2>;",
          "\t.reg .f32 " + ", ".join(f"%a{t}" for t in range(T)) + ";",
          "\t.reg .b16 %hl, %hh;"] + regs
-    L += ["\tld.param.u64 %w, [p_w];", "\tld.param.u64 %xq, [p_xq];", "\tld.param.u64 %xd, [p_xd];", "\tld.param.u64 %xs, [p_xs];",
-          "\tld.param.u64 %y, [p_y];", "\tld.param.u32 %rows, [p_rows];", "\tld.param.u32 %nb, [p_nb];", "\tld.param.u32 %accf, [p_acc];",
-          "\tld.param.u32 %kc, [p_kc];", "\tshl.b32 %K, %nb, 8;",
-          "\tmov.u32 %b0, %ctaid.y;", "\tmul.lo.u32 %b0, %b0, %kc;", "\tadd.u32 %bend, %b0, %kc;", "\tmin.u32 %bend, %bend, %nb;",
-          "\tsub.u32 %nk, %bend, %b0;", "\tmov.u32 %tx, %tid.x;", "\tmov.u32 %row, %ctaid.x;", "\tshl.b32 %row, %row, 7;",
+    L += ["\tld.param.u64 %xq, [p_xq];", "\tld.param.u64 %xd, [p_xd];", "\tld.param.u64 %xs, [p_xs];",
+          "\tld.param.u32 %nb, [p_nb];", "\tld.param.u32 %accf, [p_acc];"]
+    if not multi:
+        L += ["\tld.param.u64 %w, [p_w];", "\tld.param.u64 %y, [p_y];", "\tld.param.u32 %rows, [p_rows];", "\tld.param.u32 %kc, [p_kc];",
+              "\tld.param.u64 %ws, [p_ws];", "\tld.param.u64 %cnt, [p_cnt];",
+              "\tmov.u32 %cx, %ctaid.x;", "\tmov.u32 %cy, %ctaid.y;", "\tmov.u32 %ny, %nctaid.y;"]
+    else:   # %i = CTA index within its segment; segment parameters by predicated loads
+        L += ["\tmov.u32 %i, %ctaid.x;", "\tsetp.eq.u32 %p1, 1, 1;"]
+        for g in range(MSEG):
+            pr = "" if g == 0 else "@%p1 "
+            if g:
+                L += ["\tmul.lo.u32 %t0, %ny, %nrb;", "\tsetp.ge.u32 %p1, %i, %t0;", "\t@%p1 sub.u32 %i, %i, %t0;"]
+            L += [f"\t{pr}ld.param.u64 %w, [p_w{g}];", f"\t{pr}ld.param.u64 %y, [p_y{g}];", f"\t{pr}ld.param.u64 %ws, [p_ws{g}];",
+                  f"\t{pr}ld.param.u64 %cnt, [p_cnt{g}];", f"\t{pr}ld.param.u32 %rows, [p_rows{g}];", f"\t{pr}ld.param.u32 %kc, [p_kc{g}];",
+                  f"\t{pr}ld.param.u32 %ny, [p_ny{g}];", f"\t{pr}ld.param.u32 %nrb, [p_nrb{g}];"]
+        L += ["\trem.u32 %cx, %i, %nrb;", "\tdiv.u32 %cy, %i, %nrb;"]
+    L += ["\tshl.b32 %K, %nb, 8;",
+          "\tmov.u32 %b0, %cy;", "\tmul.lo.u32 %b0, %b0, %kc;", "\tadd.u32 %bend, %b0, %kc;", "\tmin.u32 %bend, %bend, %nb;",
+          "\tsub.u32 %nk, %bend, %b0;", "\tmov.u32 %tx, %tid.x;", "\tmov.u32 %row, %cx;", "\tshl.b32 %row, %row, 7;",
           "\tadd.u32 %row, %row, %tx;"]
     # stage x (nk*256 bytes per token), dx and xs (nk*32 bytes per token) of this slice: token t at sx + t*KMAX*256 ...
     for t in range(T):
@@ -77,13 +101,31 @@ def head(name, T, regs):
 
 
 def tail(L, T):
-    """split-K: partial to y (= workspace) slice ctaid.y, token t at (slice*T + t)*rows (as the GEMM); else y (+)= a"""
-    L += ["EPI:", "\tsetp.ge.u32 %p1, %row, %rows;", "\t@%p1 bra DONE;",
-          "\tmov.u32 %t0, %nctaid.y;", "\tsetp.gt.u32 %p3, %t0, 1;", "\tsetp.ne.u32 %p1, %accf, 0;", "\tnot.pred %p2, %p3;",
-          "\tand.pred %p1, %p1, %p2;", "\tmov.u32 %t1, %ctaid.y;", f"\tmul.lo.u32 %t1, %t1, {T};", "\tselp.b32 %t1, %t1, 0, %p3;"]
+    """No split: y (+)= a. Split-K (gridDim.y > 1): the partial goes to the workspace, slice ctaid.y, token t at
+    ws[(slice*T + t)*rows + row] (as the GEMM); the last CTA of the row block to finish (counter cnt[ctaid.x], reset by
+    it) then sums the slices exactly like splitk_reduce: f = 0; f += ws[slice] in slice order; f += y if acc."""
+    L += ["EPI:", "\tsetp.ne.u32 %p1, %accf, 0;", "\tsetp.gt.u32 %p3, %ny, 1;", "\t@%p3 bra SPLIT;"]
     for t in range(T):
-        L += [f"\tadd.u32 %t0, %t1, {t};", "\tmad.lo.u32 %t0, %t0, %rows, %row;", "\tmul.wide.u32 %t64, %t0, 4;", "\tadd.u64 %t64, %y, %t64;",
+        L += [f"\tmad.lo.u32 %t0, %rows, {t}, %row;", "\tmul.wide.u32 %t64, %t0, 4;", "\tadd.u64 %t64, %y, %t64;",
               "\t@%p1 ld.global.f32 %f0, [%t64];", f"\t@%p1 add.f32 %a{t}, %a{t}, %f0;", f"\tst.global.f32 [%t64], %a{t};"]
+    L += ["\tbra.uni DONE;", "SPLIT:", f"\tmul.lo.u32 %t1, %cy, {T};"]
+    for t in range(T):
+        L += [f"\tadd.u32 %t0, %t1, {t};", "\tmad.lo.u32 %t0, %t0, %rows, %row;", "\tmul.wide.u32 %t64, %t0, 4;",
+              "\tadd.u64 %t64, %ws, %t64;", f"\tst.global.f32 [%t64], %a{t};"]
+    L += ["\tmembar.gl;", "\tbar.sync 0;", "\tsetp.eq.u32 %p2, %tx, 0;", "\t@!%p2 bra WAIT;",
+          "\tmul.wide.u32 %t64, %cx, 4;", "\tadd.u64 %t64, %cnt, %t64;",
+          "\tatom.global.add.u32 %t2, [%t64], 1;", "\tsub.u32 %t0, %ny, 1;",
+          "\tsetp.eq.u32 %p2, %t2, %t0;", "\tselp.u32 %t2, 1, 0, %p2;", "\t@%p2 st.global.u32 [%t64], 0;",
+          "\tst.shared.u32 [slast], %t2;",
+          "WAIT:", "\tbar.sync 0;", "\tld.shared.u32 %t2, [slast];", "\tsetp.eq.u32 %p2, %t2, 0;", "\t@%p2 bra DONE;",
+          "\tmembar.gl;", "\tmov.u32 %t2, %ny;"]
+    for t in range(T):
+        L += ["\tmov.f32 %f0, 0f00000000;", "\tmov.u32 %i, 0;", f"RED{t}:",
+              f"\tmad.lo.u32 %t0, %i, {T}, {t};", "\tmad.lo.u32 %t0, %t0, %rows, %row;", "\tmul.wide.u32 %t64, %t0, 4;",
+              "\tadd.u64 %t64, %ws, %t64;", "\tld.global.cg.f32 %f1, [%t64];", "\tadd.f32 %f0, %f0, %f1;",
+              "\tadd.u32 %i, %i, 1;", "\tsetp.lt.u32 %p2, %i, %t2;", f"\t@%p2 bra RED{t};",
+              f"\tmad.lo.u32 %t0, %rows, {t}, %row;", "\tmul.wide.u32 %t64, %t0, 4;", "\tadd.u64 %t64, %y, %t64;",
+              "\t@%p1 ld.global.f32 %f1, [%t64];", "\t@%p1 add.f32 %f0, %f0, %f1;", "\tst.global.f32 [%t64], %f0;"]
     L += ["DONE:", "\tret;", "}", ""]
 
 
@@ -94,10 +136,11 @@ def stage_ptrs(L, t):
           "\tmov.u32 %ssk, ss;", "\tadd.u32 %ssk, %ssk, %ci;", f"\tadd.u32 %ssk, %ssk, {t*KMAX*32};"]
 
 
-def gen_q4k(T):
+def gen_q4k(T, multi=False):
     N = [f"%N{i}" for i in range(36)]
     C = [f"%H{i}" for i in range(4)] + [f"%Q{i}" for i in range(32)]
-    L = head("ordmv_q4k", T, ["\t.reg .b64 %pw;", "\t.reg .b32 %sc<2>, %m<2>, %by<3>, %H<4>, %Q<32>, %N<36>, %QL<8>, %QH<8>;"])
+    L = head("ordmv_q4k_m" if multi else "ordmv_q4k", T,
+             ["\t.reg .b64 %pw;", "\t.reg .b32 %sc<2>, %m<2>, %by<3>, %H<4>, %Q<32>, %N<36>, %QL<8>, %QH<8>;"], multi)
     L += ["\tmul.wide.u32 %t64, %t0, 4608;", "\tadd.u64 %pw, %w, %t64;", "\tcvt.u64.u32 %t64, %t2;", "\tadd.u64 %pw, %pw, %t64;",
           "\tmov.u32 %k, 0;", "\tsetp.gt.u32 %p2, %nk, 0;"]
     def load(dst):   # the block at %pw (9 chunks), predicated on %p2
@@ -272,7 +315,7 @@ def main():
     out = ["// GENERATED by tools/gen_ord.py — interleaved weight repacking and matvecs in the GEMM's float order.",
            ".version 8.0", ".target sm_75", ".address_size 64", REPACK] + gen_repack_q6k()
     for T in (1, 2, 4):
-        out += gen_q4k(T) + gen_q6k(T)
+        out += gen_q4k(T) + gen_q6k(T) + gen_q4k(T, multi=True)
     open(OUT, "w").write("\n".join(out) + "\n")
 
 
