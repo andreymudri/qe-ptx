@@ -14,7 +14,7 @@ void cu_check(CUresult r, const char *what, const char *file, int line) {
 // legacy-stream copies (which may return before the DMA lands) would race with kernels.
 static CUstream cu_stream;
 
-void cu_init(Cu *cu, const char *ptx) {
+void cu_init(Cu *cu, const char *ptx, const char *ptx_mma) {
     CK(cuInit(0)); CUdevice dev; CK(cuDeviceGet(&dev, 0));
     CK(cuCtxCreate(&cu->ctx, NULL, 0, dev));
     CK(cuStreamCreate(&cu->st, CU_STREAM_NON_BLOCKING));
@@ -29,6 +29,14 @@ void cu_init(Cu *cu, const char *ptx) {
     CK(cuModuleGetFunction(&cu->mv_q4k, cu->mod, "matvec_q4k"));
     CK(cuModuleGetFunction(&cu->mv_q6k, cu->mod, "matvec_q6k"));
 #undef F
+    r = cuModuleLoadDataEx(&cu->mod_mma, ptx_mma, 3, o, v);
+    if (r != CUDA_SUCCESS) { fprintf(stderr, "PTX JIT (mma) failed:\n%s\n", log); exit(1); }
+    const int nts[4] = {1, 2, 4, 8};
+    for (int i = 0; i < 4; i++) {
+        char n[32];
+        snprintf(n, sizeof n, "gemm_q4k_nt%d", nts[i]); CK(cuModuleGetFunction(&cu->gemm[0][i], cu->mod_mma, n));
+        snprintf(n, sizeof n, "gemm_q6k_nt%d", nts[i]); CK(cuModuleGetFunction(&cu->gemm[1][i], cu->mod_mma, n));
+    }
 }
 
 CUdeviceptr cu_alloc(size_t n) {
@@ -54,32 +62,50 @@ CUdeviceptr cu_upload_tensor(const GTensor *t) {
     return d;
 }
 
-#define L(f, gx, bx, ...) do { void *a_[] = {__VA_ARGS__}; CK(cuLaunchKernel(cu->f, gx, 1, 1, bx, 1, 1, 0, cu->st, a_, NULL)); } while (0)
+#define L(f, gx, gy, bx, ...) do { void *a_[] = {__VA_ARGS__}; CK(cuLaunchKernel(cu->f, gx, gy, 1, bx, 1, 1, 0, cu->st, a_, NULL)); } while (0)
 
-void k_embed(Cu *cu, CUdeviceptr w, int nb, CUdeviceptr state, CUdeviceptr y) {
-    unsigned n = nb; L(embed_q4k, nb, 256, &w, &state, &y, &n);
+void k_embed(Cu *cu, int B, CUdeviceptr w, int nb, CUdeviceptr state, CUdeviceptr y) {
+    unsigned n = nb; L(embed_q4k, nb, B, 256, &w, &state, &y, &n);
 }
-void k_rmsnorm_q8(Cu *cu, CUdeviceptr x, CUdeviceptr w, int n, float eps, Q8Buf o) {
-    unsigned nn = n; L(rmsnorm_q8, 1, 1024, &x, &w, &nn, &eps, &o.q, &o.d, &o.s);
+void k_rmsnorm_q8(Cu *cu, int B, CUdeviceptr x, CUdeviceptr w, int n, float eps, Q8Buf o) {
+    unsigned nn = n; L(rmsnorm_q8, 1, B, 1024, &x, &w, &nn, &eps, &o.q, &o.d, &o.s);
 }
-void k_q8_act(Cu *cu, int op, CUdeviceptr x, CUdeviceptr y, int n, Q8Buf o) {
-    unsigned uo = op, nn = n; L(q8_act, (n + 255) / 256, 256, &uo, &x, &y, &nn, &o.q, &o.d, &o.s);
+void k_q8_act(Cu *cu, int B, int op, CUdeviceptr x, CUdeviceptr y, int n, Q8Buf o) {
+    unsigned uo = op, nn = n; L(q8_act, (n + 255) / 256, B, 256, &uo, &x, &y, &nn, &o.q, &o.d, &o.s);
 }
 void k_matvec(Cu *cu, int type, CUdeviceptr w, int rows, int cols, Q8Buf x, CUdeviceptr y, int acc) {
     unsigned r = rows, nb = cols / 256, a = acc;
-    if (type == GT_Q4_K) L(mv_q4k, (rows + 3) / 4, 128, &w, &x.q, &x.d, &x.s, &y, &r, &nb, &a);
-    else if (type == GT_Q6_K) L(mv_q6k, (rows + 3) / 4, 128, &w, &x.q, &x.d, &x.s, &y, &r, &nb, &a);
+    if (type == GT_Q4_K) L(mv_q4k, (rows + 3) / 4, 1, 128, &w, &x.q, &x.d, &x.s, &y, &r, &nb, &a);
+    else if (type == GT_Q6_K) L(mv_q6k, (rows + 3) / 4, 1, 128, &w, &x.q, &x.d, &x.s, &y, &r, &nb, &a);
     else { fprintf(stderr, "k_matvec: type %d\n", type); exit(1); }
 }
-void k_qk_norm_rope(Cu *cu, CUdeviceptr q, CUdeviceptr k, CUdeviceptr v, CUdeviceptr qn, CUdeviceptr kn,
+void k_qk_norm_rope(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr k, CUdeviceptr v, CUdeviceptr qn, CUdeviceptr kn,
                     CUdeviceptr rope, CUdeviceptr state, CUdeviceptr kc, CUdeviceptr vc, float eps, int nh, int nkv) {
-    unsigned a = nh, b = nkv;
-    L(qk_norm_rope, nh + nkv, 32, &q, &k, &v, &qn, &kn, &rope, &state, &kc, &vc, &eps, &a, &b);
+    unsigned a = nh, b = nkv, c = ctx;
+    L(qk_norm_rope, nh + nkv, B, 32, &q, &k, &v, &qn, &kn, &rope, &state, &kc, &vc, &eps, &a, &b, &c);
 }
-void k_attn(Cu *cu, CUdeviceptr q, CUdeviceptr kc, CUdeviceptr vc, CUdeviceptr state, CUdeviceptr out,
+void k_attn(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr kc, CUdeviceptr vc, CUdeviceptr state, CUdeviceptr out,
             int nh, int nkv, float scale) {
-    unsigned a = nkv, g = nh / nkv; L(attn_decode, nh, 256, &q, &kc, &vc, &state, &out, &a, &g, &scale);
+    unsigned a = nkv, g = nh / nkv, c = ctx; L(attn_decode, nh, B, 256, &q, &kc, &vc, &state, &out, &a, &g, &scale, &c);
 }
-void k_argmax_step(Cu *cu, CUdeviceptr logits, int n, CUdeviceptr state, CUdeviceptr prompt, CUdeviceptr hist) {
-    unsigned nn = n; L(argmax_step, 1, 1024, &logits, &nn, &state, &prompt, &hist);
+void k_argmax_step(Cu *cu, int B, int ctx, CUdeviceptr logits, int n, CUdeviceptr state, CUdeviceptr prompt, CUdeviceptr hist) {
+    unsigned nn = n, c = ctx; L(argmax_step, B, 1, 1024, &logits, &nn, &state, &prompt, &hist, &c);
+}
+
+Q8Buf q8_at(Q8Buf b, int n, int t) {
+    Q8Buf r = {b.q + (size_t)t * n, b.d + (size_t)t * (n / 32) * 4, b.s + (size_t)t * (n / 32) * 4};
+    return r;
+}
+
+void k_gemm(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf x, CUdeviceptr y, int acc) {
+    int i = ntok == 8 ? 0 : ntok == 16 ? 1 : ntok == 32 ? 2 : ntok == 64 ? 3 : -1;
+    if (i < 0 || rows % 64 || (type != GT_Q4_K && type != GT_Q6_K)) { fprintf(stderr, "k_gemm: bad shape/type\n"); exit(1); }
+    unsigned r = rows, nb = cols / 256, a = acc;
+    // split-K so that every SM has enough warps in flight: aim for >= ~8 CTAs (64 warps) per SM
+    int ctas = rows / 64, split = 1;
+    while (ctas * split < 34 * 8 && split * 2 <= (int)nb) split *= 2;
+    unsigned kc = (nb + split - 1) / split;
+    if (split > 1 && !acc) CK(cuMemsetD32Async(y, 0, (size_t)ntok * rows, cu->st));
+    void *args[] = {&w, &x.q, &x.d, &x.s, &y, &r, &nb, &a, &kc};
+    CK(cuLaunchKernel(cu->gemm[type == GT_Q6_K][i], rows / 64, split, 1, 256, 1, 1, 0, cu->st, args, NULL));
 }

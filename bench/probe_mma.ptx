@@ -107,3 +107,46 @@ LOOP:
 	st.global.f32   [%rd3], %x8;
 	ret;
 }
+
+// imma_peak(iters, out): each warp runs iters x 8 independent mma.sync m8n8k16 (s8 x s8 -> s32).
+//   int ops per mma per warp = 2*8*8*16 = 2048.
+.visible .entry imma_peak(
+	.param .u32 p_iters,
+	.param .u64 p_out)
+{
+	.reg .pred  %p<2>;
+	.reg .b32   %r<8>;
+	.reg .b32   %a, %b;
+	.reg .s32   %c<16>;
+	.reg .b64   %rd<4>;
+	ld.param.u32    %r1, [p_iters];
+	mov.u32         %r2, %tid.x;
+	mul.lo.u32      %a, %r2, 0x01010101;
+	xor.b32         %b, %a, 0x5a5a5a5a;
+	mov.s32 %c0, 0; mov.s32 %c1, 0; mov.s32 %c2, 0; mov.s32 %c3, 0; mov.s32 %c4, 0; mov.s32 %c5, 0; mov.s32 %c6, 0; mov.s32 %c7, 0;
+	mov.s32 %c8, 0; mov.s32 %c9, 0; mov.s32 %c10, 0; mov.s32 %c11, 0; mov.s32 %c12, 0; mov.s32 %c13, 0; mov.s32 %c14, 0; mov.s32 %c15, 0;
+	mov.u32         %r3, 0;
+LOOP:
+	mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%c0,%c1}, {%a}, {%b}, {%c0,%c1};
+	mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%c2,%c3}, {%a}, {%b}, {%c2,%c3};
+	mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%c4,%c5}, {%a}, {%b}, {%c4,%c5};
+	mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%c6,%c7}, {%a}, {%b}, {%c6,%c7};
+	mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%c8,%c9}, {%a}, {%b}, {%c8,%c9};
+	mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%c10,%c11}, {%a}, {%b}, {%c10,%c11};
+	mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%c12,%c13}, {%a}, {%b}, {%c12,%c13};
+	mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%c14,%c15}, {%a}, {%b}, {%c14,%c15};
+	add.u32         %r3, %r3, 1;
+	setp.lt.u32     %p1, %r3, %r1;
+	@%p1 bra        LOOP;
+	add.s32 %c0, %c0, %c1; add.s32 %c0, %c0, %c2; add.s32 %c0, %c0, %c3; add.s32 %c0, %c0, %c4; add.s32 %c0, %c0, %c5;
+	add.s32 %c0, %c0, %c6; add.s32 %c0, %c0, %c7; add.s32 %c0, %c0, %c8; add.s32 %c0, %c0, %c9; add.s32 %c0, %c0, %c10;
+	add.s32 %c0, %c0, %c11; add.s32 %c0, %c0, %c12; add.s32 %c0, %c0, %c13; add.s32 %c0, %c0, %c14; add.s32 %c0, %c0, %c15;
+	ld.param.u64    %rd1, [p_out];
+	mov.u32         %r4, %ctaid.x;
+	mov.u32         %r5, %ntid.x;
+	mad.lo.u32      %r6, %r4, %r5, %r2;
+	mul.wide.u32    %rd2, %r6, 4;
+	add.u64         %rd3, %rd1, %rd2;
+	st.global.u32   [%rd3], %c0;
+	ret;
+}

@@ -10,13 +10,14 @@ void cu_check(CUresult r, const char *what, const char *file, int line);
 typedef struct {
     CUcontext ctx;
     CUstream st;
-    CUmodule mod;
+    CUmodule mod, mod_mma;
     CUfunction embed_q4k, rmsnorm_q8, q8_act, mv_q4k, mv_q6k, qk_norm_rope, attn_decode, argmax_step;
+    CUfunction gemm[2][4];   // [0]=Q4_K [1]=Q6_K ; tiles of 8,16,32,64 tokens
 } Cu;
 
 typedef struct { CUdeviceptr q; CUdeviceptr d; CUdeviceptr s; } Q8Buf;  // int8 values, f32 scales, f32 scaled sums
 
-void cu_init(Cu *cu, const char *ptx);
+void cu_init(Cu *cu, const char *ptx, const char *ptx_mma);
 CUdeviceptr cu_alloc(size_t bytes);
 void cu_h2d(CUdeviceptr d, const void *h, size_t n);
 void cu_d2h(void *h, CUdeviceptr d, size_t n);
@@ -25,12 +26,17 @@ CUdeviceptr cu_upload_tensor(const GTensor *t);
 Q8Buf cu_q8_alloc(int n);
 
 // launchers (all async on cu->st)
-void k_embed(Cu *cu, CUdeviceptr w, int nb, CUdeviceptr state, CUdeviceptr y);
-void k_rmsnorm_q8(Cu *cu, CUdeviceptr x, CUdeviceptr w, int n, float eps, Q8Buf o);
-void k_q8_act(Cu *cu, int op, CUdeviceptr x, CUdeviceptr y, int n, Q8Buf o);
+// B = number of sequences (grid.y); per-sequence buffers are contiguous. ctx = KV/prompt slots per sequence.
+void k_embed(Cu *cu, int B, CUdeviceptr w, int nb, CUdeviceptr state, CUdeviceptr y);
+void k_rmsnorm_q8(Cu *cu, int B, CUdeviceptr x, CUdeviceptr w, int n, float eps, Q8Buf o);
+void k_q8_act(Cu *cu, int B, int op, CUdeviceptr x, CUdeviceptr y, int n, Q8Buf o);
 void k_matvec(Cu *cu, int type, CUdeviceptr w, int rows, int cols, Q8Buf x, CUdeviceptr y, int acc);
-void k_qk_norm_rope(Cu *cu, CUdeviceptr q, CUdeviceptr k, CUdeviceptr v, CUdeviceptr qn, CUdeviceptr kn,
+// batched: ntok in {8,16,32,64}; x token-major [ntok][cols] q8, y token-major [ntok][rows]
+void k_gemm(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf x, CUdeviceptr y, int acc);
+// Q8Buf view of token t of a token-major q8 buffer with n values per token
+Q8Buf q8_at(Q8Buf b, int n, int t);
+void k_qk_norm_rope(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr k, CUdeviceptr v, CUdeviceptr qn, CUdeviceptr kn,
                     CUdeviceptr rope, CUdeviceptr state, CUdeviceptr kc, CUdeviceptr vc, float eps, int nh, int nkv);
-void k_attn(Cu *cu, CUdeviceptr q, CUdeviceptr kc, CUdeviceptr vc, CUdeviceptr state, CUdeviceptr out,
+void k_attn(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr kc, CUdeviceptr vc, CUdeviceptr state, CUdeviceptr out,
             int nh, int nkv, float scale);
-void k_argmax_step(Cu *cu, CUdeviceptr logits, int n, CUdeviceptr state, CUdeviceptr prompt, CUdeviceptr hist);
+void k_argmax_step(Cu *cu, int B, int ctx, CUdeviceptr logits, int n, CUdeviceptr state, CUdeviceptr prompt, CUdeviceptr hist);

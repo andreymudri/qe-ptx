@@ -3,7 +3,9 @@
 // Activation format "q8": x[n] -> xq int8[n], xd f32[n/32] (scale), xs f32[n/32] (= xd * sum(xq)).
 // Q4_K weights: native ggml blocks (144 B / 256 weights), rows contiguous.
 // Q6_K weights: repacked SoA per tensor: ql[R*nb*128] | qh[R*nb*64] | sc[R*nb*16] | d[R*nb] (fp16).
-// Device state (int32[4]): [0] tok, [1] pos, [2] step, [3] n_prompt.
+// Device state (int32[4] per sequence): [0] tok, [1] pos, [2] step, [3] n_prompt.
+// Batching: %ctaid.y (or %ctaid.x for argmax_step) selects the sequence; per-sequence buffers are
+// contiguous (token-major activations, KV cache [seq][ctx][n_kv*128]).
 .version 8.0
 .target sm_75
 .address_size 64
@@ -22,6 +24,12 @@
 	ld.param.u64 %rd2, [p_state];
 	ld.param.u64 %rd3, [p_y];
 	ld.param.u32 %r1, [p_nb];
+	mov.u32 %r30, %ctaid.y;                 // sequence
+	mul.wide.u32 %rd10, %r30, 16;
+	add.u64 %rd2, %rd2, %rd10;
+	shl.b32 %r31, %r1, 10;                  // nb*256*4 bytes per sequence
+	mul.wide.u32 %rd11, %r30, %r31;
+	add.u64 %rd3, %rd3, %rd11;
 	ld.global.u32 %r2, [%rd2];              // token
 	mov.u32 %r3, %ctaid.x;                  // block within row
 	mov.u32 %r4, %tid.x;                    // weight within block
@@ -108,6 +116,14 @@ HAVESC:
 	ld.param.u64 %rd3, [p_xq];
 	ld.param.u64 %rd4, [p_xd];
 	ld.param.u64 %rd5, [p_xs];
+	mov.u32 %r20, %ctaid.y;                 // sequence
+	mul.wide.u32 %rd14, %r20, %r1;          // n
+	add.u64 %rd3, %rd3, %rd14;
+	shl.b64 %rd14, %rd14, 2;
+	add.u64 %rd1, %rd1, %rd14;
+	shr.u64 %rd14, %rd14, 5;                // n/32 floats * 4 bytes
+	add.u64 %rd4, %rd4, %rd14;
+	add.u64 %rd5, %rd5, %rd14;
 	mov.u32 %r2, %tid.x;
 	shr.u32 %r3, %r2, 5;                    // warp
 	and.b32 %r4, %r2, 31;                   // lane
@@ -219,6 +235,15 @@ QDONE:
 	ld.param.u64 %rd3, [p_xq];
 	ld.param.u64 %rd4, [p_xd];
 	ld.param.u64 %rd5, [p_xs];
+	mov.u32 %r20, %ctaid.y;                 // sequence
+	mul.wide.u32 %rd14, %r20, %r2;
+	add.u64 %rd3, %rd3, %rd14;
+	shl.b64 %rd14, %rd14, 2;
+	add.u64 %rd1, %rd1, %rd14;
+	add.u64 %rd2, %rd2, %rd14;
+	shr.u64 %rd14, %rd14, 5;
+	add.u64 %rd4, %rd4, %rd14;
+	add.u64 %rd5, %rd5, %rd14;
 	mov.u32 %r3, %tid.x;
 	shr.u32 %r4, %r3, 5;
 	and.b32 %r5, %r3, 31;
@@ -648,10 +673,10 @@ EXIT:
 .visible .entry qk_norm_rope(
 	.param .u64 p_q, .param .u64 p_k, .param .u64 p_v, .param .u64 p_qn, .param .u64 p_kn,
 	.param .u64 p_rope, .param .u64 p_state, .param .u64 p_kc, .param .u64 p_vc,
-	.param .f32 p_eps, .param .u32 p_nh, .param .u32 p_nkv)
+	.param .f32 p_eps, .param .u32 p_nh, .param .u32 p_nkv, .param .u32 p_ctx)
 {
 	.reg .pred %p<4>;
-	.reg .b32  %r<32>;
+	.reg .b32  %r<40>;
 	.reg .f32  %f<32>;
 	.reg .b64  %rd<24>;
 	.reg .b16  %h<4>;
@@ -667,6 +692,22 @@ EXIT:
 	ld.param.f32 %f30, [p_eps];
 	ld.param.u32 %r1, [p_nh];
 	ld.param.u32 %r2, [p_nkv];
+	ld.param.u32 %r32, [p_ctx];
+	mov.u32 %r33, %ctaid.y;                 // sequence
+	shl.b32 %r34, %r1, 9;                   // nh*128*4
+	mul.wide.u32 %rd21, %r33, %r34;
+	add.u64 %rd1, %rd1, %rd21;
+	shl.b32 %r34, %r2, 9;                   // nkv*128*4
+	mul.wide.u32 %rd21, %r33, %r34;
+	add.u64 %rd2, %rd2, %rd21;
+	add.u64 %rd3, %rd3, %rd21;
+	mul.wide.u32 %rd21, %r33, 16;
+	add.u64 %rd7, %rd7, %rd21;
+	shl.b32 %r34, %r2, 8;                   // nkv*128*2 bytes per cache row
+	mul.lo.u32 %r35, %r32, %r34;            // bytes per sequence
+	mul.wide.u32 %rd21, %r33, %r35;
+	add.u64 %rd8, %rd8, %rd21;
+	add.u64 %rd9, %rd9, %rd21;
 	mov.u32 %r3, %ctaid.x;
 	mov.u32 %r4, %tid.x;                    // lane
 	ld.global.u32 %r5, [%rd7+4];            // pos
@@ -771,10 +812,10 @@ WRITEK:
 // Scores for positions 0..pos in shared memory (max 4096), softmax, weighted V sum.
 .visible .entry attn_decode(
 	.param .u64 p_q, .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_state, .param .u64 p_out,
-	.param .u32 p_nkv, .param .u32 p_grp, .param .f32 p_scale)
+	.param .u32 p_nkv, .param .u32 p_grp, .param .f32 p_scale, .param .u32 p_ctx)
 {
 	.reg .pred %p<8>;
-	.reg .b32  %r<48>;
+	.reg .b32  %r<56>;
 	.reg .f32  %f<48>;
 	.reg .b64  %rd<24>;
 	.reg .b16  %h<4>;
@@ -789,6 +830,20 @@ WRITEK:
 	ld.param.u32 %r1, [p_nkv];
 	ld.param.u32 %r2, [p_grp];
 	ld.param.f32 %f40, [p_scale];
+	ld.param.u32 %r40, [p_ctx];
+	mov.u32 %r41, %ctaid.y;                 // sequence
+	mov.u32 %r42, %nctaid.x;                // n_head
+	shl.b32 %r43, %r42, 9;
+	mul.wide.u32 %rd21, %r41, %r43;
+	add.u64 %rd1, %rd1, %rd21;
+	add.u64 %rd5, %rd5, %rd21;
+	mul.wide.u32 %rd21, %r41, 16;
+	add.u64 %rd4, %rd4, %rd21;
+	shl.b32 %r43, %r1, 8;
+	mul.lo.u32 %r44, %r40, %r43;
+	mul.wide.u32 %rd21, %r41, %r44;
+	add.u64 %rd2, %rd2, %rd21;
+	add.u64 %rd3, %rd3, %rd21;
 	ld.global.u32 %r3, [%rd4+4];
 	add.u32 %r3, %r3, 1;                    // n = pos + 1
 	mov.u32 %r4, %ctaid.x;                  // head
@@ -957,7 +1012,8 @@ DONE:
 // next = argmax(logits) (lowest index on ties); hist[pos+1] = next; pos += 1;
 // tok = (pos < n_prompt) ? prompt[pos] : next.
 .visible .entry argmax_step(
-	.param .u64 p_logits, .param .u32 p_n, .param .u64 p_state, .param .u64 p_prompt, .param .u64 p_hist)
+	.param .u64 p_logits, .param .u32 p_n, .param .u64 p_state, .param .u64 p_prompt, .param .u64 p_hist,
+	.param .u32 p_ctx)
 {
 	.reg .pred %p<8>;
 	.reg .b32  %r<32>;
@@ -970,6 +1026,17 @@ DONE:
 	ld.param.u64 %rd2, [p_state];
 	ld.param.u64 %rd3, [p_prompt];
 	ld.param.u64 %rd4, [p_hist];
+	ld.param.u32 %r21, [p_ctx];
+	mov.u32 %r22, %ctaid.x;                 // sequence
+	mul.wide.u32 %rd9, %r22, %r1;
+	shl.b64 %rd9, %rd9, 2;
+	add.u64 %rd1, %rd1, %rd9;
+	mul.wide.u32 %rd9, %r22, 16;
+	add.u64 %rd2, %rd2, %rd9;
+	mul.wide.u32 %rd9, %r22, %r21;
+	shl.b64 %rd9, %rd9, 2;
+	add.u64 %rd3, %rd3, %rd9;
+	add.u64 %rd4, %rd4, %rd9;
 	mov.u32 %r2, %tid.x;
 	shr.u32 %r3, %r2, 5;
 	and.b32 %r4, %r2, 31;

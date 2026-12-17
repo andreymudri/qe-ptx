@@ -46,10 +46,11 @@ int main(int argc, char **argv) {
     cuDeviceGetAttribute(&busw, CU_DEVICE_ATTRIBUTE_GLOBAL_MEMORY_BUS_WIDTH, dev);
     cuDeviceGetAttribute(&l2, CU_DEVICE_ATTRIBUTE_L2_CACHE_SIZE, dev);
     CUmodule mbw = load(dir, "probe_bw.ptx"), mmma = load(dir, "probe_mma.ptx");
-    CUfunction fbw, fmma, ffma;
+    CUfunction fbw, fmma, ffma, fimma;
     CK(cuModuleGetFunction(&fbw, mbw, "bw_read"));
     CK(cuModuleGetFunction(&fmma, mmma, "mma_peak"));
     CK(cuModuleGetFunction(&ffma, mmma, "fma_peak"));
+    CK(cuModuleGetFunction(&fimma, mmma, "imma_peak"));
 
     // ---- bandwidth: 1 GiB buffer, far larger than the 4 MiB L2
     size_t bytes = 1ull << 30, nvec = bytes / 16;
@@ -82,7 +83,7 @@ int main(int argc, char **argv) {
     if (hold > 0) { double t0 = now(); while (now() - t0 < hold) { CK(cuLaunchKernel(fbw, grid, 1, 1, block, 1, 1, 0, 0, bargs, 0)); CK(cuCtxSynchronize()); } }
 
     // ---- tensor-core peak
-    unsigned iters = 20000; double mma_best = 0, fma_best = 0;
+    unsigned iters = 20000; double mma_best = 0, fma_best = 0, imma_best = 0;
     for (int rep = 0; rep < 5; rep++) {
         void *a[] = {&iters, &out}; unsigned g = sms * 8, b = 256;
         CK(cuEventRecord(e0, 0)); CK(cuLaunchKernel(fmma, g, 1, 1, b, 1, 1, 0, 0, a, 0));
@@ -93,6 +94,10 @@ int main(int argc, char **argv) {
         CK(cuEventRecord(e1, 0)); CK(cuEventSynchronize(e1)); CK(cuEventElapsedTime(&ms, e0, e1));
         flops = (double)g * b * iters * 32 * 2.0;
         t = flops / (ms * 1e-3) / 1e12; if (t > fma_best) fma_best = t;
+        CK(cuEventRecord(e0, 0)); CK(cuLaunchKernel(fimma, g, 1, 1, b, 1, 1, 0, 0, a, 0));
+        CK(cuEventRecord(e1, 0)); CK(cuEventSynchronize(e1)); CK(cuEventElapsedTime(&ms, e0, e1));
+        flops = (double)g * (b / 32) * iters * 8 * 2048.0;
+        t = flops / (ms * 1e-3) / 1e12; if (t > imma_best) imma_best = t;
     }
 
     // ---- PCIe host->device, pinned 256 MiB
@@ -114,9 +119,9 @@ int main(int argc, char **argv) {
 
     printf("{\"device\":\"%s\",\"sms\":%d,\"core_clock_khz\":%d,\"mem_clock_khz\":%d,\"bus_bits\":%d,\"l2_bytes\":%d,"
            "\"spec_bw_gbs\":%.1f,\"bw_best_gbs\":%.1f,\"bw_median_gbs\":%.1f,\"bw_grid\":%.0f,"
-           "\"mma_f16_f32acc_tflops\":%.2f,\"fp32_fma_tflops\":%.2f,\"pcie_h2d_gbs\":%.2f,"
+           "\"mma_f16_f32acc_tflops\":%.2f,\"imma_s8_tops\":%.2f,\"fp32_fma_tflops\":%.2f,\"pcie_h2d_gbs\":%.2f,"
            "\"model_file_bytes\":%lld,\"model_read_gbs\":%.2f}\n",
            name, sms, clk, memclk, busw, l2, 2.0 * memclk * 1e3 * busw / 8 / 1e9, bw_best, bw_med, best_cfg_grid,
-           mma_best, fma_best, pcie_best, file_bytes, file_gbs);
+           mma_best, imma_best, fma_best, pcie_best, file_bytes, file_gbs);
     return 0;
 }

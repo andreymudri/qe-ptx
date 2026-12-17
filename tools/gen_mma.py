@@ -1,0 +1,218 @@
+#!/usr/bin/env python3
+"""Emit src/kernels_mma.ptx: batched int8 tensor-core GEMMs for Q4_K and Q6_K weights on sm_75.
+
+The PTX is written instruction by instruction below; this script only unrolls it for each tile count
+(NT n-tiles of 8 tokens), because Turing's int8 mma (m8n8k16) needs fully unrolled register tiles.
+
+  Y[tok][row] (+)= sum_k W[row][k] * X[tok][k]   with X in q8 format (xq int8, xd/xs per 32 block)
+
+CTA = 8 warps = 64 weight rows, grid.y = split-K. Warp = 8 rows x (8*NT) tokens.
+Per 256-weight super-block b, the CTA stages the activations and their scales in shared memory
+(coalesced 16-byte global loads), then every warp reads its mma B-fragments with ld.shared:
+  x tile  : token stride 80 words; word (q*20 + c) holds bytes [16c + 4q, +4) of the token's block,
+            so lane (g,q) gets chunks 4j..4j+3 in one v4 and the 8 lanes of a phase hit 32 distinct banks.
+  sc tile : token stride 20 floats; [4j .. 4j+3] = dx[2j], dx[2j+1], xs[2j], xs[2j+1].
+Per 32-weight sub-block the int32 mma result is scaled in fp32: Q4_K: d*sc*dx*isum - dmin*m*xs;
+Q6_K (16-weight scales): d*sc*dx*isum with quants converted to signed int8 (q-32) in registers.
+mma.m8n8k16 fragments: A (row) lane holds W[g][4q..4q+3], B (col) lane holds X[tok g][4q..4q+3],
+C lane holds Y[row g][tok 2q], Y[row g][tok 2q+1]   (g = lane>>2, q = lane&3).
+"""
+import os
+
+OUT = os.environ.get("OUT") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "src", "kernels_mma.ptx")
+XS, QS, SS = 320, 80, 80        # x tile token stride, q-group stride, scale tile token stride (bytes)
+
+
+def header(name, NT, extra_regs):
+    L = [f".visible .entry {name}_nt{NT}(",
+         "\t.param .u64 p_w, .param .u64 p_xq, .param .u64 p_xd, .param .u64 p_xs, .param .u64 p_y,",
+         "\t.param .u32 p_rows, .param .u32 p_nb, .param .u32 p_acc, .param .u32 p_kc)", "{",
+         f"\t.shared .align 16 .b8 sx[{8*NT*XS}];", f"\t.shared .align 16 .b8 ss[{8*NT*SS}];",
+         "\t.reg .pred %pl, %pa, %pv;",
+         "\t.reg .b64 %w, %xq, %xd, %xs, %y, %p0, %p1, %xg, %dg, %sg64;",
+         "\t.reg .b32 %kc, %b0, %bend, %nsplit, %rows, %nb, %accf, %tx, %warp, %lane, %g, %q, %cta, %row, %K, %KS4,"
+         " %zero, %b, %t0, %t1, %t2, %sxa, %ssa, %sxw, %ssw;",
+         "\t.reg .b32 %h<4>, %qs<2>, %A<4>, %B<4>, %c<4>, %sc<2>, %m<2>, %by<3>, %v<4>;",
+         "\t.reg .f32 %d, %dmin, %f<12>, %u<4>;",
+         "\t.reg .b16 %hl, %hh;"] + extra_regs
+    L.append("\t.reg .f32 " + ", ".join(f"%a{t}_{e}" for t in range(NT) for e in range(2)) + ";")
+    return L
+
+
+def prologue(L, NT):
+    L += ["\tld.param.u64 %w, [p_w];", "\tld.param.u64 %xq, [p_xq];", "\tld.param.u64 %xd, [p_xd];",
+          "\tld.param.u64 %xs, [p_xs];", "\tld.param.u64 %y, [p_y];", "\tld.param.u32 %rows, [p_rows];",
+          "\tld.param.u32 %nb, [p_nb];", "\tld.param.u32 %accf, [p_acc];", "\tld.param.u32 %kc, [p_kc];",
+          "\tmov.u32 %nsplit, %nctaid.y;", "\tmov.u32 %b0, %ctaid.y;", "\tmul.lo.u32 %b0, %b0, %kc;",
+          "\tadd.u32 %bend, %b0, %kc;", "\tmin.u32 %bend, %bend, %nb;",
+          "\tmov.u32 %tx, %tid.x;", "\tshr.u32 %warp, %tx, 5;", "\tand.b32 %lane, %tx, 31;",
+          "\tshr.u32 %g, %lane, 2;", "\tand.b32 %q, %lane, 3;",
+          "\tmov.u32 %cta, %ctaid.x;", "\tshl.b32 %row, %cta, 6;", "\tshl.b32 %t0, %warp, 3;",
+          "\tadd.u32 %row, %row, %t0;", "\tadd.u32 %row, %row, %g;",
+          "\tshl.b32 %K, %nb, 8;", "\tshl.b32 %KS4, %nb, 5;", "\tmov.b32 %zero, 0;",
+          # this lane's read addresses in the tiles
+          "\tmov.u32 %sxa, sx;", f"\tmul.lo.u32 %t0, %g, {XS};", "\tadd.u32 %sxa, %sxa, %t0;",
+          f"\tmul.lo.u32 %t0, %q, {QS};", "\tadd.u32 %sxa, %sxa, %t0;",
+          "\tmov.u32 %ssa, ss;", f"\tmul.lo.u32 %t0, %q, {2*SS};", "\tadd.u32 %ssa, %ssa, %t0;",
+          # global stage pointers advance with b: xg = xq + b0*256, dg = xd + b0*32, sg = xs + b0*32
+          "\tmul.wide.u32 %p0, %b0, 256;", "\tadd.u64 %xg, %xq, %p0;",
+          "\tmul.wide.u32 %p0, %b0, 32;", "\tadd.u64 %dg, %xd, %p0;", "\tadd.u64 %sg64, %xs, %p0;"]
+    for t in range(NT):
+        for e in range(2):
+            L.append(f"\tmov.f32 %a{t}_{e}, 0f00000000;")
+
+
+def stage(L, NT):
+    """Cooperative staging of block b's activations (x tile) and scales (sc tile)."""
+    NTOK = 8 * NT
+    L.append("\tbar.sync 0;")
+    for it in range((NTOK * 16 + 255) // 256):
+        # chunk i = tx + 256*it: token = i>>4, c = i&15; 16 bytes from xg + token*K + 16c
+        L += [f"\tadd.u32 %t0, %tx, {256*it};", f"\tsetp.lt.u32 %pv, %t0, {NTOK*16};", f"\t@!%pv bra.uni SKIPX{it};",
+              "\tshr.u32 %t1, %t0, 4;", "\tand.b32 %t2, %t0, 15;",
+              "\tmul.wide.u32 %p0, %t1, %K;", "\tadd.u64 %p0, %p0, %xg;", "\tshl.b32 %v0, %t2, 4;", "\tcvt.u64.u32 %p1, %v0;",
+              "\tadd.u64 %p0, %p0, %p1;", "\tld.global.nc.v4.u32 {%v0, %v1, %v2, %v3}, [%p0];",
+              "\tmov.u32 %sxw, sx;", f"\tmul.lo.u32 %t1, %t1, {XS};", "\tadd.u32 %sxw, %sxw, %t1;",
+              "\tshl.b32 %t2, %t2, 2;", "\tadd.u32 %sxw, %sxw, %t2;",
+              "\tst.shared.u32 [%sxw], %v0;", f"\tst.shared.u32 [%sxw+{QS}], %v1;",
+              f"\tst.shared.u32 [%sxw+{2*QS}], %v2;", f"\tst.shared.u32 [%sxw+{3*QS}], %v3;", f"SKIPX{it}:"]
+    # scales: i = tx < NTOK*4 : token = i>>2, j = i&3: v2 dx[2j..], v2 xs[2j..] -> v4 at token*SS + 16j
+    L += [f"\tsetp.lt.u32 %pv, %tx, {NTOK*4};", "\t@!%pv bra.uni SKIPS;",
+          "\tshr.u32 %t1, %tx, 2;", "\tand.b32 %t2, %tx, 3;",
+          "\tmul.wide.u32 %p0, %t1, %KS4;", "\tshl.b32 %v0, %t2, 3;", "\tcvt.u64.u32 %p1, %v0;", "\tadd.u64 %p0, %p0, %p1;",
+          "\tadd.u64 %p1, %p0, %dg;", "\tld.global.nc.v2.f32 {%u0, %u1}, [%p1];",
+          "\tadd.u64 %p1, %p0, %sg64;", "\tld.global.nc.v2.f32 {%u2, %u3}, [%p1];",
+          "\tmov.u32 %ssw, ss;", f"\tmul.lo.u32 %t1, %t1, {SS};", "\tadd.u32 %ssw, %ssw, %t1;",
+          "\tshl.b32 %t2, %t2, 4;", "\tadd.u32 %ssw, %ssw, %t2;",
+          "\tst.shared.v4.f32 [%ssw], {%u0, %u1, %u2, %u3};", "SKIPS:",
+          "\tbar.sync 0;"]
+
+
+def advance(L):
+    L += ["\tadd.u64 %xg, %xg, 256;", "\tadd.u64 %dg, %dg, 32;", "\tadd.u64 %sg64, %sg64, 32;",
+          "\tadd.u32 %b, %b, 1;", "\tbra.uni LOOP;"]
+
+
+def epilogue(L, NT):
+    L += ["DONE:"]
+    for t in range(NT):
+        for e in range(2):
+            L += ["\tshl.b32 %t0, %q, 1;", f"\tadd.u32 %t0, %t0, {8*t+e};", "\tmad.lo.u32 %t0, %t0, %rows, %row;",
+                  "\tmul.wide.u32 %p0, %t0, 4;", "\tadd.u64 %p0, %y, %p0;",
+                  "\tsetp.gt.u32 %pl, %nsplit, 1;", f"\t@%pl red.global.add.f32 [%p0], %a{t}_{e};", f"\t@%pl bra.uni NEXT{t}_{e};",
+                  "\tsetp.ne.u32 %pa, %accf, 0;", "\t@%pa ld.global.f32 %f0, [%p0];",
+                  f"\t@%pa add.f32 %a{t}_{e}, %a{t}_{e}, %f0;", f"\tst.global.f32 [%p0], %a{t}_{e};", f"NEXT{t}_{e}:"]
+    L += ["\tret;", "}", ""]
+
+
+def gen_q4k(NT):
+    L = header("gemm_q4k", NT, ["\t.reg .b64 %hdr, %hq;"])
+    prologue(L, NT)
+    L += ["\tmul.lo.u32 %t0, %row, %nb;", "\tadd.u32 %t0, %t0, %b0;", "\tmul.wide.u32 %p0, %t0, 144;", "\tadd.u64 %hdr, %w, %p0;",
+          "\tshl.b32 %t1, %q, 2;", "\tadd.u32 %t1, %t1, 16;", "\tcvt.u64.u32 %p1, %t1;", "\tadd.u64 %hq, %hdr, %p1;",
+          "\tmov.u32 %b, %b0;", "LOOP:", "\tsetp.ge.u32 %pl, %b, %bend;", "\t@%pl bra DONE;"]
+    stage(L, NT)
+    L += ["\tld.global.nc.v4.u32 {%h0, %h1, %h2, %h3}, [%hdr];",
+          "\tmov.b32 {%hl, %hh}, %h0;", "\tcvt.f32.f16 %d, %hl;", "\tcvt.f32.f16 %dmin, %hh;", "\tneg.f32 %dmin, %dmin;"]
+    for j in range(4):
+        for k, is_ in enumerate((2 * j, 2 * j + 1)):
+            if is_ < 4:
+                L += [f"\tbfe.u32 %sc{k}, %h1, {8*is_}, 6;", f"\tbfe.u32 %m{k}, %h2, {8*is_}, 6;"]
+            else:
+                o = 8 * (is_ - 4)
+                L += [f"\tbfe.u32 %by0, %h3, {o}, 8;", f"\tbfe.u32 %by1, %h1, {o+6}, 2;", f"\tbfe.u32 %by2, %h2, {o+6}, 2;",
+                      f"\tand.b32 %sc{k}, %by0, 15;", "\tshl.b32 %by1, %by1, 4;", f"\tor.b32 %sc{k}, %sc{k}, %by1;",
+                      f"\tshr.u32 %m{k}, %by0, 4;", "\tshl.b32 %by2, %by2, 4;", f"\tor.b32 %m{k}, %m{k}, %by2;"]
+        L += ["\tcvt.rn.f32.u32 %f0, %sc0;", "\tmul.f32 %f0, %f0, %d;", "\tcvt.rn.f32.u32 %f1, %sc1;", "\tmul.f32 %f1, %f1, %d;",
+              "\tcvt.rn.f32.u32 %f2, %m0;", "\tmul.f32 %f2, %f2, %dmin;", "\tcvt.rn.f32.u32 %f3, %m1;", "\tmul.f32 %f3, %f3, %dmin;",
+              f"\tld.global.nc.u32 %qs0, [%hq+{32*j}];", f"\tld.global.nc.u32 %qs1, [%hq+{32*j+16}];",
+              "\tand.b32 %A0, %qs0, 0x0F0F0F0F;", "\tand.b32 %A1, %qs1, 0x0F0F0F0F;",
+              "\tshr.u32 %A2, %qs0, 4;", "\tand.b32 %A2, %A2, 0x0F0F0F0F;", "\tshr.u32 %A3, %qs1, 4;", "\tand.b32 %A3, %A3, 0x0F0F0F0F;"]
+        for t in range(NT):
+            L += [f"\tld.shared.v4.u32 {{%B0, %B1, %B2, %B3}}, [%sxa+{8*t*XS + 16*j}];",
+                  "\tmma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%c0, %c1}, {%A0}, {%B0}, {%zero, %zero};",
+                  "\tmma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%c0, %c1}, {%A1}, {%B1}, {%c0, %c1};",
+                  "\tmma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%c2, %c3}, {%A2}, {%B2}, {%zero, %zero};",
+                  "\tmma.sync.aligned.m8n8k16.row.col.s32.u8.s8.s32 {%c2, %c3}, {%A3}, {%B3}, {%c2, %c3};"]
+            for e in range(2):
+                L += [f"\tld.shared.v4.f32 {{%f4, %f5, %f6, %f7}}, [%ssa+{(8*t+e)*SS + 16*j}];",
+                      f"\tcvt.rn.f32.s32 %f8, %c{e};", f"\tcvt.rn.f32.s32 %f9, %c{2+e};",
+                      "\tmul.f32 %f4, %f4, %f0;", "\tmul.f32 %f5, %f5, %f1;",
+                      f"\tfma.rn.f32 %a{t}_{e}, %f4, %f8, %a{t}_{e};", f"\tfma.rn.f32 %a{t}_{e}, %f5, %f9, %a{t}_{e};",
+                      f"\tfma.rn.f32 %a{t}_{e}, %f2, %f6, %a{t}_{e};", f"\tfma.rn.f32 %a{t}_{e}, %f3, %f7, %a{t}_{e};"]
+    L += ["\tadd.u64 %hdr, %hdr, 144;", "\tadd.u64 %hq, %hq, 144;"]
+    advance(L)
+    epilogue(L, NT)
+    return L
+
+
+def gen_q6k(NT):
+    L = header("gemm_q6k", NT, ["\t.reg .b64 %pql, %pqh, %psc, %pdd;",
+                                "\t.reg .b32 %qa<2>, %qb<2>, %qh<2>, %s<4>, %raw, %sgn;",
+                                "\t.reg .f32 %dx<" + str(2 * NT) + ">;", "\t.reg .b16 %dh;"])
+    prologue(L, NT)
+    L += ["\tmul.lo.u32 %t0, %rows, %nb;",
+          "\tmul.wide.u32 %p0, %t0, 128;", "\tadd.u64 %pqh, %w, %p0;",
+          "\tmul.wide.u32 %p0, %t0, 64;", "\tadd.u64 %psc, %pqh, %p0;",
+          "\tmul.wide.u32 %p0, %t0, 16;", "\tadd.u64 %pdd, %psc, %p0;",
+          "\tmul.lo.u32 %t1, %row, %nb;", "\tadd.u32 %t1, %t1, %b0;",
+          "\tshl.b32 %t2, %q, 2;", "\tcvt.u64.u32 %p1, %t2;",
+          "\tmul.wide.u32 %p0, %t1, 128;", "\tadd.u64 %pql, %w, %p0;", "\tadd.u64 %pql, %pql, %p1;",
+          "\tmul.wide.u32 %p0, %t1, 64;", "\tadd.u64 %pqh, %pqh, %p0;", "\tadd.u64 %pqh, %pqh, %p1;",
+          "\tmul.wide.u32 %p0, %t1, 16;", "\tadd.u64 %psc, %psc, %p0;",
+          "\tmul.wide.u32 %p0, %t1, 2;", "\tadd.u64 %pdd, %pdd, %p0;",
+          "\tmov.u32 %b, %b0;", "LOOP:", "\tsetp.ge.u32 %pl, %b, %bend;", "\t@%pl bra DONE;"]
+    stage(L, NT)
+    L += ["\tld.global.nc.b16 %dh, [%pdd];", "\tcvt.f32.f16 %d, %dh;",
+          "\tld.global.nc.v4.u32 {%s0, %s1, %s2, %s3}, [%psc];"]
+    for h in range(2):
+        L += [f"\tld.global.nc.u32 %qa0, [%pql+{64*h}];", f"\tld.global.nc.u32 %qa1, [%pql+{64*h+16}];",
+              f"\tld.global.nc.u32 %qb0, [%pql+{64*h+32}];", f"\tld.global.nc.u32 %qb1, [%pql+{64*h+48}];",
+              f"\tld.global.nc.u32 %qh0, [%pqh+{32*h}];", f"\tld.global.nc.u32 %qh1, [%pqh+{32*h+16}];"]
+        for qd in range(4):
+            sb = 4 * h + qd                     # 32-weight sub-block -> scale tile float 4*(sb>>1) + (sb&1)
+            for t in range(NT):
+                for e in range(2):
+                    L.append(f"\tld.shared.f32 %dx{2*t+e}, [%ssa+{(8*t+e)*SS + 16*(sb >> 1) + 4*(sb & 1)}];")
+            for s in range(2):
+                lo = f"%qa{s}" if qd in (0, 2) else f"%qb{s}"
+                hb = f"%qh{s}"
+                if qd == 0:
+                    L += [f"\tand.b32 %raw, {lo}, 0x0F0F0F0F;", f"\tand.b32 %sgn, {hb}, 0x03030303;", "\tshl.b32 %sgn, %sgn, 4;"]
+                elif qd == 1:
+                    L += [f"\tand.b32 %raw, {lo}, 0x0F0F0F0F;", f"\tand.b32 %sgn, {hb}, 0x0C0C0C0C;", "\tshl.b32 %sgn, %sgn, 2;"]
+                elif qd == 2:
+                    L += [f"\tshr.u32 %raw, {lo}, 4;", "\tand.b32 %raw, %raw, 0x0F0F0F0F;", f"\tand.b32 %sgn, {hb}, 0x30303030;"]
+                else:
+                    L += [f"\tshr.u32 %raw, {lo}, 4;", "\tand.b32 %raw, %raw, 0x0F0F0F0F;", f"\tand.b32 %sgn, {hb}, 0xC0C0C0C0;", "\tshr.u32 %sgn, %sgn, 2;"]
+                # q (0..63) -> q-32 as int8: v = q ^ 0x20, then sign-extend bit 5 into bits 6,7 (no cross-byte carries)
+                L += ["\tor.b32 %raw, %raw, %sgn;", "\txor.b32 %raw, %raw, 0x20202020;", "\tand.b32 %sgn, %raw, 0x20202020;",
+                      "\tshl.b32 %t0, %sgn, 1;", "\tor.b32 %raw, %raw, %t0;", "\tshl.b32 %t0, %sgn, 2;", f"\tor.b32 %A{s}, %raw, %t0;"]
+            si0, si1 = 8 * h + 2 * qd, 8 * h + 2 * qd + 1
+            L += [f"\tbfe.s32 %t0, %s{si0 // 4}, {8*(si0 % 4)}, 8;", "\tcvt.rn.f32.s32 %f0, %t0;", "\tmul.f32 %f0, %f0, %d;",
+                  f"\tbfe.s32 %t0, %s{si1 // 4}, {8*(si1 % 4)}, 8;", "\tcvt.rn.f32.s32 %f1, %t0;", "\tmul.f32 %f1, %f1, %d;"]
+            c0 = 8 * h + 2 * qd                 # 16-byte chunk of s=0 (s=1 is the next word)
+            for t in range(NT):
+                L += [f"\tld.shared.v2.u32 {{%B0, %B1}}, [%sxa+{8*t*XS + 4*c0}];",
+                      "\tmma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%c0, %c1}, {%A0}, {%B0}, {%zero, %zero};",
+                      "\tmma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%c2, %c3}, {%A1}, {%B1}, {%zero, %zero};"]
+                for e in range(2):
+                    L += [f"\tcvt.rn.f32.s32 %f8, %c{e};", f"\tcvt.rn.f32.s32 %f9, %c{2+e};",
+                          f"\tmul.f32 %f8, %f8, %f0;", f"\tfma.rn.f32 %f8, %f9, %f1, %f8;",
+                          f"\tfma.rn.f32 %a{t}_{e}, %f8, %dx{2*t+e}, %a{t}_{e};"]
+    L += ["\tadd.u64 %pql, %pql, 128;", "\tadd.u64 %pqh, %pqh, 64;", "\tadd.u64 %psc, %psc, 16;", "\tadd.u64 %pdd, %pdd, 2;"]
+    advance(L)
+    epilogue(L, NT)
+    return L
+
+
+def main():
+    out = ["// GENERATED by tools/gen_mma.py — batched int8 tensor-core GEMMs (see that file for the design).",
+           ".version 8.0", ".target sm_75", ".address_size 64", ""]
+    for nt in (1, 2, 4, 8):
+        out += gen_q4k(nt) + gen_q6k(nt)
+    open(OUT, "w").write("\n".join(out) + "\n")
+
+
+if __name__ == "__main__":
+    main()
