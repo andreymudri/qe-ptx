@@ -221,7 +221,11 @@ at 2 / 4 / 8 / 16 rows; at B = 8 every budget was slower (12 rows: 505 → 422, 
 Re-measured 2026-12-18, after the n-gram table and the 16-row GEMM speedups (gemm_gu, two row groups per warp): B = 8
 with 16 rows is now faster, 537.4 → 569.4 tok/s (3 interleaved runs; 12 rows 495.3, 32 rows 456.6), B = 6 401.2 → 426.0,
 so graph batches ≤ 8 speculate by default; bench B = 8 532.3 → 559.5 tok/s, 2.682 → 2.833 tok/J. B = 16 with 32 rows
-stays slower (931.0 → 748.8). Batches ≤ 8 now also stage token_embd rows from the file (below): B = 8 RSS 602 → 272 MB,
+stays slower (931.0 → 748.8). A 24-row step (new 3-tile GEMMs) was sized first and not built: interpolating the
+16- and 32-row steps (17.2 / 26.6 ms) it costs +27%, so its 8 extra rows must yield > 4.4 accepted tokens. On held-out
+output (`build/sim22.py`) a step's first-draft acceptance by source is: in-text 4-token match 81%, 3-token 50%, 2-token
+42%, table 35–48%, last-token follower 14%, none for 16% of steps; picking the best 8 of 16 concurrent sequences by
+source gives 4.38 expected accepted tokens: break-even before any new kernel cost. Batches ≤ 8 now also stage token_embd rows from the file (below): B = 8 RSS 602 → 272 MB,
 speed the same (564.1 vs 563.0).
 
 In-graph profile (`QE_PROFILE=1` now runs 100 warm-up steps and averages 20: a single cold step read the gate/up
