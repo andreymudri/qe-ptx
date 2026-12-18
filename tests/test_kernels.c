@@ -295,6 +295,15 @@ int main(int argc, char **argv) {
                 int sl = !memcmp(oa, ob, 4 * nq) && !memcmp(ba, bb, nq + 2 * nd); \
                 printf("%-34s %s\n", label, sl ? "ok" : "FAIL"); if (!sl) fails++; } while (0)
             if (big == 2) R2L("attn_prefill_r2_long == decode_w1");
+            // attn_fa_w (a row quad per warp, used by long prefill steps) == attn_fa bit for bit, f32 and q8 outputs (run
+            // right after an attn_fa launch into o5 / qb; cu.fa and cu.asc set)
+            #define FAWCHK(label, KC_, VC_, ST_, NR_) do { size_t nq_ = (size_t)(NR_) * QD, nd_ = 4 * nq_ / 32; \
+                uint8_t *b0 = malloc(nq_ + 2 * nd_), *b1 = malloc(nq_ + 2 * nd_); float *o0 = malloc(4 * nq_), *ow = malloc(4 * nq_); \
+                CK(cuStreamSynchronize(cu.st)); cu_d2h(o0, o5, 4 * nq_); cu_d2h(b0, qb.q, nq_); cu_d2h(b0 + nq_, qb.d, nd_); cu_d2h(b0 + nq_ + nd_, qb.s, nd_); \
+                cu.faw = 1; k_attn(&cu, NR_, CX, q5, KC_, VC_, ST_, o5, c->n_head, c->n_kv, scale, &qa); cu.faw = 0; \
+                CK(cuStreamSynchronize(cu.st)); cu_d2h(ow, o5, 4 * nq_); cu_d2h(b1, qa.q, nq_); cu_d2h(b1 + nq_, qa.d, nd_); cu_d2h(b1 + nq_ + nd_, qa.s, nd_); \
+                int sw = !memcmp(ow, o0, 4 * nq_) && !memcmp(b0, b1, nq_ + 2 * nd_); \
+                printf("%-34s %s\n", label, sw ? "ok" : "FAIL"); if (!sw) fails++; free(b0); free(b1); free(o0); free(ow); } while (0)
             if (big == 2) {   // attn_fa (tensor cores, f16 Q/P): close to the fp32 kernels (oa), and each row's output (f32
                 // and q8) bit-identical when the row runs alone: rows 0-3 are one quad in two slots (two passes), row 4
                 // is alone in the next quad
@@ -307,6 +316,23 @@ int main(int argc, char **argv) {
                 for (int r = 0; r < NR; r++) er = fmax(er, relerr(ob + (size_t)r * QD, oa + (size_t)r * QD, QD));
                 printf("%-34s rel.err %.2e (tol 1e-02) %s\n", "attn_fa vs fp32, 6000, worst row", er, er < 1e-2 ? "ok" : "FAIL");
                 if (!(er < 1e-2)) fails++;
+                FAWCHK("attn_fa_w == attn_fa, 2 slots", kc2, vc2, st5, NR);
+                {   // 40 rows (two 32-row blocks, quads ending at different chunks): 0-19 in slot 0, 20-39 in slot 1
+                    enum { NW = 40 };
+                    CUdeviceptr qw = cu_alloc(4 * (size_t)NW * QD), ow5 = cu_alloc(4 * (size_t)NW * QD), sw5 = cu_alloc(16 * NW);
+                    CUdeviceptr pw = cu_alloc((size_t)528 * (NW + 4) * c->n_head * nch);
+                    float *qwh = malloc(4 * (size_t)NW * QD); for (int i = 0; i < NW * QD; i++) qwh[i] = rnd();
+                    cu_h2d(qw, qwh, 4 * (size_t)NW * QD); free(qwh);
+                    int swh[4 * NW]; for (int r = 0; r < NW; r++) { swh[4 * r] = 0; swh[4 * r + 1] = r < 20 ? 5960 + r : (r * 397) % 5999; swh[4 * r + 2] = r >= 20; swh[4 * r + 3] = 0; }
+                    cu_h2d(sw5, swh, sizeof swh);
+                    Q8Buf qa40 = cu_q8_alloc(NW * QD), qb40 = cu_q8_alloc(NW * QD);
+                    Q8Buf qa0 = qa, qb0 = qb; CUdeviceptr o50 = o5, q50 = q5, as0 = cu.asc;
+                    qa = qa40; qb = qb40; o5 = ow5; q5 = qw; cu.asc = pw;
+                    k_attn(&cu, NW, CX, q5, kc2, vc2, sw5, o5, c->n_head, c->n_kv, scale, &qb);
+                    FAWCHK("attn_fa_w == attn_fa, 40 rows", kc2, vc2, sw5, NW);
+                    qa = qa0; qb = qb0; o5 = o50; q5 = q50; cu.asc = as0;
+                    CK(cuMemFree(qw)); CK(cuMemFree(ow5)); CK(cuMemFree(sw5)); CK(cuMemFree(pw));
+                }
                 int alone = 1;
                 float *o1h = malloc(4 * (size_t)QD); uint8_t *b1 = malloc(QD + 2 * (QD / 32) * 4);
                 for (int r = 0; r < NR; r++) {
@@ -340,6 +366,7 @@ int main(int argc, char **argv) {
                 er = 0; for (int r = 0; r < NR; r++) er = fmax(er, relerr(ob + (size_t)r * QD, oa + (size_t)r * QD, QD));
                 printf("%-34s rel.err %.2e (tol 1e-02) %s\n", "attn_fa 3-slot quad, boundaries", er, er < 1e-2 ? "ok" : "FAIL");
                 if (!(er < 1e-2)) fails++;
+                FAWCHK("attn_fa_w == attn_fa, 3-slot quad", k4, v4, s4, NR);
                 alone = 1; float *o4 = malloc(4 * (size_t)QD);
                 for (int r = 0; r < NR; r++) {
                     k_attn(&cu, 1, CX, q5 + 4 * (size_t)r * QD, k4, v4, s4 + 16 * r, o5, c->n_head, c->n_kv, scale, &qa);
@@ -391,6 +418,7 @@ int main(int argc, char **argv) {
                     double e8 = 0; for (int r = 0; r < NR; r++) e8 = fmax(e8, relerr(ob + (size_t)r * QD, oa + (size_t)r * QD, QD));
                     printf("%-34s rel.err %.2e (tol 1e-02) %s\n", "attn_fa_kv8 vs kv8 fp32, worst row", e8, e8 < 1e-2 ? "ok" : "FAIL");
                     if (!(e8 < 1e-2)) fails++;
+                    FAWCHK("attn_fa_w_kv8 == attn_fa_kv8", kc8, vc8, st5, NR);
                     int al8 = 1; float *o8 = malloc(4 * (size_t)QD);
                     for (int r = 0; r < NR; r++) {
                         k_attn(&cu, 1, CX, q5 + 4 * (size_t)r * QD, kc8, vc8, st5 + 16 * r, o5, c->n_head, c->n_kv, scale, &qa);
@@ -411,6 +439,7 @@ int main(int argc, char **argv) {
             if (asc) CK(cuMemFree(asc));
             #undef LONG_EQ
             #undef R2L
+            #undef FAWCHK
         }
         }
         free(s); cu_h2d(state, st, 16);

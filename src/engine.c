@@ -594,18 +594,26 @@ static void swap_pair(Engine *e) {
     CUstream s = e->cu.st; e->cu.st = e->p2.st; e->p2.st = s;
     e->cu.set ^= 1;
 }
-static CUgraphExec prefill_pair_graph(Engine *e) {
-    if (e->p2.g) return e->p2.g;
+// w = 1: the attention is attn_fa_w (a row quad per warp; the same per-row results as attn_fa), used once every row of
+// both chunks is at position QE_FAW_POS (default 2,048) or later: it has a CTA per 32 rows x 2,048 positions, too few
+// CTAs for short prefixes. 15,346-token prompt: prefill 16.3 -> 13.3 s; 9,342: 8.2 -> 7.3 s (--kv8 9.0 -> 7.4 s);
+// 30,288 with --kv8: 56.0 -> 35.0 s; 6,565: 5.34 -> 4.93 s; 2,411: same (1.72 s)
+static CUgraphExec prefill_pair_graph(Engine *e, int w) {
+    CUgraphExec *pg = w ? &e->p2.gw : &e->p2.g;
+    if (*pg) return *pg;
     Cu *cu = &e->cu; const Qwen3Cfg *c = &e->w.c; const int B = PF_ROWS, D = c->dim, F = c->ffn;
     const int QD = c->n_head * c->head_dim, KVD = c->n_kv * c->head_dim;
+    if (!e->p2.x) {
     e->p2.x = cu_alloc(4 * B * D); e->p2.q = cu_alloc(4 * B * QD); e->p2.k = cu_alloc(4 * B * KVD); e->p2.v = cu_alloc(4 * B * KVD);
     e->p2.att = cu_alloc(4 * B * QD); e->p2.gbuf = cu_alloc(4 * B * F); e->p2.ubuf = cu_alloc(4 * B * F);
     e->p2.hq = cu_q8_alloc(B * (F > QD ? F : QD)); e->p2.hx = cu_q8_alloc(B * D); e->p2.state = cu_alloc(16 * B); e->p2.ws = cu_alloc(cu->ws_bytes);
-    if (cu->fa && !e->p2.asc) e->p2.asc = cu_alloc((size_t)528 * (B + 4) * c->n_head * ((e->ctx + 2047) / 2048));
     CK(cuStreamCreate(&e->p2.st, CU_STREAM_NON_BLOCKING));
     CK(cuEventCreate(&e->p2.evf, CU_EVENT_DISABLE_TIMING)); CK(cuEventCreate(&e->p2.evk, CU_EVENT_DISABLE_TIMING));
     CK(cuEventCreate(&e->p2.evj, CU_EVENT_DISABLE_TIMING));
+    }
+    if (cu->fa && !e->p2.asc) e->p2.asc = cu_alloc((size_t)528 * (B + 4) * c->n_head * ((e->ctx + 2047) / 2048));
     CUgraph graph;
+    cu->faw = w;
     CK(cuStreamBeginCapture(cu->st, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
     k_embed(cu, B, e->embd, D / 256, e->pstate, e->x);
     CK(cuEventRecord(e->p2.evf, cu->st)); CK(cuStreamWaitEvent(e->p2.st, e->p2.evf, 0));
@@ -620,16 +628,19 @@ static CUgraphExec prefill_pair_graph(Engine *e) {
     }
     CK(cuEventRecord(e->p2.evj, e->p2.st)); CK(cuStreamWaitEvent(cu->st, e->p2.evj, 0));
     CK(cuStreamEndCapture(cu->st, &graph));
-    CK(cuGraphInstantiate(&e->p2.g, graph, 0));
+    cu->faw = 0;
+    CK(cuGraphInstantiate(pg, graph, 0));
     CK(cuGraphDestroy(graph));
-    return e->p2.g;
+    return *pg;
 }
 static int pair_on(void) { static int v = -1; if (v < 0) v = !getenv("QE_NOPAIR"); return v; }
+static int faw_pos(void) { static int v = -1; if (v < 0) v = getenv("QE_FAW_POS") ? atoi(getenv("QE_FAW_POS")) : 2048; return v; }
 
 // capture the prefill graphs that prefill() will use for npre rows, outside any timing
 static void prefill_capture(Engine *e, int npre) {
     if (npre >= PF_ROWS) prefill_graph(e, PF_ROWS);
-    if (npre >= 2 * PF_ROWS && pair_on() && (!e->cu.asc || e->cu.fa)) prefill_pair_graph(e);
+    if (npre >= 2 * PF_ROWS && pair_on() && (!e->cu.asc || e->cu.fa)) prefill_pair_graph(e, 0);
+    if (npre >= faw_pos() + 2 * PF_ROWS && pair_on() && e->cu.fa) prefill_pair_graph(e, 1);
     if (npre % PF_ROWS) prefill_graph(e, prefill_rows(npre % PF_ROWS));
 }
 // Pipelined load (engine_load returned while the weights upload): the first PF_PIPE chunks run un-captured, layer by
@@ -683,7 +694,9 @@ static void prefill(Engine *e, int ns, const int *const *p, const int *np, const
         if (m == PF_ROWS && pair_on() && (!e->cu.asc || e->cu.fa) && !npend) { memcpy(pend, cur, sizeof pend); npend = 1; m = 0; continue; }
         if (npend && m == PF_ROWS) {   // two full chunks: one pair graph
             CK(cuMemcpyHtoDAsync(e->pstate, pend, sizeof pend, e->cu.st));
-            CUgraphExec g = prefill_pair_graph(e);
+            int lo = pend[1];
+            for (int i = 0; i < PF_ROWS; i++) { if (pend[4 * i + 1] < lo) lo = pend[4 * i + 1]; if (cur[4 * i + 1] < lo) lo = cur[4 * i + 1]; }
+            CUgraphExec g = prefill_pair_graph(e, e->cu.fa && lo >= faw_pos());
             CK(cuMemcpyHtoDAsync(e->p2.state, cur, 16 * B, e->cu.st));
             CK(cuGraphLaunch(g, e->cu.st));
             npend = 0; m = 0;
@@ -782,6 +795,7 @@ int engine_ctx(Engine *e, int ctx) {
     for (int m = 0; m < 2; m++) for (int i = 0; i < QE_NGRAPH; i++) if (e->lstep[m][i]) { CK(cuGraphExecDestroy(e->lstep[m][i])); e->lstep[m][i] = 0; }
         for (int i = 0; i < 10; i++) if (e->pre[i]) { CK(cuGraphExecDestroy(e->pre[i])); e->pre[i] = 0; }
         if (e->p2.g) { CK(cuGraphExecDestroy(e->p2.g)); e->p2.g = 0; }
+        if (e->p2.gw) { CK(cuGraphExecDestroy(e->p2.gw)); e->p2.gw = 0; }
         if (e->cu.asc) { CK(cuMemFree(e->cu.asc)); e->cu.asc = 0; }
         if (e->p2.asc) { CK(cuMemFree(e->p2.asc)); e->p2.asc = 0; }
     } else {

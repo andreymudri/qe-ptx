@@ -8,8 +8,8 @@ Date: 2026-12-17. Raw data: `results/*.json`.
 
 1000× over Ollama is **not physically reachable on this GPU for any throughput or energy metric**.
 `proofs/Roofline.lean` proves this from constants measured on this machine (table below). The only
-metric that reaches 1000× is binary size: `qe` is 560,040 B (kernels and an n-gram draft table embedded LZMA-compressed), against
-703,507,162 B for Ollama's binary and libraries (1,256×). The engine beats Ollama single-stream by 1.56× (1.24× at
+metric that reaches 1000× is binary size: `qe` is 572,336 B (kernels and an n-gram draft table embedded LZMA-compressed), against
+703,507,162 B for Ollama's binary and libraries (1,229×). The engine beats Ollama single-stream by 1.56× (1.24× at
 one pass per token, without its exact speculative decoding),
 batched by 2.96× (best vs best; 2.66× without prompt-prefix sharing), starts 8.2× faster (0.53 s spawn → first token), uses less VRAM
 (4,604 vs 4,744 MiB) and 4.6× less host memory single-stream (223 MB vs 1.02 GB RSS), reaching 82% of the one-pass-per-token bandwidth ceiling single-stream. Batched output is token-identical
@@ -30,7 +30,7 @@ Ceilings are the Lean theorems in `proofs/Roofline.lean`. "Needed" is 1000 × Ol
 | Start → first token (spawn, warm page cache) | 4.358 s | **0.536 s** | 8.1× faster | ≥ 46.6 ms | 94× | **No** (needs 4.4 ms) | `startup_floor`, `startup_not_1000x` |
 | VRAM (per process) | 4,744 MiB (ctx 512/slot) | **4,604 MiB** (ctx sized per request) | 0.97× | 1000× less forces ≤ 3.44 tok/s | n/a | **No** at ≥ 1/10 of Ollama's speed | `vram_1000x_ceiling`, `vram_not_1000x` |
 | Host RSS | 1.02 GB | **223 MB** single-stream (the upload staging buffers are unmapped after load, 248 → 232 MB; tokenizer pieces in one blob and its hash tables at ~0.58 load, 232 → 223 MB; a bare CUDA context alone is 193 MB; token_embd rows read from the file per position; also batches ≤ 8: 589 → 249 MB at B = 4, 602 → 272 MB at B = 8; larger batches keep the 350 MB table pinned: 596–608 MB) | 4.6× smaller | no proof (mostly the CUDA driver context) | n/a | not decided | n/a |
-| Binary + libraries | 703.5 MB | **560.0 KB** | **1,256× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
+| Binary + libraries | 703.5 MB | **572.3 KB** | **1,229× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
 
 Batched sweep (aggregate tok/s and tok/J, same 3 prompts cycled, 256 tokens each; run-to-run spread ~1.5%; N = 1 is
 the single-stream path with speculative decoding, prompt 0 only, prefill included):
@@ -641,7 +641,22 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   fails at 0.29). Capped at 128 registers (16 B of spills, 132 before), 9,342 tokens with `--kv8`: prefill
   22.0 → 9.4 → 8.9 s, decode 52.4 → 82.2 → 82.4 tok/s. A 30,288-token needle-in-a-haystack prompt (numbered 4-digit lines, `build/long32k.txt`
   from a seeded generator; ctx 32,400, the most that fits beside the weights): prefill 197.6 → 56.1 s (153 → 540
-  tok/s), decode 17.3 → 42.4 tok/s, needle found. A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
+  tok/s), decode 17.3 → 42.4 tok/s, needle found.
+  `attn_fa` splits a chunk's 64 positions over its 8 warps, so the softmax max and sums cross warps through shared
+  memory, with 3 barriers per chunk: 8.0 TFLOP/s (one 32-row prefill step at position 15,000: 979 µs per layer)
+  against the 25 TFLOP/s this card's f32-accumulating mma reaches (a microbenchmark: 1 to 8 independent chains per
+  warp, 4 or more warps per SM). Sharing each K/V chunk over 4 row quads per CTA (K/V read once, still cross-warp
+  reductions) and prefetching the next chunk's K/V changed nothing (956 / 942 µs): the barriers' phases leave the
+  tensor pipe idle, not the loads. `attn_fa_w` gives each warp one row quad and all 64 positions (FA2's layout): S is
+  8 tiles of the same k-chain, the max is exact in any order, each 8-position sum uses `attn_fa`'s shuffles and the 8
+  sums are added in position order, and P feeds PV from registers (the m16n8 C layout is the k8 A layout), so every
+  row is bit-identical to `attn_fa` (test_kernels memcmp of f32 and q8 outputs: 2 and 3 slots, 40 rows in two
+  blocks, int8 cache; a skipped chunk, an fma split into mul + add, or a wrong int8 scale block each fail it, and
+  the skipped chunk fails `test_prefill` under `QE_FAW_POS=0`). 979 → 614 µs at position 15,000 (12.8 TFLOP/s), but
+  its CTA covers 32 rows × 2,048 positions, so short prefixes leave SMs idle (146 → 289 µs at 2,000): prefill pairs
+  use it once every row is past `QE_FAW_POS` = 2,048 (512–2,048 measured alike). 15,346 tokens: prefill 16.3 → 13.3 s
+  (Ollama 14.6 s); 9,342: 8.2 → 7.3 s, `--kv8` 9.0 → 7.4 s; 6,565: 5.34 → 4.93 s; the 30,288-token `--kv8` prompt
+  56.0 → 35.0 s (864 tok/s); ids identical in each pair. A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
   decodes at 36.8 tok/s; at 6,720 tokens decode goes 58.3 → 67.1 tok/s with the 1-head row-sharing kernel for
   speculative steps, ids identical. `engine_ctx` checks free VRAM first and prints the largest ctx that fits
   (and the `--kv8` hint). The default KV cache is f16 (like

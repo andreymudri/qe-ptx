@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""Emit attn_fa and attn_fa_comb between the FA markers at the end of src/kernels.ptx: tensor-core attention for long
-contexts (f16 KV cache, 4 query heads per kv head, head_dim 128), used past ctx 8,176 with QE_FA=1.
+"""Emit attn_fa, attn_fa_w (and their int8-cache _kv8 variants) and attn_fa_comb between the FA markers at the end of
+src/kernels.ptx: tensor-core attention (4 query heads per kv head, head_dim 128), the default (QE_FA=0: fp32 kernels).
+attn_fa_w (docstring of faw below) gives every row attn_fa's bits with one row quad per warp; prefill pairs past
+position QE_FAW_POS use it (15,346-token prompt: prefill 16.3 -> 13.3 s).
 
 attn_fa: CTA (group x of G 64-position chunks, row quad y, kv head) computes, for 4 rows x the 4 query heads of the kv
 head (M = 16 = the m16n8k8 tile: m = 4 i + hh for row 4y + i, head 4 kvh + hh), the partial attention over positions
@@ -236,6 +238,217 @@ def fa(KV8=False):
     return L
 
 
+KS = 320    # K shared row stride (bytes): conflict-free 16-byte fragment loads
+
+
+def faw(KV8=False):
+    """attn_fa_w: attn_fa with one row quad per warp (32 rows per CTA, 8 warps): each warp computes S over all 64
+    positions of a chunk, so the softmax reductions stay in the warp, and the CTA only syncs around its shared K/V
+    chunk (staged from registers prefetched during the previous chunk). Each row is bit-identical to attn_fa: the same
+    S k-chain per element, the max (exact in any order), each 8-position sum with attn_fa's in-warp shuffles and the 8
+    sums added in position order, P rounded alike and fed from the S registers (the m16n8 C layout is the k8 A layout),
+    and every O element's PV k-steps in position order."""
+    nm = f"attn_fa_w{'_kv8' if KV8 else ''}"
+    L = []
+    e = L.extend
+    R = 32
+    e([f".visible .entry {nm}(",
+       "\t.param .u64 p_q, .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_state, .param .u64 p_part,",
+       "\t.param .u32 p_nkv, .param .f32 p_scale, .param .u32 p_ctx, .param .u32 p_rows, .param .u32 p_nch)",
+       "{",
+       "\t.reg .pred %p<40>, %pw, %prun;",
+       "\t.reg .b32 %r<100>, %qa<16>, %qb<16>, %kb<32>, %pk<4>, %pv<4>, %la<2>, %lb<4>, %nA, %nB;",
+       "\t.reg .b32 %xk<16>, %xv<16>;",
+       "\t.reg .f32 %f<64>, %s<32>, %o<64>, %fm<2>, %fs<2>;",
+       "\t.reg .b64 %rd<24>;",
+       "\t.reg .b16 %h<4>, %hs, %hk, %hv;", "\t.reg .b32 %kw<2>;",
+       f"\t.shared .align 16 .b8 fw_k[{C * KS}];",
+       f"\t.shared .align 16 .b8 fw_v[{C * VS}];",
+       f"\t.shared .align 4 .u32 fw_n[{R}];", f"\t.shared .align 4 .u32 fw_sl[{R}];", f"\t.shared .align 4 .u32 fw_ld[{R}];",
+       "\tld.param.u64 %rd1, [p_q];", "\tld.param.u64 %rd2, [p_kc];", "\tld.param.u64 %rd3, [p_vc];",
+       "\tld.param.u64 %rd4, [p_state];", "\tld.param.u64 %rd5, [p_part];",
+       "\tld.param.u32 %r1, [p_nkv];", "\tld.param.f32 %f40, [p_scale];", "\tld.param.u32 %r2, [p_ctx];",
+       "\tld.param.u32 %r3, [p_rows];", "\tld.param.u32 %r4, [p_nch];",
+       "\tmov.u32 %r5, %tid.x;", "\tshr.u32 %r6, %r5, 5;                    // warp = quad",
+       "\tand.b32 %r7, %r5, 31;", "\tshr.u32 %r8, %r7, 2;                    // g", "\tand.b32 %r9, %r7, 3;                    // q",
+       "\tmov.u32 %r10, %ctaid.x;                 // group", "\tmov.u32 %r11, %ctaid.y;                 // 32-row block",
+       "\tmov.u32 %r12, %ctaid.z;                 // kv head",
+       f"\tshl.b32 %r13, %r10, {(C * G).bit_length() - 1};                 // p0 of the group",
+       "\tshl.b32 %r14, %r1, 2;                   // n_head",
+       "\tmul.lo.u32 %r15, %r1, 136;              // position stride (bytes)" if KV8 else
+       "\tshl.b32 %r15, %r1, 8;                   // position stride (bytes) = nkv * 256",
+       "\tshl.b32 %r16, %r11, 5;                  // first row",
+       f"\tsetp.lt.u32 %p1, %r5, {R};", "\t@!%p1 bra FW_ROWS;",
+       "\tadd.u32 %r17, %r16, %r5;", "\tsetp.lt.u32 %p2, %r17, %r3;", "\tmov.u32 %r18, 0;", "\tmov.u32 %r19, 0;",
+       "\tmul.wide.u32 %rd6, %r17, 16;", "\tadd.u64 %rd6, %rd4, %rd6;",
+       "\t@%p2 ld.global.u32 %r18, [%rd6+4];", "\t@%p2 ld.global.u32 %r19, [%rd6+8];", "\t@%p2 add.u32 %r18, %r18, 1;",
+       "\tshl.b32 %r20, %r5, 2;", "\tmov.u32 %r21, fw_n;", "\tadd.u32 %r21, %r21, %r20;", "\tst.shared.u32 [%r21], %r18;",
+       "\tmov.u32 %r21, fw_sl;", "\tadd.u32 %r21, %r21, %r20;", "\tst.shared.u32 [%r21], %r19;",
+       "FW_ROWS:", "\tbar.sync 0;",
+       f"\tsetp.lt.u32 %p1, %r5, {R};", "\t@!%p1 bra FW_LEAD;",
+       "\tshl.b32 %r20, %r5, 2;", "\tmov.u32 %r21, fw_n;", "\tadd.u32 %r21, %r21, %r20;", "\tld.shared.u32 %r18, [%r21];",
+       "\tmov.u32 %r21, fw_sl;", "\tadd.u32 %r21, %r21, %r20;", "\tld.shared.u32 %r19, [%r21];",
+       "\tsetp.gt.u32 %p2, %r18, 0;", "\tmov.u32 %r30, 0;",
+       "FW_LL:", "\tsetp.ge.u32 %p4, %r30, %r5;", "\t@%p4 bra FW_LE;",
+       "\tshl.b32 %r31, %r30, 2;", "\tmov.u32 %r32, fw_n;", "\tadd.u32 %r32, %r32, %r31;", "\tld.shared.u32 %r33, [%r32];",
+       "\tmov.u32 %r32, fw_sl;", "\tadd.u32 %r32, %r32, %r31;", "\tld.shared.u32 %r34, [%r32];",
+       "\tsetp.gt.u32 %p5, %r33, 0;", "\tsetp.eq.u32 %p6, %r34, %r19;", "\tand.pred %p5, %p5, %p6;", "\t@%p5 mov.pred %p2, 0;",
+       "\tadd.u32 %r30, %r30, 1;", "\tbra.uni FW_LL;",
+       "FW_LE:", "\tselp.u32 %r35, 1, 0, %p2;", "\tmov.u32 %r21, fw_ld;", "\tadd.u32 %r21, %r21, %r20;", "\tst.shared.u32 [%r21], %r35;",
+       "FW_LEAD:", "\tbar.sync 0;",
+       "\tmov.u32 %r36, 0;", "\tmov.u32 %r37, fw_n;", "\tmov.u32 %r38, fw_sl;"] +
+      [f"\tld.shared.u32 %r39, [%r37+{4 * i}]; max.u32 %r36, %r36, %r39;" for i in range(R)] +
+      ["\tsetp.ge.u32 %p0, %r13, %r36;", "\t@%p0 bra FW_DONE;",
+       # this lane's rows: A = quad row g >> 2, B = + 2 (CTA rows 4w + ..); head 4 kvh + (g & 3)
+       "\tshr.u32 %r22, %r8, 2;", "\tshl.b32 %r23, %r6, 2;", "\tadd.u32 %r22, %r22, %r23;        // row A in the CTA",
+       "\tadd.u32 %r23, %r22, %r16;               // row A", "\tadd.u32 %r24, %r23, 2;                 // row B",
+       "\tand.b32 %r25, %r8, 3;", "\tshl.b32 %r26, %r12, 2;", "\tadd.u32 %r25, %r25, %r26;               // head",
+       "\tsetp.lt.u32 %p20, %r23, %r3;", "\tsetp.lt.u32 %p21, %r24, %r3;"])
+    for X, row, pv in (("qa", "%r23", "%p20"), ("qb", "%r24", "%p21")):
+        e([f"\tmad.lo.u32 %r27, {row}, %r14, %r25;", "\tshl.b32 %r27, %r27, 7;", "\tshl.b32 %r28, %r9, 3;", "\tadd.u32 %r27, %r27, %r28;",
+           "\tmul.wide.u32 %rd7, %r27, 4;", "\tadd.u64 %rd7, %rd1, %rd7;"])
+        for j in range(4):
+            e([*[f"\tmov.f32 %f{i}, 0f00000000;" for i in range(8)],
+               f"\t@{pv} ld.global.v4.f32 {{%f0, %f1, %f2, %f3}}, [%rd7+{128 * j}];",
+               f"\t@{pv} ld.global.v4.f32 {{%f4, %f5, %f6, %f7}}, [%rd7+{128 * j + 16}];"])
+            for t in range(4):
+                e([f"\tcvt.rn.f16.f32 %h0, %f{2 * t};", f"\tcvt.rn.f16.f32 %h1, %f{2 * t + 1};", f"\tmov.b32 %{X}{4 * j + t}, {{%h0, %h1}};"])
+    # shared addresses: K fragment loads (row 8w' + g, bytes 64j + 16q), V ldmatrix.trans (as attn_fa, + 32 dt), staging
+    e(["\tmov.u32 %r40, fw_k;", "\tmov.u32 %r41, fw_v;",
+       f"\tmad.lo.u32 %r42, %r8, {KS}, %r40;", "\tshl.b32 %r43, %r9, 4;", "\tadd.u32 %r42, %r42, %r43;   // K fragment address (tile 0)",
+       "\tand.b32 %r43, %r7, 7;", "\tshr.u32 %r44, %r7, 3;", "\tand.b32 %r44, %r44, 1;", "\tshr.u32 %r45, %r7, 4;",
+       "\tshl.b32 %r46, %r45, 3;", "\tadd.u32 %r46, %r46, %r43;", f"\tmad.lo.u32 %r47, %r46, {VS}, %r41;",
+       "\tshl.b32 %r46, %r44, 4;", "\tadd.u32 %r47, %r47, %r46;           // V ldmatrix address (dims tile pair 0)",
+       # staging: thread t: position t >> 2, dims 32 (t & 3) .. + 31
+       "\tshr.u32 %r50, %r5, 2;", "\tand.b32 %r51, %r5, 3;",
+       f"\tmad.lo.u32 %r52, %r50, {KS}, %r40;", "\tshl.b32 %r53, %r51, 6;", "\tadd.u32 %r52, %r52, %r53;   // K store address",
+       f"\tmad.lo.u32 %r54, %r50, {VS}, %r41;", "\tadd.u32 %r54, %r54, %r53;   // V store address",
+       f"\tshl.b32 %r55, %r51, {5 if KV8 else 6};      // global byte offset in the head's row",
+       *(["\tshl.b32 %r56, %r1, 7;", "\tshl.b32 %r57, %r12, 3;", "\tadd.u32 %r56, %r56, %r57;", "\tshl.b32 %r57, %r12, 7;", "\tsub.u32 %r56, %r56, %r57;",
+          "\tshl.b32 %r57, %r51, 1;", "\tadd.u32 %r56, %r56, %r57;   // scale offset, relative to the head's values"] if KV8 else []),
+       "\tsetp.eq.u32 %p9, %r9, 0;"])
+
+    def load(pr):   # raw K/V of position pr + (t >> 2) for this thread (zero past npass %r85)
+        out = ["\tadd.u32 %r72, %r50, " + pr + ";", "\tsetp.lt.u32 %p6, %r72, %r85;", "\tmul.wide.u32 %rd14, %r72, %r15;",
+               "\tcvt.u64.u32 %rd15, %r55;", "\tadd.u64 %rd14, %rd14, %rd15;", "\tadd.u64 %rd16, %rd12, %rd14;", "\tadd.u64 %rd17, %rd13, %rd14;"]
+        out += [f"\tmov.u32 %xk{i}, 0;" for i in range(16)] + [f"\tmov.u32 %xv{i}, 0;" for i in range(16)]
+        if KV8:
+            out += ["\tmov.b16 %hk, 0;", "\tmov.b16 %hv, 0;",
+                    "\t@%p6 ld.global.v4.u32 {%xk0, %xk1, %xk2, %xk3}, [%rd16];", "\t@%p6 ld.global.v4.u32 {%xk4, %xk5, %xk6, %xk7}, [%rd16+16];",
+                    "\t@%p6 ld.global.v4.u32 {%xv0, %xv1, %xv2, %xv3}, [%rd17];", "\t@%p6 ld.global.v4.u32 {%xv4, %xv5, %xv6, %xv7}, [%rd17+16];",
+                    "\tmul.wide.u32 %rd18, %r72, %r15;", "\tcvt.u64.u32 %rd15, %r56;", "\tadd.u64 %rd18, %rd18, %rd15;",
+                    "\tadd.u64 %rd19, %rd12, %rd18;", "\tadd.u64 %rd20, %rd13, %rd18;",
+                    "\t@%p6 ld.global.b16 %hk, [%rd19];", "\t@%p6 ld.global.b16 %hv, [%rd20];"]
+        else:
+            out += [f"\t@%p6 ld.global.v4.u32 {{%xk{4 * i}, %xk{4 * i + 1}, %xk{4 * i + 2}, %xk{4 * i + 3}}}, [%rd16+{16 * i}];" for i in range(4)]
+            out += [f"\t@%p6 ld.global.v4.u32 {{%xv{4 * i}, %xv{4 * i + 1}, %xv{4 * i + 2}, %xv{4 * i + 3}}}, [%rd17+{16 * i}];" for i in range(4)]
+        return out
+
+    def store():   # registers -> shared (int8: dequantised in place first)
+        out = []
+        if KV8:
+            for X, hh in (("xk", "%hk"), ("xv", "%hv")):
+                for b in (3, 2, 1, 0):   # 8 bytes (words 2b, 2b + 1) -> 4 f16 pairs (4b .. 4b + 3); high blocks first
+                    out += ["\tmov.b16 %hs, " + hh + ";", f"\tmov.b32 %kw0, %{X}{2 * b};", f"\tmov.b32 %kw1, %{X}{2 * b + 1};"]
+                    out += deq(("%kw0", "%kw1"), "%hs", [f"%{X}{4 * b + t}" for t in range(4)])
+        out += [f"\tst.shared.v4.u32 [%r52+{16 * i}], {{%xk{4 * i}, %xk{4 * i + 1}, %xk{4 * i + 2}, %xk{4 * i + 3}}};" for i in range(4)]
+        out += [f"\tst.shared.v4.u32 [%r54+{16 * i}], {{%xv{4 * i}, %xv{4 * i + 1}, %xv{4 * i + 2}, %xv{4 * i + 3}}};" for i in range(4)]
+        return out
+
+    # ---- passes over the CTA's distinct cache slots (lead row %r80)
+    e(["\tmov.u32 %r80, 0;", "FW_PASS:",
+       "\tshl.b32 %r81, %r80, 2;", "\tmov.u32 %r82, fw_ld;", "\tadd.u32 %r82, %r82, %r81;", "\tld.shared.u32 %r83, [%r82];",
+       "\tsetp.eq.u32 %p1, %r83, 0;", "\t@%p1 bra FW_NEXT;",
+       "\tadd.u32 %r82, %r81, %r38;", "\tld.shared.u32 %r84, [%r82];    // the pass's slot",
+       "\tmov.u32 %r85, 0;                        // npass", "\tmov.u32 %r86, 0;                        // this quad's max n"])
+    for i in range(R):
+        e([f"\tld.shared.u32 %r87, [%r37+{4 * i}];", f"\tld.shared.u32 %r88, [%r38+{4 * i}];",
+           "\tsetp.eq.u32 %p2, %r88, %r84;", "\tselp.b32 %r87, %r87, 0, %p2;", "\tmax.u32 %r85, %r85, %r87;",
+           f"\tsetp.eq.u32 %p3, %r6, {i // 4};", "\t@%p3 max.u32 %r86, %r86, %r87;"])
+    e(["\tshl.b32 %r87, %r22, 2;", "\tadd.u32 %r88, %r87, %r38;", "\tadd.u32 %r87, %r87, %r37;",
+       "\tld.shared.u32 %r89, [%r88];", "\tsetp.eq.u32 %p2, %r89, %r84;", "\tld.shared.u32 %nA, [%r87];", "\tselp.b32 %nA, %nA, 0, %p2;",
+       "\tld.shared.u32 %r89, [%r88+8];", "\tsetp.eq.u32 %p2, %r89, %r84;", "\tld.shared.u32 %nB, [%r87+8];", "\tselp.b32 %nB, %nB, 0, %p2;",
+       "\tsetp.gt.u32 %prun, %r85, %r13;", "\t@!%prun bra FW_NEXT;",
+       "\tmul.lo.u32 %r70, %r84, %r2;", "\tmul.wide.u32 %rd10, %r70, %r15;", f"\tmul.wide.u32 %rd11, %r12, {128 if KV8 else 256};", "\tadd.u64 %rd10, %rd10, %rd11;",
+       "\tadd.u64 %rd12, %rd2, %rd10;            // K base", "\tadd.u64 %rd13, %rd3, %rd10;            // V base",
+       f"\tmov.f32 %fm0, {NINF};", f"\tmov.f32 %fm1, {NINF};", "\tmov.f32 %fs0, 0f00000000;", "\tmov.f32 %fs1, 0f00000000;",
+       *[f"\tmov.f32 %o{i}, 0f00000000;" for i in range(64)],
+       "\tmov.u32 %r71, %r13;                     // p0 of the chunk"] + load("%r71") + ["FW_CH:",
+       "\tbar.sync 0;                              // the previous chunk's shared reads are done"] + store() + ["\tbar.sync 0;",
+       f"\tadd.u32 %r90, %r71, {C};", "\tsub.u32 %r77, %r90, %r13;", f"\tsetp.lt.u32 %p14, %r77, {C * G};", "\tsetp.lt.u32 %p15, %r90, %r85;",
+       "\tand.pred %p16, %p14, %p15;              // another chunk follows", "\t@%p16 bra FW_PF;", "\tbra.uni FW_PFE;", "FW_PF:"] + load("%r90") + ["FW_PFE:",
+       # warp skips the chunk when its rows end before it (warp-uniform)
+       "\tsetp.ge.u32 %pw, %r71, %r86;", "\t@%pw bra FW_SKIP;"])
+    # S tiles w (positions 8w .. 8w + 7): 16 k-steps each, tiles interleaved
+    e([f"\tmov.f32 %s{i}, 0f00000000;" for i in range(32)])
+    for j in range(4):
+        e([f"\tld.shared.v4.b32 {{%kb{4 * w}, %kb{4 * w + 1}, %kb{4 * w + 2}, %kb{4 * w + 3}}}, [%r42+{8 * w * KS + 64 * j}];" for w in range(8)])
+        for t in range(4):
+            for w in range(8):
+                s = ", ".join(f"%s{4 * w + i}" for i in range(4))
+                e([f"\t{MMA} {{{s}}}, {{%qa{4 * j + t}, %qb{4 * j + t}}}, {{%kb{4 * w + t}}}, {{{s}}};"])
+    # scale, mask (cols p0 + 8w + 2q, + 1), row maxima (A: s 4w, 4w+1; B: 4w+2, 4w+3), all in the warp
+    e(["\tshl.b32 %r74, %r9, 1;", "\tadd.u32 %r74, %r74, %r71;"])
+    for w in range(8):
+        e([f"\tadd.u32 %r75, %r74, {8 * w};", f"\tadd.u32 %r76, %r74, {8 * w + 1};"])
+        for i, (nn, col) in enumerate((("%nA", "%r75"), ("%nA", "%r76"), ("%nB", "%r75"), ("%nB", "%r76"))):
+            e([f"\tmul.f32 %s{4 * w + i}, %s{4 * w + i}, %f40;", f"\tsetp.lt.u32 %p8, {col}, {nn};", f"\tselp.f32 %s{4 * w + i}, %s{4 * w + i}, {NINF}, %p8;"])
+    e(["\tmax.f32 %f42, %s0, %s1;", "\tmax.f32 %f43, %s2, %s3;"] +
+      sum([[f"\tmax.f32 %f42, %f42, %s{4 * w}; max.f32 %f42, %f42, %s{4 * w + 1};",
+            f"\tmax.f32 %f43, %f43, %s{4 * w + 2}; max.f32 %f43, %f43, %s{4 * w + 3};"] for w in range(1, 8)], []))
+    for x in (0, 1):
+        for off in (1, 2):
+            e([f"\tshfl.sync.bfly.b32 %f41, %f{42 + x}, {off}, 31, -1;", f"\tmax.f32 %f{42 + x}, %f{42 + x}, %f41;"])
+    for x in (0, 1):
+        e([f"\tmax.f32 %f50, %f{42 + x}, %fm{x};", f"\tsetp.eq.f32 %p10, %f50, {NINF};", f"\tselp.f32 %f{44 + x}, 0f00000000, %f50, %p10;",
+           f"\tsub.f32 %f{46 + x}, %fm{x}, %f{44 + x};", f"\tmul.f32 %f{46 + x}, %f{46 + x}, {L2E};", f"\tex2.approx.ftz.f32 %f{46 + x}, %f{46 + x};  // alpha",
+           f"\tmov.f32 %fm{x}, %f50;"])
+    # P (rounded to f16; A fragments of k-step w: {A cols 2q, 2q+1}, {B ...}); tile sums with attn_fa's shuffles, in order
+    e(["\tmov.f32 %f48, 0f00000000;", "\tmov.f32 %f49, 0f00000000;"])
+    for w in range(8):
+        for i in range(4):
+            x = i // 2
+            e([f"\tsub.f32 %s{4 * w + i}, %s{4 * w + i}, %f{44 + x};", f"\tmul.f32 %s{4 * w + i}, %s{4 * w + i}, {L2E};",
+               f"\tex2.approx.ftz.f32 %s{4 * w + i}, %s{4 * w + i};",
+               f"\tcvt.rn.f16.f32 %h{i}, %s{4 * w + i};", f"\tcvt.f32.f16 %s{4 * w + i}, %h{i};"])
+        e([f"\tadd.f32 %f42, %s{4 * w}, %s{4 * w + 1};", f"\tadd.f32 %f43, %s{4 * w + 2}, %s{4 * w + 3};",
+           f"\tmov.b32 %kb{2 * w}, {{%h0, %h1}};", f"\tmov.b32 %kb{2 * w + 1}, {{%h2, %h3}};"])
+        for x in (0, 1):
+            for off in (1, 2):
+                e([f"\tshfl.sync.bfly.b32 %f41, %f{42 + x}, {off}, 31, -1;", f"\tadd.f32 %f{42 + x}, %f{42 + x}, %f41;"])
+        if w == 0:
+            e(["\tmov.f32 %f48, %f42;", "\tmov.f32 %f49, %f43;"])
+        else:
+            e(["\tadd.f32 %f48, %f48, %f42;", "\tadd.f32 %f49, %f49, %f43;"])
+    e(["\tfma.rn.f32 %fs0, %fs0, %f46, %f48;", "\tfma.rn.f32 %fs1, %fs1, %f47, %f49;"])
+    # O = alpha O + P V: dims tiles d (8 dims), k-steps in position order
+    e([f"\tmul.f32 %o{i}, %o{i}, %f{46 + (i // 2) % 2};" for i in range(64)])
+    for k0 in range(0, C, 16):
+        kk = k0 // 8
+        for dt in range(8):
+            o0 = ", ".join(f"%o{8 * dt + i}" for i in range(4)); o1 = ", ".join(f"%o{8 * dt + 4 + i}" for i in range(4))
+            e([f"\tldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {{%lb0, %lb1, %lb2, %lb3}}, [%r47+{k0 * VS + 32 * dt}];",
+               f"\t{MMA} {{{o0}}}, {{%kb{2 * kk}, %kb{2 * kk + 1}}}, {{%lb0}}, {{{o0}}};",
+               f"\t{MMA} {{{o1}}}, {{%kb{2 * kk}, %kb{2 * kk + 1}}}, {{%lb1}}, {{{o1}}};",
+               f"\t{MMA} {{{o0}}}, {{%kb{2 * kk + 2}, %kb{2 * kk + 3}}}, {{%lb2}}, {{{o0}}};",
+               f"\t{MMA} {{{o1}}}, {{%kb{2 * kk + 2}, %kb{2 * kk + 3}}}, {{%lb3}}, {{{o1}}};"])
+    e(["FW_SKIP:", "\tmov.u32 %r71, %r90;", "\t@%p16 bra FW_CH;"])
+    # partials of rows A, B: O cols 8d + 2q (tile d = 2 dt + h: o 8dt + 4h ..), reference and sum (lanes q = 0)
+    e(["\tsetp.gt.u32 %p11, %nA, %r13;", "\tsetp.gt.u32 %p12, %nB, %r13;",
+       "\tmad.lo.u32 %r60, %r23, %r14, %r25;", "\tmad.lo.u32 %r60, %r60, %r4, %r10;", f"\tmul.wide.u32 %rd8, %r60, {REC};", "\tadd.u64 %rd8, %rd5, %rd8;",
+       "\tmad.lo.u32 %r60, %r24, %r14, %r25;", "\tmad.lo.u32 %r60, %r60, %r4, %r10;", f"\tmul.wide.u32 %rd9, %r60, {REC};", "\tadd.u64 %rd9, %rd5, %rd9;",
+       "\tshl.b32 %r61, %r9, 3;", "\tcvt.u64.u32 %rd18, %r61;", "\tadd.u64 %rd19, %rd8, %rd18;", "\tadd.u64 %rd20, %rd9, %rd18;"])
+    for d in range(16):
+        b = 8 * (d // 2) + 4 * (d % 2)
+        e([f"\t@%p11 st.global.v2.f32 [%rd19+{32 * d}], {{%o{b}, %o{b + 1}}};", f"\t@%p12 st.global.v2.f32 [%rd20+{32 * d}], {{%o{b + 2}, %o{b + 3}}};"])
+    e(["\tand.pred %p11, %p11, %p9;", "\tand.pred %p12, %p12, %p9;"])
+    for x, (pp, rd) in enumerate((("%p11", "%rd8"), ("%p12", "%rd9"))):
+        e([f"\tsetp.eq.f32 %p10, %fm{x}, {NINF};", f"\tselp.f32 %f44, 0f00000000, %fm{x}, %p10;", f"\t@{pp} st.global.v2.f32 [{rd}+512], {{%f44, %fs{x}}};"])
+    e(["FW_NEXT:", "\tadd.u32 %r80, %r80, 1;", f"\tsetp.lt.u32 %p1, %r80, {R};", "\t@%p1 bra FW_PASS;",
+       "FW_DONE:", "\tret;", "}", ""])
+    return L
+
+
 def comb():
     L = []
     e = L.extend
@@ -281,4 +494,4 @@ def comb():
 src = open(P).read()
 if BEGIN in src:
     src = src[:src.index(BEGIN)] + src[src.index(END) + len(END):]
-open(P, "w").write(src + BEGIN + "\n".join(fa() + fa(True) + comb()) + END)
+open(P, "w").write(src + BEGIN + "\n".join(fa() + fa(True) + faw() + faw(True) + comb()) + END)
