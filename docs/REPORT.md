@@ -358,6 +358,11 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   don't help: RG = 1 (64 rows, 192 CTAs) is 25–28% slower on every Q4_K shape (ffn_up 116 → 147 µs, attn_q 50 → 59 µs),
   because each activation fragment read from shared memory then feeds one 8-row group instead of two. Bigger CTAs don't fit:
   RG = 3 needs 128 registers with 408 B of spills, and 4096 rows don't divide by 192.
+  Folding the split-K reduction into the GEMM (the last CTA of each row tile, found with an atomic counter after a
+  `membar.gl`, sums the slices in order, as the ordered matvecs do) removes the separate `splitk_reduce` launches
+  (3.3% of GPU samples) and stays bit-identical (`test_gemm`), but the model is slower: B = 8 517.6 → 513.1,
+  B = 16 805.0 → 800.3, B = 32 1181.1 → 1154.6 tok/s (5 interleaved runs each). The reduction then runs in one CTA per
+  tile at the kernel's tail, where the separate launch spreads it over every SM. Not used.
 - Independent GEMMs run side by side: at B = 8..64 the k and v GEMMs go on two side branches of the step beside q's
   (each split-K in its own workspace slice), and up's beside gate's. The q GEMM's last wave and the tails of gate/up
   otherwise leave SMs idle. Same kernels and inputs, so the same bits (`build/idcmp`-style id comparison over
