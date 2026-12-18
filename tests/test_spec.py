@@ -21,6 +21,14 @@ for i, p in enumerate(PROMPTS):
         ok = a == b and len(a) > 100
         fails += not ok
         print(f"prompt {i} {'ids' if bench else 'text'}: {'ok' if ok else 'FAIL'}")
+for i, p in enumerate(PROMPTS[:3]):   # QE_R2POS=0: every 2-8 row step uses the long-context graphs (two rows per CTA)
+    os.environ["QE_R2POS"] = "0"
+    a = next(l for l in qe(p, 200, False, True).splitlines() if l.startswith("ids:"))
+    del os.environ["QE_R2POS"]
+    b = next(l for l in qe(p, 200, True, True).splitlines() if l.startswith("ids:"))
+    ok = a == b and len(a) > 100
+    fails += not ok
+    print(f"prompt {i} ids, long-context steps: {'ok' if ok else 'FAIL'}")
 for n in (1, 2):   # no speculative step at n = 1; one at n = 2
     a, b = (next(l for l in qe(PROMPTS[0], n, ns, True).splitlines() if l.startswith("ids:")) for ns in (False, True))
     ok = a == b and len(a.split()) == n + 1

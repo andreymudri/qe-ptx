@@ -79,6 +79,29 @@ ordered chains, went from 36 to 40 µs; and 4 heads per CTA at 63 registers meas
 32 or 8 active CTAs take the same time, and 16 positions per pass, other cache operators, or dropping the f16
 conversions changed it by ≤ 3%. Two heads per CTA for B = 1 decode at 3,490 tokens was slower too (68.3 → 67.9 tok/s).
 
+Speculative steps at long context (2026-12-18): a verification step is 2–8 rows of one sequence at consecutive
+positions, and each row's CTA loaded the same K/V. Past position 512 (`R2_POS`), single-stream steps of 2–8 rows run
+a second set of graphs (`lstep`, captured on first use) whose attention is the prefill kernel `attn_prefill_r2w2`:
+two rows × two heads per CTA, sharing every K/V load. These steps run without the tree leaf. The tree's kernels alone
+cost 1.6% there, its leaf rows another 1%, and r2 + tree came out 88.6 vs 91.2 tok/s. The ids are bit-identical
+(`test_spec` forces these graphs with `QE_R2POS=0` against `QE_NOSPEC`; keeping leaves in them changes the ids).
+
+| prompt | before | after |
+|---|---|---|
+| ~300 tokens* | 137.9 tok/s | 139.3 |
+| ~700 tokens* | 109.3 | 110.8 |
+| ~1,200 tokens* | 97.8 | 105.3 (+7.7%) |
+| ~2,270 tokens | 80.7 | 90.7 (+12.3%) |
+
+\* measured with `QE_R2POS=0`.
+
+Short contexts lose, and the bench prompts never reach position 512. Always on, the mean dropped 99.51 → 98.32 with
+the threshold at 128 and → 99.24 at 256. The 512-thread CTA is slower than `attn_decode`'s while attention is small.
+Not kept:
+- a leaf variant of the r2 kernel (scratch-row index picked by `selp`, 40 B of spill) at 88.6 tok/s;
+- a one-head (256-thread) leaf variant at 85.1;
+- generalized row/head/position shapes: see Known limitations.
+
 Prefill pairs: after the upload, two full 32-row chunks run in one graph on parallel branches. The second chunk has its
 own residual stream, state, scratch, split-K workspace and side streams, and its layer-l attention waits on an event
 recorded after the first chunk's layer-l K/V write; nothing else is shared, so each row's arithmetic is the one-chunk

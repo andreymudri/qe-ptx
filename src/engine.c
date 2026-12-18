@@ -371,6 +371,7 @@ static void hfed_off(Engine *e) {
     CK(cuStreamSynchronize(e->cu.st)); CK(cuMemFree(e->embd)); CK(cuMemFreeHost(e->estage)); e->estage = NULL;
     CK(cuMemHostGetDevicePointer(&e->embd, e->embd_host, 0));
     for (int i = 0; i < QE_NGRAPH; i++) if (e->step[i]) { CK(cuGraphExecDestroy(e->step[i])); e->step[i] = 0; }
+    for (int i = 0; i < QE_NGRAPH; i++) if (e->lstep[i]) { CK(cuGraphExecDestroy(e->lstep[i])); e->lstep[i] = 0; }
     for (int i = 0; i < 10; i++) if (e->pre[i]) { CK(cuGraphExecDestroy(e->pre[i])); e->pre[i] = 0; }
     close(e->efd); e->hfed = 0;
 }
@@ -451,7 +452,9 @@ static void enqueue_layer(Engine *e, int B, CUdeviceptr state, int head, int l, 
     // prefill (no head): two heads of a kv group per CTA share K/V reads (bit-identical; 3,400-token prefill -15%).
     // Decode keeps one head per CTA: the 512-thread CTA's 40 KB of shared memory leaves fewer warps per SM (B = 32 -1%).
     cu->attn_w2 = !head && !getenv("QE_NOW2");
-    cu->attn_r2 = !head && !getenv("QE_NOR2");   // prefill: two rows per CTA share K/V loads (tools/gen_attnr.py)
+    // prefill, and single-stream steps of 2-8 rows past R2_POS (lstep graphs): two rows per CTA share K/V loads
+    // (tools/gen_attnr.py)
+    cu->attn_r2 = (!head || e->r2dec) && !getenv("QE_NOR2");
     if (!getenv("QE_NOFUSE")) {   // attention writes its output as q8 itself
         k_attn(cu, B, ctx, e->q, e->kc[l], e->vc[l], state, e->att, c->n_head, c->n_kv, 1.0f / sqrtf((float)HD), &e->hq);
         prof(e, "attn_q8");
@@ -709,6 +712,26 @@ static CUgraphExec graph_for(Engine *e, int B) {
     }
     return e->step[i];
 }
+// Single-stream speculative steps past R2_POS: the rows (one sequence, consecutive positions) attend with
+// attn_prefill_r2w2, two rows per CTA sharing every K/V load, and without the tree leaf (its kernels and its pass of
+// its own cost more than it gains there). Bit-identical to the step graphs. Ctx 2,300: 81 -> 91 tok/s; short
+// contexts lose ~1%, the 512-thread CTAs being slower than attn_decode's while attention is small.
+#define R2_POS 512
+static CUgraphExec lgraph_for(Engine *e, int B) {
+    int i = 0; while (i < QE_NGRAPH && GRAPH_B[i] != B) i++;
+    if (B == 1) return graph_for(e, 1);
+    if (!e->lstep[i]) {
+        int leaf = e->cu.leaf; e->cu.leaf = 0; e->r2dec = 1;
+        CUgraph graph;
+        CK(cuStreamBeginCapture(e->cu.st, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
+        enqueue_step(e, B);
+        CK(cuStreamEndCapture(e->cu.st, &graph));
+        CK(cuGraphInstantiate(&e->lstep[i], graph, 0));
+        CK(cuGraphDestroy(graph));
+        e->cu.leaf = leaf; e->r2dec = 0;
+    }
+    return e->lstep[i];
+}
 
 // KV cache, RoPE table, prompt and history buffers for ctx positions per sequence. Sized per request by the CLI
 // (prompt + tokens to generate), so a short chat does not reserve 4096 slots of KV. Re-sizing drops the graphs.
@@ -725,6 +748,7 @@ int engine_ctx(Engine *e, int ctx) {
         for (int l = 0; l < c->n_layer; l++) { CK(cuMemFree(e->kc[l])); CK(cuMemFree(e->vc[l])); }
         CK(cuMemFree(e->rope)); CK(cuMemFree(e->prompt)); CK(cuMemFree(e->hist));
         for (int i = 0; i < QE_NGRAPH; i++) if (e->step[i]) { CK(cuGraphExecDestroy(e->step[i])); e->step[i] = 0; }
+    for (int i = 0; i < QE_NGRAPH; i++) if (e->lstep[i]) { CK(cuGraphExecDestroy(e->lstep[i])); e->lstep[i] = 0; }
         for (int i = 0; i < 10; i++) if (e->pre[i]) { CK(cuGraphExecDestroy(e->pre[i])); e->pre[i] = 0; }
     } else {
         e->kc = calloc(c->n_layer, sizeof(CUdeviceptr)); e->vc = calloc(c->n_layer, sizeof(CUdeviceptr));
@@ -897,6 +921,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
         int lmax = getenv("QE_NOLONG") ? SPEC_ROWS - 1 : SPEC_LONG - 1;   // 8-row steps: long in-text matches
         // tree speculation: one leaf row checks an alternative first draft token (f16 KV: scratch row bmax * ctx)
         int tree = e->cu.leaf, srow = e->bmax * e->ctx;
+        int r2pos = e->bmax == 1 && !e->cu.kv8 && !getenv("QE_NOR2") ? (getenv("QE_R2POS") ? atoi(getenv("QE_R2POS")) : R2_POS) : 1 << 30;
         memcpy(h, prompt, sizeof(int) * np);
         CK(cuStreamSynchronize(cu->st));
         cu_d2h(&h[np], e->hist + 4 * np, 4); out[0] = h[np];
@@ -907,7 +932,8 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
             int P = np + n - 1, nd = spec_draft(h, np + n, d, lmax);   // h[np + n - 1] = out[n - 1] is at position P
             ng_steps += ng_last; fb_steps += sp_fb; int fb = sp_fb;
             if (P + 1 + nd >= e->ctx) nd = e->ctx - P - 2 > 0 ? e->ctx - P - 2 : 0;
-            int alt = tree && nd >= 1 && nd + 2 <= SPEC_LONG ? spec_alt(h, np + n, d[0]) : -1;
+            int lng = P >= r2pos;   // lstep graphs: no leaf
+            int alt = tree && !lng && nd >= 1 && nd + 2 <= SPEC_LONG ? spec_alt(h, np + n, d[0]) : -1;
             // with a leaf, a 4-row step holds 2 drafts: 3 drafts drop their last (no 8-row step), and a table chain
             // of 2 keeps its second (build/sim16.py: held-out 1.402 -> 1.417 tokens per step-cost, every bench prompt up)
             if (alt >= 0 && nd == 3) nd = 2;
@@ -926,7 +952,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
             t_host += now() - tq0; t_steps++;
             l_steps += R == SPEC_LONG;
             CK(cuMemcpyHtoDAsync(e->state, st4, 16 * (size_t)R, cu->st));
-            CK(cuGraphLaunch(graph_for(e, R), cu->st));
+            CK(cuGraphLaunch(lng ? lgraph_for(e, R) : graph_for(e, R), cu->st));
             for (int i = 0; i <= nd; i++)   // argmax_step: row i's next token at hist[i * ctx + P + i + 1]
                 CK(cuMemcpyDtoHAsync(&a[i], e->hist + 4 * ((size_t)i * e->ctx + P + i + 1), 4, cu->st));
             if (alt >= 0) CK(cuMemcpyDtoHAsync(&al, e->hist + 4 * ((size_t)lr * e->ctx + P + 2), 4, cu->st));
