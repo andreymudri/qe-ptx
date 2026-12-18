@@ -47,7 +47,8 @@ with file open, tokenizer and the 350 MB token_embd read into host memory (pinne
 weight upload 0.37 s (4.32 GB at 11.8 GB/s, PCIe measured 13.14 GB/s; 2 pread workers, 3 or 4 are slower),
 graph capture < 1 ms, prefill of the prompt in chunks of up to 32 positions through the GEMM (840 tok/s on a
 39-token prompt; bit-identical to one step per token). Floor: context 0.12 s +
-4.32 GB / 13.14 GB/s = 0.45 s. With a cold page cache (model evicted with `posix_fadvise(DONTNEED)`) load
+4.32 GB / 13.14 GB/s = 0.45 s. The context cost is the driver's: cuCtxCreate, the primary context, the
+spin and blocking-sync flags, and persistence mode on (`nvidia-smi -pm 1`) all measured 0.083–0.108 s. With a cold page cache (model evicted with `posix_fadvise(DONTNEED)`) load
 is 1.66 s against a disk floor of 1.40 s (5.02 GB at 3.6 GB/s through LUKS).
 
 ## Energy: clocks and power limits (`bench/power_sweep.sh`, `results/power.json`)
