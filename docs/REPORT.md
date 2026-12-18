@@ -486,7 +486,12 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   step-cost), bench ids unchanged. Entropy-coding the weights for the upload (the warm start is PCIe-bound, 4.67 GB
   at 12.8 GB/s): Q4_K nibbles carry 3.86 of 4 bits, Q6_K quants 5.81 of 6 (output) to 5.02 (some ffn_down), so an
   order-0 coder saves ≤ ~5% of the bytes, ≤ ~20 ms of the 0.53 s, for a > 13 GB/s GPU decoder and a derived copy of
-  the model on disk: not done.
+  the model on disk: not done. Decode attention occupancy: `attn_decode` declares its scores as a static 16 KB array (ctx ≤ 4096),
+  which with 80 registers holds it at 3 CTAs per SM, so the earlier `.maxnreg 64` test could not reach a 4th CTA.
+  Scores in dynamic shared memory sized for ctx plus `.maxnreg 64` (20 B of spills) gave 4 CTAs: B = 32 attention
+  44.3 → 41.5 µs per layer at short context and 133.5 → 125 µs at position 200, but end to end B = 32 went 1203.9 →
+  1195.3 tok/s (4 interleaved runs; dynamic shared memory alone 1194.8), and with the kernel's preferred carveout at
+  100% shared memory (as the GEMMs need) 1200.1 vs 1199.7: no gain, not used.
 - Self-speculation by early exit (no second model; none smaller is on this machine) was ruled out by measurement
   (2026-12-18, a temporary hook running the first L layers + final norm + head before each full step at the same
   position, teacher-forced, `QE_NOSPEC`). Agreement with the full model's greedy token: L = 20 2/18, 30 25/71,
