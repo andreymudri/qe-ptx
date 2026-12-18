@@ -48,7 +48,14 @@ weight upload 0.37 s (4.32 GB at 11.8 GB/s, PCIe measured 13.14 GB/s; 2 pread wo
 graph capture < 1 ms, prefill of the prompt in chunks of up to 32 positions through the GEMM (840 tok/s on a
 39-token prompt; bit-identical to one step per token). Floor: context 0.12 s +
 4.32 GB / 13.14 GB/s = 0.45 s. The context cost is the driver's: cuCtxCreate, the primary context, the
-spin and blocking-sync flags, and persistence mode on (`nvidia-smi -pm 1`) all measured 0.083–0.108 s. With a cold page cache (model evicted with `posix_fadvise(DONTNEED)`) load
+spin and blocking-sync flags, and persistence mode on (`nvidia-smi -pm 1`) all measured 0.083–0.108 s.
+Resident mode (opt-in) avoids the upload. `qe --serve` loads once, keeps the weights and a raw token_embd copy
+(4860 MiB) and exports them through CUDA IPC. `qe --attach` maps them in 0.3 ms instead of uploading 4.3 GB. Load
+drops from 0.50–0.58 s to 0.09 s. Spawn to exit with one generated token goes from 0.647 s to 0.176 s (median of
+5). The client uses 148 MiB of VRAM and 198 MiB of RSS. The output is identical (`tests/test_resident.py`:
+single-stream and `--batch 8` ids against a normal load, fallback to a normal load without a server, handle
+removed on SIGTERM). This is the analogue of Ollama keeping a model loaded. The table's startup row stays the cold
+process start, which has to move the weights over PCIe. With a cold page cache (model evicted with `posix_fadvise(DONTNEED)`) load
 is 1.66 s against a disk floor of 1.40 s (5.02 GB at 3.6 GB/s through LUKS).
 
 ## Energy: clocks and power limits (`bench/power_sweep.sh`, `results/power.json`)

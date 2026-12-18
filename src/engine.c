@@ -8,12 +8,65 @@
 #include <unistd.h>
 #include <time.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <signal.h>
+#include <stdint.h>
 
 // The PTX kernels, assembled by ptxas at build time (build/*.cubin), are embedded in the binary.
 __asm__(".section .rodata\n.balign 8\n.global qe_ptx\nqe_ptx:\n.incbin \"build/kernels.cubin\"\n.byte 0\n"
         ".balign 8\n.global qe_ptx_mma\nqe_ptx_mma:\n.incbin \"build/kernels_mma.cubin\"\n.byte 0\n"
-        ".balign 8\n.global qe_ptx_mv\nqe_ptx_mv:\n.incbin \"build/kernels_mv.cubin\"\n.byte 0\n.previous\n");
-extern const char qe_ptx[], qe_ptx_mma[], qe_ptx_mv[];
+        ".balign 8\n.global qe_ptx_mv\nqe_ptx_mv:\n.incbin \"build/kernels_mv.cubin\"\n.global qe_ptx_end\nqe_ptx_end:\n.byte 0\n.previous\n");
+extern const char qe_ptx[], qe_ptx_mma[], qe_ptx_mv[], qe_ptx_end[];
+
+// ---------------- resident weights (qe --serve / --attach) ----------------
+// A server process loads the weights once and exports the device arena (CUDA IPC); a client maps it instead of
+// uploading 4.3 GB. The handle file says which model file (size, mtime, inode) and which build (hash of the
+// embedded kernels, which fix the weight layout) the arena holds; any mismatch falls back to a normal load.
+// The arena also holds a raw copy of token_embd (the normal load keeps it in pinned host memory).
+int qe_resident;
+#define RES_MAGIC 0x3152455349444e54ULL
+typedef struct { uint64_t magic, build, fsize, fmtime, fino, arena, embd_off; int64_t pid; CUipcMemHandle h; } ResHdr;
+static void res_path(char *p, size_t n) { const char *d = getenv("XDG_RUNTIME_DIR"); snprintf(p, n, "%s/qe-resident", d && *d ? d : "/tmp"); }
+static uint64_t res_build(void) {
+    uint64_t h = 1469598103934665603ULL + sizeof(ResHdr);
+    for (const char *c = qe_ptx; c < qe_ptx_end; c++) h = (h ^ (uint8_t)*c) * 1099511628211ULL;
+    return h;
+}
+static void res_ident(const char *model, ResHdr *r) {
+    struct stat st; memset(r, 0, sizeof *r);
+    if (stat(model, &st) == 0) { r->fsize = st.st_size; r->fmtime = st.st_mtime; r->fino = st.st_ino; }
+    r->magic = RES_MAGIC; r->build = res_build();
+}
+// a live server's header for this model, build and arena size; else 0 and *why
+static int res_find(const char *model, uint64_t arena, ResHdr *out, const char **why) {
+    char p[512]; res_path(p, sizeof p); ResHdr want; res_ident(model, &want);
+    FILE *f = fopen(p, "rb");
+    if (!f) { *why = "no server running"; return 0; }
+    int ok = fread(out, sizeof *out, 1, f) == 1; fclose(f);
+    if (!ok || out->magic != RES_MAGIC) { *why = "bad handle file"; return 0; }
+    if (out->build != want.build) { *why = "server is a different qe build"; return 0; }
+    if (out->fsize != want.fsize || out->fmtime != want.fmtime || out->fino != want.fino) { *why = "server holds a different model file"; return 0; }
+    if (out->arena != arena) { *why = "server arena size differs"; return 0; }
+    if (kill((pid_t)out->pid, 0) != 0) { *why = "server process is gone"; return 0; }
+    return 1;
+}
+int engine_serve(Engine *e, const char *model) {
+    ResHdr r; res_ident(model, &r);
+    r.arena = e->res_arena; r.embd_off = e->res_embd_off; r.pid = getpid();
+    CK(cuIpcGetMemHandle(&r.h, e->arena));
+    char p[512], tmp[600]; res_path(p, sizeof p); snprintf(tmp, sizeof tmp, "%s.%d", p, (int)getpid());
+    sigset_t ss; sigemptyset(&ss); sigaddset(&ss, SIGINT); sigaddset(&ss, SIGTERM); sigaddset(&ss, SIGHUP);
+    pthread_sigmask(SIG_BLOCK, &ss, NULL);   // before the file appears: a stop request is never lost
+    FILE *f = fopen(tmp, "wb");
+    if (!f || fwrite(&r, sizeof r, 1, f) != 1 || fclose(f) || chmod(tmp, 0600) || rename(tmp, p)) { perror(p); return 1; }
+    fprintf(stderr, "[qe] serving %.2f GB of weights (%s); qe --attach maps them. Stop with SIGINT/SIGTERM once no client runs.\n",
+            r.arena / 1e9, p);
+    int sig; sigwait(&ss, &sig);
+    ResHdr cur; f = fopen(p, "rb");   // remove the handle only if it is still ours
+    if (f) { if (fread(&cur, sizeof cur, 1, f) == 1 && cur.pid == r.pid) unlink(p); fclose(f); }
+    fprintf(stderr, "[qe] server stopped (signal %d)\n", sig);
+    return 0;
+}
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static const int GRAPH_B[QE_NGRAPH] = {1, 2, 4, 8, 16, 32, 64};
@@ -272,7 +325,17 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     pthread_t cth; pthread_create(&cth, NULL, cu_init_thread, e);   // driver init + context overlap the parsing below
     if (gguf_open(&e->g, path)) return -1;
     qwen3_bind(&e->w, &e->g, 4096);
-    int npf = getenv("QE_PREFETCH") ? atoi(getenv("QE_PREFETCH")) : 1;
+    size_t arena = 0;
+    for (int i = 0; i < e->g.nt; i++) if (&e->g.t[i] != e->w.embd) arena += (e->g.t[i].nbytes + 255) & ~(size_t)255;
+    size_t embd_off = arena;
+    if (qe_resident) arena += (e->w.embd->nbytes + 255) & ~(size_t)255;   // resident arenas hold token_embd too
+    ResHdr rh; const char *why = ""; int attach = qe_resident == 2 && res_find(path, arena, &rh, &why);
+    if (qe_resident == 2 && !attach) {
+        fprintf(stderr, "[qe] --attach: %s; loading the weights\n", why);
+        arena = embd_off;
+    }
+    int serve = qe_resident == 1;
+    int npf = attach ? 0 : getenv("QE_PREFETCH") ? atoi(getenv("QE_PREFETCH")) : 1;
     pthread_t pth[16]; if (npf > 16) npf = 16;
     if (npf > 0) {
         const Qwen3Cfg *c0 = &e->w.c;
@@ -287,7 +350,7 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
         qsort(pf.off, pf.n, sizeof(size_t), pf_cmp);
         for (int i = 0; i < npf; i++) pthread_create(&pth[i], NULL, pf_thread, NULL);
     }
-    pthread_t eth; pthread_create(&eth, NULL, embd_fill, e);
+    pthread_t eth; if (!attach) pthread_create(&eth, NULL, embd_fill, e);
     e->tok = tok_load(&e->g);
     double ta = now();
     pthread_join(cth, NULL);
@@ -295,9 +358,9 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     double tb = now();
     const Qwen3Cfg *c = &e->w.c;
     const int D = c->dim, F = c->ffn, HD = c->head_dim, QD = c->n_head * HD, KVD = c->n_kv * HD;
-    size_t arena = 0;
-    for (int i = 0; i < e->g.nt; i++) if (&e->g.t[i] != e->w.embd) arena += (e->g.t[i].nbytes + 255) & ~(size_t)255;
-    CK(cuMemAlloc(&e->arena, arena)); up_next = e->arena; up_n = 0;
+    if (attach) CK(cuIpcOpenMemHandle(&e->arena, rh.h, CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS));
+    else CK(cuMemAlloc(&e->arena, arena));
+    e->res_arena = arena; e->res_embd_off = embd_off; up_next = e->arena; up_n = 0;
     e->out_norm = up(e, e->w.out_norm, NULL);
     e->out = up(e, e->w.out, &e->t_out);
     e->L = calloc(c->n_layer, sizeof(DevLayer));
@@ -309,14 +372,19 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
         L->gate = up(e, W->gate, &L->tg); L->up = up(e, W->up, &L->tu); L->down = up(e, W->down, &L->td);
     }
     double tu = now();
-    cu_upload_all(&e->cu, e->g.fd, e->g.base, up_jobs, up_n, getenv("QE_UPTHREADS") ? atoi(getenv("QE_UPTHREADS")) : 2);
+    if (!attach) cu_upload_all(&e->cu, e->g.fd, e->g.base, up_jobs, up_n, getenv("QE_UPTHREADS") ? atoi(getenv("QE_UPTHREADS")) : 2);
     double tj = now();
-    pthread_join(eth, NULL);
-    cu_thp_pin(e->embd_host, e->w.embd->nbytes, 1);
+    if (!attach) pthread_join(eth, NULL);
     for (int i = 0; i < npf; i++) pthread_join(pth[i], NULL);
-    free(pf.off);
+    if (npf > 0) free(pf.off);
     if (getenv("QE_TIMING")) fprintf(stderr, "[load] upload_all %.3f  embd wait %.3f\n", tj - tu, now() - tj);
-    CK(cuMemHostGetDevicePointer(&e->embd, e->embd_host, 0));
+    if (attach || serve) {   // token_embd in the arena (raw ggml blocks, as embed_q4k reads them)
+        e->embd = e->arena + embd_off;
+        if (serve) { CK(cuMemcpyHtoD(e->embd, e->embd_host, e->w.embd->nbytes)); munmap(e->embd_host, e->w.embd->nbytes); e->embd_host = NULL; }
+    } else {
+        cu_thp_pin(e->embd_host, e->w.embd->nbytes, 1);
+        CK(cuMemHostGetDevicePointer(&e->embd, e->embd_host, 0));
+    }
     double tc = now();
     size_t B = bmax < PF_ROWS ? PF_ROWS : bmax;   // activation rows: prefill runs up to PF_ROWS positions at once
     e->x = cu_alloc(4 * B * D); e->q = cu_alloc(4 * B * QD); e->k = cu_alloc(4 * B * KVD); e->v = cu_alloc(4 * B * KVD);

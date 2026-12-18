@@ -31,7 +31,13 @@ typedef struct {
     double load_s;
     double first_token_unix;   // CLOCK_REALTIME when the first generated token was ready (engine_generate)
     size_t weight_bytes;
+    size_t res_arena, res_embd_off;   // arena bytes and token_embd's offset in it (resident mode)
 } Engine;
+
+// qe --serve / --attach: 0 normal load, 1 load and export the weights (engine_serve), 2 map a server's weights
+// (falls back to a normal load if none matches). Set before engine_load.
+extern int qe_resident;
+int engine_serve(Engine *e, const char *model_path);   // export the arena, wait for SIGINT/SIGTERM/SIGHUP
 
 // ctx = KV slots per sequence; 0 defers the ctx-sized buffers to engine_ctx (e.g. after tokenizing the prompt)
 int engine_load(Engine *e, const char *model_path, int ctx, int bmax);

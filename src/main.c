@@ -1,10 +1,14 @@
 // qe: qwen3 inference with hand-written PTX kernels.
 //   qe [-m model.gguf] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8] [--exact]
-//      [--eco[=MHz]]
+//      [--eco[=MHz]] [--serve | --attach]
 // Batched decode is token-identical to single-stream: every matmul sums in the same fp32 order at every B
 // (--exact is accepted and ignored, for scripts written when it was not).
 // --kv8: int8 KV cache (per-32 f16 scales, ~47% less KV memory; attention numerics differ slightly from f16)
 // With --batch B, sequence s uses prompt s % (number of -p) and all B run in lock-step.
+// --serve: load the weights, export them to other qe processes (CUDA IPC, handle in $XDG_RUNTIME_DIR/qe-resident) and
+// wait for SIGINT/SIGTERM (keeps ~4.7 GB of VRAM). --attach: map a running server's weights instead of uploading them
+// (same model file and qe build, else a normal load with a warning); the output is identical. Stop the server only
+// when no attached client is running.
 // --eco[=MHz]: lock the GPU core clock to <= MHz (default 1350) for this run with `sudo -n nvidia-smi -lgc 300,MHz`
 // and reset it with `nvidia-smi -rgc` on exit or on a fatal signal. Decode is DRAM-bound, so the lower clock costs
 // little speed and saves a lot of power (results/power.json: 1350 MHz single 76.0 tok/s at 0.619 tok/J vs 79.1 at
@@ -65,7 +69,7 @@ static char *chat(const char *p, int raw) {
 
 int main(int argc, char **argv) {
     const char *model = DEFAULT_MODEL, *prompts[64]; int nprompts = 0;
-    int n = 256, ctx = 0, raw = 0, bench = 0, ids = 0, json = 0, batch = 1, kv8 = 0, exact = 0, eco = 0;
+    int n = 256, ctx = 0, raw = 0, bench = 0, ids = 0, json = 0, batch = 1, kv8 = 0, exact = 0, eco = 0, serve = 0;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-m") && i + 1 < argc) model = argv[++i];
         else if (!strcmp(argv[i], "-p") && i + 1 < argc && nprompts < 64) prompts[nprompts++] = argv[++i];
@@ -79,14 +83,23 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--kv8")) kv8 = 1;
         else if (!strcmp(argv[i], "--exact")) exact = 1;
         else if (!strcmp(argv[i], "--eco")) eco = 1350;
+        else if (!strcmp(argv[i], "--serve")) serve = 1;
+        else if (!strcmp(argv[i], "--attach")) qe_resident = 2;
         else if (!strncmp(argv[i], "--eco=", 6) && atoi(argv[i] + 6) >= 300) eco = atoi(argv[i] + 6);
         else {
-            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8] [--exact] [--eco[=MHz]]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8] [--exact] [--eco[=MHz]] [--serve | --attach]\n", argv[0]);
             return 2;
         }
     }
     if (!nprompts) prompts[nprompts++] = "Hello! Who are you?";
     if (batch < 1 || batch > 64) { fprintf(stderr, "--batch must be 1..64\n"); return 2; }
+    if (serve) {
+        if (qe_resident) { fprintf(stderr, "--serve and --attach exclude each other\n"); return 2; }
+        qe_resident = 1;
+        Engine s;
+        if (engine_load(&s, model, 0, 1)) return 1;
+        return engine_serve(&s, model);
+    }
     if (eco) eco_on(eco);   // before the load: the upload and the first token run at the locked clock too
     // KV slots per sequence: --ctx, else exactly what the request needs (longest prompt + n), set after tokenizing
     Engine e;
