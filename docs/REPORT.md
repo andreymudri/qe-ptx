@@ -172,6 +172,13 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   B use the matvec in groups of 4, 2 and 1 tokens). It reaches 8–20% of int8 peak: per 32-weight sub-block every
   output needs a float scale step (exact numerics), and its shared-memory scale loads and register pressure, not
   the tensor cores, set the speed (ablation in `tools/gen_mma.py`).
+  Removing that step was built and measured, then rejected. The change used one activation scale per 128 values
+  instead of per 32, integer sub-block scales, and the min term on the tensor cores
+  (`docs/plans/int-scale-activations-q128.patch`). It was bit-exact between the GEMM and the matvec, and the GEMMs
+  got faster (ffn_up B = 32 120 → 113 µs, ffn_down 148 → 135 µs, output 1573 → 1412 µs). End to end that is
+  B = 32 1061 → 1104 tok/s (+4%), and single-stream unchanged. But the coarser activations doubled to quadrupled the logit error
+  against the fp32 CPU reference: RMS 0.065 / 0.078 / 0.096 → 0.128 / 0.136 / 0.393 on the three prompts. Prompt 1
+  then flipped a near-tie at token 0. The per-32 activation scale is what keeps qe as close to fp32 as llama.cpp.
 - Prefill (single-stream and batched) packs prompt positions of all sequences into 32-row steps (a row's KV slot
   is in its state); a 64-row GEMM step costs more than two 32-row ones (49.2 vs 2 × 22.8 ms), so B = 64 is
   decode-only.

@@ -1,0 +1,147 @@
+diff --git i/tools/gen_mma.py w/tools/gen_mma.py
+index 6ba9fcd..4063799 100644
+--- i/tools/gen_mma.py
++++ w/tools/gen_mma.py
+@@ -179,6 +179,7 @@ def q4k_scales(L, H, k_out):
+                   f"\tshr.u32 %m{k}, %by0, 4;", "\tshl.b32 %by2, %by2, 4;", f"\tor.b32 %m{k}, %m{k}, %by2;"]
+ 
+ 
++P2 = os.environ.get("PROTO2") is not None   # timing prototype: per-256 activations, integer sub-block scales
+ Q4K_RG = {4: int(os.environ.get("QE_Q4K_RG", "2"))}   # NT -> 8-row groups per warp in gemm_q4k (CTA = 64 * RG rows)
+ 
+ 
+@@ -192,7 +193,8 @@ def gen_q4k(NT, RG=None):
+     RG = RG or Q4K_RG.get(NT, 1)
+     L = header("gemm_q4k", NT, ["\t.reg .b64 %qo" + "".join(f", %hdr{r}, %qa{r}" for r in range(RG)) + ";",
+                                 f"\t.reg .b32 %W<{12*RG}>, %Hd<{8*RG}>, %sl<2>, %rowq;",
+-                                f"\t.reg .f32 %fr<{8*RG}>, %de<{2*RG}>, %dm<{2*RG}>;"], RG)
++                                f"\t.reg .f32 %fr<{8*RG}>, %de<{2*RG}>, %dm<{2*RG}>;",
++                                f"\t.reg .b32 %is<{4*RG}>, %ia<{2*RG*NT}>, %mw<{RG}>, %al, %ah, %cm<4>, %ms;"], RG)
+     if RG > 1:   # two CTAs per SM (65536 / 256 threads); costs 16 bytes of spill at NT = 4
+         L.insert(L.index("{"), ".maxnreg 128")
+     prologue(L, NT, True, RG)
+@@ -219,6 +221,13 @@ def gen_q4k(NT, RG=None):
+     stage_commit(L, NT, v2w=True)
+     # header words of rows 2q (lane 8q) and 2q+1 (lane 8q+4) of each group
+     L += [f"\tshfl.sync.idx.b32 %Hd{8*r+4*e+i}, {W(r,i)}, %sl{e}, 0x1f, 0xffffffff;" for r in range(RG) for e in range(2) for i in range(4)]
++    if P2:
++        L += [f"\tmov.u32 %ia{i}, 0;" for i in range(2*RG*NT)]
++        # m B-fragments (row g = this lane's own header): mins of sub-blocks 4q..4q+3, zero for q >= 2
++        for r in range(RG):
++            L += [f"\tand.b32 %mw{r}, {W(r,2)}, 0x3F3F3F3F;", f"\tshr.u32 %t0, {W(r,3)}, 4;", "\tand.b32 %t0, %t0, 0x0F0F0F0F;",
++                  f"\tshr.u32 %t1, {W(r,2)}, 2;", "\tand.b32 %t1, %t1, 0x30303030;", "\tor.b32 %t0, %t0, %t1;",
++                  "\tsetp.eq.u32 %pa, %q, 1;", f"\tselp.b32 %mw{r}, %t0, %mw{r}, %pa;", "\tsetp.gt.u32 %pa, %q, 1;", f"\tselp.b32 %mw{r}, 0, %mw{r}, %pa;"]
+     # prefetch block b+1 while computing block b: the headers now, each qs pair right after it is unpacked below
+     L += ["\tadd.u32 %t0, %b, 1;", "\tsetp.lt.u32 %pn, %t0, %bend;"] + [f"\tadd.u64 %hdr{r}, %hdr{r}, 4608;" for r in range(RG)]
+     advance_act(L)
+@@ -234,6 +243,9 @@ def gen_q4k(NT, RG=None):
+             for e in range(2):   # %fr{4k..4k+3} = d*sc0, d*sc1, -dmin*m0, -dmin*m1 of row 8r + 2q + e
+                 k = 2 * r + e
+                 q4k_scales(L, [f"%Hd{4*k+i}" for i in range(4)], j)
++                if P2:
++                    L += [f"\tmov.u32 %is{2*k}, %sc0;", f"\tmov.u32 %is{2*k+1}, %sc1;"]
++                    continue
+                 f = [f"%fr{4*k+i}" for i in range(4)]
+                 L += [f"\tcvt.rn.f32.u32 {f[0]}, %sc0;", f"\tmul.f32 {f[0]}, {f[0]}, %de{k};",
+                       f"\tcvt.rn.f32.u32 {f[1]}, %sc1;", f"\tmul.f32 {f[1]}, {f[1]}, %de{k};",
+@@ -245,19 +257,36 @@ def gen_q4k(NT, RG=None):
+                   f"\tshr.u32 {A(r,2)}, {W(r,4+2*j)}, 4;", f"\tand.b32 {A(r,2)}, {A(r,2)}, 0x0F0F0F0F;",
+                   f"\tshr.u32 {A(r,3)}, {W(r,5+2*j)}, 4;", f"\tand.b32 {A(r,3)}, {A(r,3)}, 0x0F0F0F0F;"] + wload_qs(r, j)
+         for t in range(NT):
+-            L += [f"\tld.shared.v4.u32 {{%B0, %B1, %B2, %B3}}, [%sxc+{8*t*XS + 16*j}];",
+-                  f"\tld.shared.v4.f32 {{%f4, %f5, %f6, %f7}}, [%ssc+{8*t*SS + 16*j}];"]
++            L += [f"\tld.shared.v4.u32 {{%B0, %B1, %B2, %B3}}, [%sxc+{8*t*XS + 16*j}];"]
++            if not P2:
++                L += [f"\tld.shared.v4.f32 {{%f4, %f5, %f6, %f7}}, [%ssc+{8*t*SS + 16*j}];"]
+             mm = "\tmma.sync.aligned.m8n8k16.row.col.s32.s8.u8.s32 {{{c}}}, {{%B{k}}}, {{{a}}}, {{{z}}};"
+             for r in range(RG):
+                 L += [mm.format(c="%c0, %c1", k=0, a=A(r,0), z="%zero, %zero"), mm.format(c="%c0, %c1", k=1, a=A(r,1), z="%c0, %c1"),
+                       mm.format(c="%c2, %c3", k=2, a=A(r,2), z="%zero, %zero"), mm.format(c="%c2, %c3", k=3, a=A(r,3), z="%c2, %c3")]
+                 for e in range(2):
++                    if P2:
++                        k = 2 * r + e; ii = 2 * (r * NT + t) + e
++                        L += [f"\tmad.lo.s32 %ia{ii}, %is{2*k}, %c{e}, %ia{ii};", f"\tmad.lo.s32 %ia{ii}, %is{2*k+1}, %c{2+e}, %ia{ii};"]
++                        continue
+                     f0, f1, f2, f3 = (f"%fr{4*(2*r+e)+i}" for i in range(4))
+                     a = acc(r, t, e)
+                     L += [*i2f("%f8", f"%c{e}"), *i2f("%f9", f"%c{2+e}"),
+                           f"\tmul.f32 %f10, %f4, {f0};", f"\tmul.f32 %f11, %f5, {f1};",
+                           f"\tfma.rn.f32 {a}, %f10, %f8, {a};", f"\tfma.rn.f32 {a}, %f11, %f9, {a};",
+                           f"\tfma.rn.f32 {a}, {f2}, %f6, {a};", f"\tfma.rn.f32 {a}, {f3}, %f7, {a};"]
++    if P2:   # per block: msum = m . bsum on the tensor cores (bsum = hi*128 + lo), then two fmas per output
++        mmb = "\tmma.sync.aligned.m8n8k16.row.col.s32.s8.u8.s32 {{{c}}}, {{{a}}}, {{{b}}}, {{%zero, %zero}};"
++        for t in range(NT):
++            L += [f"\tld.shared.v2.u32 {{%al, %ah}}, [%ssc+{8*t*SS}];", f"\tld.shared.f32 %f4, [%ssc+{8*t*SS + 8}];"]
++            for r in range(RG):
++                L += [mmb.format(c="%cm0, %cm1", a="%al", b=f"%mw{r}"), mmb.format(c="%cm2, %cm3", a="%ah", b=f"%mw{r}")]
++                for e in range(2):
++                    k = 2 * r + e; ii = 2 * (r * NT + t) + e; a = acc(r, t, e)
++                    L += [f"\tshl.b32 %ms, %cm{2+e}, 7;", f"\tadd.s32 %ms, %ms, %cm{e};",
++                          f"\tcvt.rn.f32.s32 %f8, %ia{ii};", *i2f("%f9", "%ms"),
++                          f"\tmul.f32 %f10, %f4, %de{k};", f"\tmul.f32 %f11, %f4, %dm{k};",
++                          f"\tfma.rn.f32 {a}, %f10, %f8, {a};", f"\tfma.rn.f32 {a}, %f11, %f9, {a};"]
+     L += ["\tadd.u32 %b, %b, 1;", "\tbra.uni LOOP;"]
+     epilogue(L, NT, True, RG)
+     return L
+@@ -271,7 +300,8 @@ def gen_q6k(NT):
+     swap = SWAP and NT >= 4
+     L = header("gemm_q6k", NT, ["\t.reg .b64 %pql, %pqh, %psc, %pdd, %ro;",
+                                 "\t.reg .b32 %raw, %sgn, %W<17>, %Wc<17>, %Hd<10>, %sl<2>, %rowq;",
+-                                "\t.reg .f32 %dx<" + str(2 * NT) + ">, %fr<4>, %de<2>;"])
++                                "\t.reg .f32 %dx<" + str(2 * NT) + ">, %fr<4>, %de<2>;",
++                                "\t.reg .b32 %js<4>, %ja<" + str(4 * NT) + ">;"])
+     prologue(L, NT, swap)
+     L += ["\tmul.lo.u32 %t0, %rows, %nb;",
+           "\tmul.wide.u32 %p0, %t0, 128;", "\tadd.u64 %pqh, %w, %p0;",
+@@ -302,6 +332,8 @@ def gen_q6k(NT):
+     if swap:   # d + scales of rows 2q (lane 8q) and 2q+1 (lane 8q+4)
+         L += [f"\tshfl.sync.idx.b32 %Hd{5*e+i}, %W{i}, %sl{e}, 0x1f, 0xffffffff;" for e in range(2) for i in range(5)]
+     L += [f"\tmov.b32 %Wc{i}, %W{i};" for i in range(5 if swap else 0, 17)]
++    if P2:
++        L += [f"\tmov.u32 %ja{i}, 0;" for i in range(4 * NT)]
+     L += ["\tadd.u32 %t0, %b, 1;", "\tsetp.lt.u32 %pn, %t0, %bend;",
+           "\tadd.u64 %pql, %pql, 4096;", "\tadd.u64 %pqh, %pqh, 2048;", "\tadd.u64 %psc, %psc, 512;", "\tadd.u64 %pdd, %pdd, 64;"]
+     advance_act(L)
+@@ -316,7 +348,7 @@ def gen_q6k(NT):
+         qa = [f"%Wc{5+4*h}", f"%Wc{6+4*h}"]; qb = [f"%Wc{7+4*h}", f"%Wc{8+4*h}"]; qh = [f"%Wc{13+2*h}", f"%Wc{14+2*h}"]
+         for qd in range(4):
+             sb = 4 * h + qd                     # 32-weight sub-block -> scale tile float 4*(sb>>1) + (sb&1)
+-            for t in range(NT):
++            for t in range(NT if not P2 else 0):
+                 for e in range(1 if swap else 2):
+                     L.append(f"\tld.shared.f32 %dx{2*t+e}, [%ssc+{(8*t+e)*SS + 16*(sb >> 1) + 4*(sb & 1)}];")
+             for s_ in range(2):
+@@ -334,7 +366,11 @@ def gen_q6k(NT):
+                 L += ["\tor.b32 %raw, %raw, %sgn;", "\txor.b32 %raw, %raw, 0x20202020;", "\tand.b32 %sgn, %raw, 0x20202020;",
+                       "\tshl.b32 %t0, %sgn, 1;", "\tor.b32 %raw, %raw, %t0;", "\tshl.b32 %t0, %sgn, 2;", f"\tor.b32 %A{s_}, %raw, %t0;"]
+             si0, si1 = 8 * h + 2 * qd, 8 * h + 2 * qd + 1
+-            if swap:
++            if P2:   # integer scales (swap: rows 2q, 2q+1 from %Hd; else own row)
++                for e in range(2 if swap else 1):
++                    src = (lambda si: f"%Hd{5*e + 1 + si // 4}") if swap else (lambda si: f"%Wc{1 + si // 4}")
++                    L += [f"\tbfe.s32 %js{2*e}, {src(si0)}, {8*(si0 % 4)}, 8;", f"\tbfe.s32 %js{2*e+1}, {src(si1)}, {8*(si1 % 4)}, 8;"]
++            elif swap:
+                 for e in range(2):
+                     L += [f"\tbfe.s32 %t0, %Hd{5*e + 1 + si0 // 4}, {8*(si0 % 4)}, 8;", f"\tcvt.rn.f32.s32 %fr{2*e}, %t0;",
+                           f"\tmul.f32 %fr{2*e}, %fr{2*e}, %de{e};",
+@@ -351,10 +387,20 @@ def gen_q6k(NT):
+                       f"\tmma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {{%c0, %c1}}, {{{fa[0]}}}, {{{fa[1]}}}, {{%zero, %zero}};",
+                       f"\tmma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {{%c2, %c3}}, {{{fb[0]}}}, {{{fb[1]}}}, {{%zero, %zero}};"]
+                 for e in range(2):
++                    if P2:
++                        k0 = 2 * e if swap else 0
++                        L += [f"\tmad.lo.s32 %ja{2*t+e}, %js{k0}, %c{e}, %ja{2*t+e};", f"\tmad.lo.s32 %ja{2*t+e}, %js{k0+1}, %c{2+e}, %ja{2*t+e};"]
++                        continue
+                     f0, f1, dx = (f"%fr{2*e}", f"%fr{2*e+1}", f"%dx{2*t}") if swap else ("%f0", "%f1", f"%dx{2*t+e}")
+                     L += [*i2f("%f8", f"%c{e}"), *i2f("%f9", f"%c{2+e}"),
+                           f"\tmul.f32 %f8, %f8, {f0};", f"\tfma.rn.f32 %f8, %f9, {f1}, %f8;",
+                           f"\tfma.rn.f32 %a{t}_{e}, %f8, {dx}, %a{t}_{e};"]
++    if P2:   # per block: a = fma(d*dx, isum, a)
++        for t in range(NT):
++            L += [f"\tld.shared.f32 %f4, [%ssc+{8*t*SS}];"]
++            for e in range(2):
++                de = f"%de{e}" if swap else "%d"
++                L += [f"\tcvt.rn.f32.s32 %f8, %ja{2*t+e};", f"\tmul.f32 %f10, %f4, {de};", f"\tfma.rn.f32 %a{t}_{e}, %f10, %f8, %a{t}_{e};"]
+     L += ["\tadd.u32 %b, %b, 1;", "\tbra.uni LOOP;"]
+     epilogue(L, NT, swap)
+     return L
