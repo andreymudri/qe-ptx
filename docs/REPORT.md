@@ -44,10 +44,12 @@ Batched sweep (aggregate tok/s and tok/J, same 3 prompts cycled, 256 tokens each
 
 Startup detail (qe, `QE_TIMING=1`): cuInit 0.04 s + context 0.10 s run on their own thread from t = 0, overlapped
 with file open, tokenizer and the 350 MB token_embd read into host memory (pinned once the context exists);
-weight upload 0.37 s (4.32 GB at 11.8 GB/s, PCIe measured 13.14 GB/s; 2 pread workers, 3 or 4 are slower),
+weight upload 0.365 s (4.672 GB = 4.35 GiB at 12.8 GB/s: 98% of the 13.0 GB/s that 2 MB DMA copies reach alone, peak
+13.14 GB/s with 256 MB copies, larger chunks measured no faster; repacks run on their own stream so copies never wait
+behind them; 2 pread workers, 3 or 4 are slower; page-cache reads run at 34 GB/s and do not slow the DMA),
 graph capture < 1 ms, prefill of the prompt in chunks of up to 32 positions through the GEMM (840 tok/s on a
 39-token prompt; bit-identical to one step per token). Floor: context 0.12 s +
-4.32 GB / 13.14 GB/s = 0.45 s. The context cost is the driver's: cuCtxCreate, the primary context, the
+4.672 GB / 13.14 GB/s = 0.48 s. The context cost is the driver's: cuCtxCreate, the primary context, the
 spin and blocking-sync flags, and persistence mode on (`nvidia-smi -pm 1`) all measured 0.083–0.108 s.
 Resident mode (opt-in) avoids the upload. `qe --serve` loads once, keeps the weights and a raw token_embd copy
 (4860 MiB) and exports them through CUDA IPC. `qe --attach` maps them in 0.3 ms instead of uploading 4.3 GB. Load

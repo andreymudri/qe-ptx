@@ -284,9 +284,16 @@ static void read_full(int fd, void *dst, size_t n, size_t off) {
 static void *up_worker(void *arg) {
     UpCtx *u = arg;
     CK(cuCtxSetCurrent(u->cu->ctx));
-    CUstream s; CK(cuStreamCreate(&s, CU_STREAM_NON_BLOCKING));
-    void *buf[UP_NBUF]; CUevent ev[UP_NBUF]; CUdeviceptr scr[UP_NBUF] = {0};
-    for (int i = 0; i < UP_NBUF; i++) { buf[i] = cu_thp_alloc(UP_CHUNK); cu_thp_pin(buf[i], UP_CHUNK, 0); CK(cuEventCreate(&ev[i], CU_EVENT_DISABLE_TIMING)); CK(cuEventRecord(ev[i], s)); }
+    // copies on s, repacks on sk: a copy never queues behind a repack kernel, so the DMA engine stays busy
+    // (one stream for both: 11.8 GB/s; split: see docs/REPORT.md). ev[b]: copy out of buf[b] done (host reuse);
+    // kev[b]: repack out of scr[b] done (the next copy into scr[b] waits for it on the device).
+    CUstream s, sk; CK(cuStreamCreate(&s, CU_STREAM_NON_BLOCKING)); CK(cuStreamCreate(&sk, CU_STREAM_NON_BLOCKING));
+    void *buf[UP_NBUF]; CUevent ev[UP_NBUF], kev[UP_NBUF]; CUdeviceptr scr[UP_NBUF] = {0};
+    for (int i = 0; i < UP_NBUF; i++) {
+        buf[i] = cu_thp_alloc(UP_CHUNK); cu_thp_pin(buf[i], UP_CHUNK, 0);
+        CK(cuEventCreate(&ev[i], CU_EVENT_DISABLE_TIMING)); CK(cuEventRecord(ev[i], s));
+        CK(cuEventCreate(&kev[i], CU_EVENT_DISABLE_TIMING)); CK(cuEventRecord(kev[i], sk));
+    }
     for (int k = 0;; k++) {
         pthread_mutex_lock(&u->mu); int i = u->next++; pthread_mutex_unlock(&u->mu);
         if (i >= u->nch) break;
@@ -298,18 +305,22 @@ static void *up_worker(void *arg) {
             CK(cuMemcpyHtoDAsync(c->j->dst + c->b0, buf[b], n, s));
         } else {
             if (!scr[b]) CK(cuMemAlloc(&scr[b], UP_CHUNK));
+            CK(cuStreamWaitEvent(s, kev[b], 0));   // the previous repack out of scr[b] has finished
             CK(cuMemcpyHtoDAsync(scr[b], buf[b], n, s));
+            CK(cuEventRecord(ev[b], s)); CK(cuStreamWaitEvent(sk, ev[b], 0));
             CUdeviceptr dst = c->j->dst;
             int q6 = t->type == GT_Q6_K; size_t bs = q6 ? sizeof(BlockQ6K) : 144;
             unsigned nbk = (unsigned)(t->nbytes / bs), nb = (unsigned)(t->dims[0] / 256), i0 = (unsigned)(c->b0 / bs), m = (unsigned)(n / bs);
             void *a4[] = {&scr[b], &dst, &nb, &i0, &m}, *a6[] = {&scr[b], &dst, &nbk, &nb, &i0, &m};
-            CK(cuLaunchKernel(u->cu->repack_il[q6], (m + 127) / 128, 1, 1, 128, 1, 1, 0, s, q6 ? a6 : a4, NULL));
+            CK(cuLaunchKernel(u->cu->repack_il[q6], (m + 127) / 128, 1, 1, 128, 1, 1, 0, sk, q6 ? a6 : a4, NULL));
+            CK(cuEventRecord(kev[b], sk));
+            continue;
         }
         CK(cuEventRecord(ev[b], s));
     }
-    CK(cuStreamSynchronize(s));
-    for (int i = 0; i < UP_NBUF; i++) { CK(cuMemHostUnregister(buf[i])); CK(cuEventDestroy(ev[i])); if (scr[i]) CK(cuMemFree(scr[i])); }
-    CK(cuStreamDestroy(s));
+    CK(cuStreamSynchronize(s)); CK(cuStreamSynchronize(sk));
+    for (int i = 0; i < UP_NBUF; i++) { CK(cuMemHostUnregister(buf[i])); CK(cuEventDestroy(ev[i])); CK(cuEventDestroy(kev[i])); if (scr[i]) CK(cuMemFree(scr[i])); }
+    CK(cuStreamDestroy(s)); CK(cuStreamDestroy(sk));
     return NULL;
 }
 
