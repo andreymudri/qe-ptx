@@ -533,6 +533,11 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   rebalancing attempts, all bit-identical, measured within noise or slower: half of the Q4_K conversions on I2F
   instead of FADD (FP pipe → XU), the bias trick in the Q6_K GEMM (834 → 713 instructions, output head 1584 →
   1637 µs), and paired v2 loads of the Q6_K activation scales (ptxas had already merged them into LDS.64).
+  Measured ceilings for scale (2026-12-18, a microbenchmark of independent mma chains, 4–8 warps per SM): int8
+  `mma.m8n8k16` 100 TOPS, f16 `mma.m16n8k8` with f32 accumulation 25 TFLOP/s. The B = 32 gate/up GEMMs (6.44 GOP in
+  245 µs) run at 26 TOPS: the int8 tensor pipe is a quarter used, so the fp32 epilogue per 32-weight block (8 FP32
+  instructions per row, token and 2 blocks, on Turing's half-rate FP32 pipe) and the stalls above, not the tensor
+  cores, set the GEMM's time.
   The gate/up GEMMs launch 96 CTAs of 128 rows (RG = 2) onto 68 resident slots, so the last wave is part-empty. Smaller CTAs
   don't help: RG = 1 (64 rows, 192 CTAs) is 25–28% slower on every Q4_K shape (ffn_up 116 → 147 µs, attn_q 50 → 59 µs),
   because each activation fragment read from shared memory then feeds one 8-row group instead of two. Bigger CTAs don't fit:
