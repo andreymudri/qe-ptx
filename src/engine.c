@@ -789,7 +789,7 @@ int engine_ctx(Engine *e, int ctx) {
     const int lng = fa || ctx > QE_CTX_SHARED || getenv("QE_ATTNLONG");
     const size_t arows = (bmax < PF_ROWS ? PF_ROWS : bmax) + 1;   // + 1: attn_prefill_r2_long's slices are row pairs
     if (e->ctx) {   // grow: free the old buffers and every captured graph (they hold the old pointers)
-        for (int l = 0; l < c->n_layer; l++) { CK(cuMemFree(e->kc[l])); CK(cuMemFree(e->vc[l])); }
+        CK(cuMemFree(e->kvmem));
         CK(cuMemFree(e->rope)); CK(cuMemFree(e->prompt)); CK(cuMemFree(e->hist));
         for (int i = 0; i < QE_NGRAPH; i++) if (e->step[i]) { CK(cuGraphExecDestroy(e->step[i])); e->step[i] = 0; }
     for (int m = 0; m < 2; m++) for (int i = 0; i < QE_NGRAPH; i++) if (e->lstep[m][i]) { CK(cuGraphExecDestroy(e->lstep[m][i])); e->lstep[m][i] = 0; }
@@ -807,10 +807,12 @@ int engine_ctx(Engine *e, int ctx) {
         // (attn_fa: a 528-byte partial per 256 positions, ~2.1 B per position)
         per += (size_t)4 * HD + 8 * (size_t)spec_rmax(bmax) + (e->hfed ? bmax * e->erowb : 0);   // rope, prompt/hist, token_embd rows
         CK(cuMemGetInfo(&fr, &tot));
-        // + fixed buffers and graphs (< 64 MiB), + the 2 MiB rounding of each layer's K and V allocation
-        size_t need = per * ctx + ((size_t)64 << 20) + (size_t)c->n_layer * (4 << 20), have = fr;
+        // + fixed buffers, graphs and the allocations after this check: 160 MiB, measured (at the limit this gives,
+        // 2,411- and 15,346/30,288-token prompts run with f16 and --kv8; 100 MiB ran out of memory with f16)
+        size_t rsv = (size_t)160 << 20;
+        size_t need = per * ctx + rsv, have = fr;
         if (need > have) {
-            size_t fixed = ((size_t)64 << 20) + (size_t)c->n_layer * (4 << 20);
+            size_t fixed = rsv;
             long fit = have > fixed ? (long)((have - fixed) / per) : 0;
             fprintf(stderr, "ctx %d x %d sequence%s: the %s KV cache needs %zu MiB, %zu MiB of VRAM free: ctx <= %ld fits%s\n",
                     ctx, bmax, bmax > 1 ? "s" : "", e->cu.kv8 ? "int8" : "f16", need >> 20, have >> 20, fit,
@@ -823,10 +825,13 @@ int engine_ctx(Engine *e, int ctx) {
     if (lng) e->cu.asc = cu_alloc(fa ? 528 * arows * c->n_head * (((size_t)ctx + 2047) / 2048) : 4 * arows * c->n_head * (((size_t)ctx + 3) & ~(size_t)3));
     e->cu.fa = fa;
     e->cu.leaf = bmax == 1 && !e->cu.kv8 && !fa && !getenv("QE_NOTREE");   // tree speculation (single stream, f16 cache)
-    for (int l = 0; l < c->n_layer; l++) {   // no zeroing: attention reads only written slots
+    {   // no zeroing: attention reads only written slots. One allocation: 72 per-layer ones each rounded up to 2 MiB
+        // wasted up to 144 MiB (--kv8 ctx 32,500 -> 32,900 took 152 MiB more VRAM, not 30), the check reserved that
         // int8 + f16 per 32, or f16 with one more row: the scratch K/V of a tree-speculation leaf (row bmax * ctx)
         size_t kvb = e->cu.kv8 ? (size_t)bmax * ctx * (KVD + KVD / 16) : (size_t)2 * (bmax * ctx + 1) * KVD;
-        CK(cuMemAlloc(&e->kc[l], kvb)); CK(cuMemAlloc(&e->vc[l], kvb));
+        kvb = (kvb + 255) & ~(size_t)255;
+        CK(cuMemAlloc(&e->kvmem, 2 * kvb * c->n_layer));
+        for (int l = 0; l < c->n_layer; l++) e->kc[l] = e->kvmem + 2 * l * kvb, e->vc[l] = e->kvmem + (2 * l + 1) * kvb;
     }
     // exact RoPE table, double precision on the host
     float *rope = malloc(sizeof(float) * 2 * ctx * (HD / 2));

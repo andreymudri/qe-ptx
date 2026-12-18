@@ -701,7 +701,12 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   shared, same per-row bits) measured 269 µs there and 140 against 101 µs at position 3,000: not used. A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
   decodes at 36.8 tok/s; at 6,720 tokens decode goes 58.3 → 67.1 tok/s with the 1-head row-sharing kernel for
   speculative steps, ids identical. `engine_ctx` checks free VRAM first and prints the largest ctx that fits
-  (and the `--kv8` hint). The default KV cache is f16 (like
+  (and the `--kv8` hint). The KV cache is one allocation: as 72 per-layer K and V buffers, each rounded up to
+  2 MiB, it wasted up to 144 MiB (`--kv8` ctx 32,500 → 32,900 took 152 MiB more VRAM instead of 30), and the check
+  reserved that worst case. With one allocation and a 160 MiB reserve for what is allocated after the check
+  (measured: at the limit it gives, 2,411-, 15,346- and 30,288-token prompts run; 100 MiB ran out of memory), the
+  largest ctx that fits beside the weights went 18,013 → 18,325–18,460 (f16) and 32,585–32,830 → 33,149–33,419
+  (`--kv8`), back to back on this desktop (the free VRAM moves a little between runs). The default KV cache is f16 (like
   llama.cpp), so B = 64 with 256-token generations does not fit in 8 GiB (2.87 GB of KV). `--kv8` stores K/V as
   int8 with an f16 scale per 32 dims (47% less KV memory): B = 64 then fits and runs at 886 tok/s aggregate
   (B = 32: 924 tok/s), and B = 32 needs ~580 MiB less. It changes attention numerics (attention rel. error

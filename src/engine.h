@@ -32,6 +32,7 @@ typedef struct {
     Q8Buf hq;
     Q8Buf hx;     // q8 of the FFN-normed x for k_gemm_gu (which writes h to hq)
     CUdeviceptr *kc, *vc, rope;            // kc[l]: [bmax][ctx][n_kv*128] fp16
+    CUdeviceptr kvmem;                     // every layer's K and V, one allocation (kc[l], vc[l] point into it)
     CUdeviceptr state, prompt, hist;       // [bmax][4], [bmax][ctx], [bmax][ctx]
     CUdeviceptr pstate;                    // [64][4] prefill rows
     CUgraphExec step[QE_NGRAPH], pre[10];  // pre: prefill graphs for 2, 4, 8, 16, ..., 64 positions
