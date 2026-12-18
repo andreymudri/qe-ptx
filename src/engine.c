@@ -451,6 +451,7 @@ static void enqueue_layer(Engine *e, int B, CUdeviceptr state, int head, int l, 
     // prefill (no head): two heads of a kv group per CTA share K/V reads (bit-identical; 3,400-token prefill -15%).
     // Decode keeps one head per CTA: the 512-thread CTA's 40 KB of shared memory leaves fewer warps per SM (B = 32 -1%).
     cu->attn_w2 = !head && !getenv("QE_NOW2");
+    cu->attn_r2 = !head && !getenv("QE_NOR2");   // prefill: two rows per CTA share K/V loads (tools/gen_attnr.py)
     if (!getenv("QE_NOFUSE")) {   // attention writes its output as q8 itself
         k_attn(cu, B, ctx, e->q, e->kc[l], e->vc[l], state, e->att, c->n_head, c->n_kv, 1.0f / sqrtf((float)HD), &e->hq);
         prof(e, "attn_q8");

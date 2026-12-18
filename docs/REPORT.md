@@ -8,8 +8,8 @@ Date: 2026-12-17. Raw data: `results/*.json`.
 
 1000× over Ollama is **not physically reachable on this GPU for any throughput or energy metric**.
 `proofs/Roofline.lean` proves this from constants measured on this machine (table below). The only
-metric that reaches 1000× is binary size: `qe` is 482,208 B (kernels and an n-gram draft table embedded LZMA-compressed), against
-703,507,162 B for Ollama's binary and libraries (1,459×). The engine beats Ollama single-stream by 1.54× (1.26× at
+metric that reaches 1000× is binary size: `qe` is 490,408 B (kernels and an n-gram draft table embedded LZMA-compressed), against
+703,507,162 B for Ollama's binary and libraries (1,435×). The engine beats Ollama single-stream by 1.54× (1.26× at
 one pass per token, without its exact speculative decoding),
 batched by 2.81× (best vs best; 2.53× without prompt-prefix sharing), starts 8.2× faster (0.53 s spawn → first token), uses less VRAM
 (4,598 vs 4,744 MiB) and 4.6× less host memory single-stream (223 MB vs 1.02 GB RSS), reaching 83% of the one-pass-per-token bandwidth ceiling single-stream. Batched output is token-identical
@@ -30,7 +30,7 @@ Ceilings are the Lean theorems in `proofs/Roofline.lean`. "Needed" is 1000 × Ol
 | Start → first token (spawn, warm page cache) | 4.358 s | **0.530 s** | 8.2× faster | ≥ 46.6 ms | 94× | **No** (needs 4.4 ms) | `startup_floor`, `startup_not_1000x` |
 | VRAM (per process) | 4,744 MiB (ctx 512/slot) | **4,598 MiB** (ctx sized per request) | 0.97× | 1000× less forces ≤ 3.44 tok/s | n/a | **No** at ≥ 1/10 of Ollama's speed | `vram_1000x_ceiling`, `vram_not_1000x` |
 | Host RSS | 1.02 GB | **223 MB** single-stream (the upload staging buffers are unmapped after load, 248 → 232 MB; tokenizer pieces in one blob and its hash tables at ~0.58 load, 232 → 223 MB; a bare CUDA context alone is 193 MB; token_embd rows read from the file per position; also batches ≤ 8: 589 → 249 MB at B = 4, 602 → 272 MB at B = 8; larger batches keep the 350 MB table pinned: 596–608 MB) | 4.6× smaller | no proof (mostly the CUDA driver context) | n/a | not decided | n/a |
-| Binary + libraries | 703.5 MB | **482.2 KB** | **1,459× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
+| Binary + libraries | 703.5 MB | **490.4 KB** | **1,435× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
 
 Batched sweep (aggregate tok/s and tok/J, same 3 prompts cycled, 256 tokens each; run-to-run spread ~1.5%; N = 1 is
 the single-stream path with speculative decoding, prompt 0 only, prefill included):
@@ -409,15 +409,20 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
 
 ## Known limitations
 
-- Largest lever left (2026-12-18), not built: long-prompt prefill. Attention is ~55% of a 3,400-token prefill and is
-  bound by one SM's load-instruction throughput: every prompt row's CTA issues its own loads of the same K/V rows (the
-  two-head CTA lets L1 serve the second head but halves no load instructions). A kernel where one CTA computes R
-  query rows of a sequence from each loaded K/V row, each row keeping its own score butterfly, softmax order and V
-  chains (so the bits stay those of `attn_decode`), would cut load instructions per (row, position) by R. It needs a
-  rewrite of `attn_decode`'s ~1,000 hand-written PTX lines (prologue, softmax and q8 epilogue, besides the generated
-  loops), with R × ctx floats of shared memory for the scores (R = 2: 32 KB at ctx 4,096). Bound if attention ran 2×
-  faster: ~27% shorter long-prompt prefill. It does not move any metric in the table: the bench prompts have 37–48
-  tokens, prefilled in one or two 32-row chunks.
+- Long-prompt prefill attention (2026-12-18): attention was ~55% of a 3,400-token prefill, bound by one SM's
+  load-instruction throughput, with every prompt row's CTA issuing its own loads of the same K/V rows (the two-head
+  CTA lets L1 serve the second head but halves no load instruction). `attn_prefill_r2w2` (`tools/gen_attnr.py`, a
+  fresh generator) computes two prompt rows × two heads of a kv group per 512-thread CTA: each loaded K/V row and its
+  f16 conversion feed both rows. Every row keeps `attn_decode`'s arithmetic (lane partials, the 8-position transposed
+  butterfly, max, the per-thread exp chains, the warp and block sum orders, each warp's V fma chain, the cross-warp
+  combine, `div.rn` and the q8 epilogue), so it equals `attn_decode` byte for byte (`test_kernels`: rows of one slot,
+  a pair split over two slots, which runs in two passes with each row's own K/V, an odd row count, positions 3–332,
+  q8 output included; reading slot 0's K in the second pass, or summing the denominator in reverse warp order, fails
+  it). `part` aliases the score array after the V loop (a barrier first), so shared memory is 2 × (128 + max(8 ctx',
+  8,192)) bytes, ≤ 64 KB up to ctx 4,080 (beyond it, the two-head kernel); 128 registers, 16 B of spill. Prefill
+  3,202 tokens 3.73 → 3.26 s (−13%), 1,183 tokens 1.02 → 0.96 s (−6%), the same ids; short prompts and B = 32
+  unchanged (1220.5 vs 1216.6 tok/s, 5 interleaved runs). The bound measured first (attention launched for half the
+  rows, wrong output): 2.86 s. `QE_NOR2=1` turns it off. Binary +8 KB.
 - B = 16 is 2.15× Ollama (Ollama's best point). The int8 tensor-core GEMM runs at B = 8, 16, 32 and 64 (other
   B use the matvec in groups of 4, 2 and 1 tokens). It reaches 8–20% of int8 peak: per 32-weight sub-block every
   output needs a float scale step (exact numerics), and its shared-memory scale loads and register pressure, not

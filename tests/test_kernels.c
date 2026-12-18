@@ -246,6 +246,35 @@ int main(int argc, char **argv) {
             if (!same) fails++;
             free(a2);
         }
+        {   // attn_prefill_r2w2 (two rows x two heads per CTA, used by prefill) must equal attn_decode bit for bit, q8
+            // output included: rows 0,1 share a slot (one pass, shared loads), rows 2,3 are in two slots (two passes),
+            // row 4 is alone (odd row count); positions from 3 to 333 (short and multi-pass loops)
+            enum { NR = 5 };
+            const int pos[NR] = {300, 301, 332, 200, 3}, slot[NR] = {0, 0, 0, 1, 1};
+            CUdeviceptr kc2 = cu_alloc((size_t)2 * 2 * CTX * KVD), vc2 = cu_alloc((size_t)2 * 2 * CTX * KVD);
+            uint16_t *k2 = malloc((size_t)2 * 2 * CTX * KVD), *v2 = malloc((size_t)2 * 2 * CTX * KVD);
+            for (size_t i = 0; i < (size_t)2 * CTX * KVD; i++) { k2[i] = f32_to_fp16(rnd()); v2[i] = f32_to_fp16(rnd()); }
+            cu_h2d(kc2, k2, (size_t)2 * 2 * CTX * KVD); cu_h2d(vc2, v2, (size_t)2 * 2 * CTX * KVD);
+            float *qh = malloc(4 * (size_t)NR * QD); for (int i = 0; i < NR * QD; i++) qh[i] = rnd();
+            CUdeviceptr q5 = cu_alloc(4 * (size_t)NR * QD), o5 = cu_alloc(4 * (size_t)NR * QD), st5 = cu_alloc(16 * NR);
+            cu_h2d(q5, qh, 4 * (size_t)NR * QD);
+            int sth[4 * NR]; for (int r = 0; r < NR; r++) { sth[4 * r] = 0; sth[4 * r + 1] = pos[r]; sth[4 * r + 2] = slot[r]; sth[4 * r + 3] = 0; }
+            cu_h2d(st5, sth, sizeof sth);
+            Q8Buf qa = cu_q8_alloc(NR * QD), qb = cu_q8_alloc(NR * QD);
+            float *oa = malloc(4 * (size_t)NR * QD), *ob = malloc(4 * (size_t)NR * QD);
+            size_t nq = (size_t)NR * QD, nd = 4 * nq / 32;   // q8 bytes; bytes of the d (and of the s) floats
+            uint8_t *ba = malloc(nq + 2 * nd), *bb = malloc(nq + 2 * nd);
+            for (int v = 0; v < 2; v++) {
+                Q8Buf *qo = v ? &qb : &qa; float *o = v ? ob : oa; uint8_t *b = v ? bb : ba;
+                cu.attn_r2 = v; k_attn(&cu, NR, CTX, q5, kc2, vc2, st5, o5, c->n_head, c->n_kv, scale, qo); cu.attn_r2 = 0;
+                CK(cuStreamSynchronize(cu.st)); cu_d2h(o, o5, 4 * nq);
+                cu_d2h(b, qo->q, nq); cu_d2h(b + nq, qo->d, nd); cu_d2h(b + nq + nd, qo->s, nd);
+            }
+            int same = !memcmp(oa, ob, 4 * nq) && !memcmp(ba, bb, nq + 2 * nd);
+            printf("%-34s %s\n", "attn_prefill_r2w2 == attn_decode", same ? "ok" : "FAIL");
+            if (!same) fails++;
+            free(k2); free(v2); free(qh); free(oa); free(ob); free(ba); free(bb);
+        }
         free(s); cu_h2d(state, st, 16);
     }
 
