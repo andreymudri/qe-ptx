@@ -12,23 +12,89 @@
 #include <signal.h>
 #include <stdint.h>
 
-// The PTX kernels, assembled by ptxas at build time (build/*.cubin), are embedded LZ4-block-compressed
-// (tools/pack_cubin.py: u32 count, u32 size of each cubin, the compressed concatenation) and decoded at start.
+// The PTX kernels, assembled by ptxas at build time (build/*.cubin), are embedded LZMA-compressed (tools/pack_cubin.py:
+// u32 count, u32 size of each cubin, u32 lc|lp<<8|pb<<16, the raw LZMA1 stream) and decoded at start (lzma_dec).
 __asm__(".section .rodata\n.balign 8\n.global qe_ptx\nqe_ptx:\n.incbin \"build/kernels.lz\"\n"
         ".global qe_ptx_end\nqe_ptx_end:\n.byte 0\n.previous\n");
 extern const char qe_ptx[], qe_ptx_end[];
-static size_t lz_dec(const uint8_t *s, size_t n, uint8_t *d) {   // LZ4 block format; the last sequence is literals only
-    const uint8_t *e = s + n; uint8_t *o = d;
-    while (s < e) {
-        unsigned t = *s++, b; size_t l = t >> 4, m = (t & 15) + 4;
-        if (l == 15) do { b = *s++; l += b; } while (b == 255);
-        memcpy(o, s, l); o += l; s += l;
-        if (s >= e) break;
-        size_t off = s[0] | (size_t)s[1] << 8; s += 2;
-        if ((t & 15) == 15) do { b = *s++; m += b; } while (b == 255);
-        for (const uint8_t *r = o - off; m--;) *o++ = *r++;   // byte by byte: a match may overlap its own output
+// Raw LZMA1 decoder (after Igor Pavlov's LzmaSpec.cpp): decodes exactly n bytes into d; returns bytes consumed
+// from s, or 0 on a malformed stream. lc + lp <= 4.
+typedef struct { const uint8_t *s, *e; uint32_t r, c; } Rc;
+static void rc_norm(Rc *k) { if (k->r < 1u << 24) { k->r <<= 8; k->c = k->c << 8 | (k->s < k->e ? *k->s++ : 0); } }
+static unsigned rc_bit(Rc *k, uint16_t *p) {
+    uint32_t b = (k->r >> 11) * *p; unsigned v = k->c >= b;
+    if (v) { k->r -= b; k->c -= b; *p -= *p >> 5; } else { k->r = b; *p += (2048 - *p) >> 5; }
+    rc_norm(k); return v;
+}
+static unsigned rc_tree(Rc *k, uint16_t *p, int n) { unsigned m = 1; for (int i = 0; i < n; i++) m = m << 1 | rc_bit(k, p + m); return m - (1u << n); }
+static unsigned rc_rtree(Rc *k, uint16_t *p, int n) {
+    unsigned m = 1, s = 0;
+    for (int i = 0; i < n; i++) { unsigned b = rc_bit(k, p + m); m = m << 1 | b; s |= b << i; }
+    return s;
+}
+typedef struct { uint16_t ch, ch2, lo[16][8], mid[16][8], hi[256]; } LzLen;
+static unsigned rc_len(Rc *k, LzLen *l, unsigned ps) {
+    if (!rc_bit(k, &l->ch)) return rc_tree(k, l->lo[ps], 3);
+    if (!rc_bit(k, &l->ch2)) return 8 + rc_tree(k, l->mid[ps], 3);
+    return 16 + rc_tree(k, l->hi, 8);
+}
+typedef struct {
+    uint16_t match[12 << 4], rep[12], g0[12], g1[12], g2[12], long0[12 << 4], slot[4][64], pos[115], align[16];
+    LzLen ml, rl; uint16_t lit[0x300 << 4];
+} LzP;
+static size_t lzma_dec(const uint8_t *s, size_t sn, uint8_t *d, size_t n, unsigned lc, unsigned lp, unsigned pb) {
+    if (lc + lp > 4 || pb > 4 || sn < 5 || s[0]) return 0;
+    LzP *P = malloc(sizeof *P); if (!P) return 0;
+    for (uint16_t *q = (uint16_t *)P; q < (uint16_t *)(P + 1); q++) *q = 1024;
+    Rc k = { s + 5, s + sn, 0xFFFFFFFFu, (uint32_t)s[1] << 24 | s[2] << 16 | s[3] << 8 | s[4] };
+    size_t o = 0; uint32_t r0 = 0, r1 = 0, r2 = 0, r3 = 0; unsigned st = 0, pm = (1u << pb) - 1, lm = (1u << lp) - 1;
+    while (o < n) {
+        unsigned ps = o & pm, len;
+        if (!rc_bit(&k, &P->match[st << 4 | ps])) {
+            uint16_t *p = P->lit + 0x300 * (((o & lm) << lc) + (o ? d[o - 1] >> (8 - lc) : 0));
+            unsigned y = 1;
+            if (st >= 7) {
+                if (r0 >= o) break;
+                unsigned mb = d[o - r0 - 1];
+                do { unsigned b = mb >> 7 & 1, v; mb <<= 1; v = rc_bit(&k, p + ((1 + b) << 8) + y); y = y << 1 | v; if (v != b) break; }
+                while (y < 0x100);
+            }
+            while (y < 0x100) y = y << 1 | rc_bit(&k, p + y);
+            d[o++] = (uint8_t)y; st = st < 4 ? 0 : st < 10 ? st - 3 : st - 6;
+            continue;
+        }
+        if (rc_bit(&k, &P->rep[st])) {
+            if (!o) break;
+            if (!rc_bit(&k, &P->g0[st])) {
+                if (!rc_bit(&k, &P->long0[st << 4 | ps])) { st = st < 7 ? 9 : 11; d[o] = d[o - r0 - 1]; o++; continue; }
+            } else {
+                uint32_t t;
+                if (!rc_bit(&k, &P->g1[st])) t = r1;
+                else { if (!rc_bit(&k, &P->g2[st])) t = r2; else { t = r3; r3 = r2; } r2 = r1; }
+                r1 = r0; r0 = t;
+            }
+            len = rc_len(&k, &P->rl, ps); st = st < 7 ? 8 : 11;
+        } else {
+            r3 = r2; r2 = r1; r1 = r0;
+            len = rc_len(&k, &P->ml, ps); st = st < 7 ? 7 : 10;
+            unsigned sl = rc_tree(&k, P->slot[len < 3 ? len : 3], 6);
+            if (sl < 4) r0 = sl;
+            else {
+                unsigned nd = (sl >> 1) - 1; r0 = (2 | (sl & 1)) << nd;
+                if (sl < 14) r0 += rc_rtree(&k, P->pos + r0 - sl, nd);
+                else {
+                    uint32_t v = 0;
+                    for (nd -= 4; nd--;) { k.r >>= 1; uint32_t t = k.c >= k.r; if (t) k.c -= k.r; v = v << 1 | t; rc_norm(&k); }
+                    r0 += v << 4; r0 += rc_rtree(&k, P->align, 4);
+                }
+            }
+            if (r0 == 0xFFFFFFFFu) break;   // end marker
+        }
+        if (r0 >= o) break;
+        for (len += 2; len-- && o < n; o++) d[o] = d[o - r0 - 1];   // a match may overlap its own output
     }
-    return o - d;
+    free(P);
+    return o == n ? (size_t)(k.s - s) : 0;
 }
 
 // ---------------- resident weights (qe --serve / --attach) ----------------
@@ -121,10 +187,12 @@ static UpJob up_jobs[512]; static int up_n, up_group; static CUdeviceptr up_next
 static uint8_t *lz_img; static pthread_t lz_th;
 static void *lz_thread(void *a) {
     (void)a; const uint32_t *h = (const uint32_t *)qe_ptx;
-    size_t raw = 0, hl = 4 * (1 + (size_t)h[0]);
+    size_t raw = 0, hl = 4 * (2 + (size_t)h[0]);
     for (uint32_t i = 0; i < h[0]; i++) raw += h[1 + i];
+    uint32_t pr = h[1 + h[0]];
     lz_img = aligned_alloc(16, raw);
-    if (h[0] != 3 || lz_dec((const uint8_t *)qe_ptx + hl, (size_t)(qe_ptx_end - qe_ptx) - hl, lz_img) != raw) {
+    if (h[0] != 3 || !lzma_dec((const uint8_t *)qe_ptx + hl, (size_t)(qe_ptx_end - qe_ptx) - hl, lz_img, raw,
+                               pr & 255, pr >> 8 & 255, pr >> 16 & 255)) {
         fprintf(stderr, "qe: corrupt embedded kernels\n"); exit(1);
     }
     return NULL;
