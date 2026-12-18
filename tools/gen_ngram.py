@@ -9,7 +9,7 @@ deltas of the sorted 2-token keys a * 151936 + b (u64); n2 3-byte next tokens. T
 usage: gen_ngram.py OUT corpus.txt"""
 import struct, sys
 from collections import Counter, defaultdict
-NMIN, TH, V = 6, 0.3, 151936
+NMIN, TH, V = 4, 0.25, 151936
 
 def varint(x):
     o = bytearray()

@@ -8,10 +8,10 @@ Date: 2026-12-17. Raw data: `results/*.json`.
 
 1000× over Ollama is **not physically reachable on this GPU for any throughput or energy metric**.
 `proofs/Roofline.lean` proves this from constants measured on this machine (table below). The only
-metric that reaches 1000× is binary size: `qe` is 265,120 B (kernels and an n-gram draft table embedded LZMA-compressed), against
-703,507,162 B for Ollama's binary and libraries (2,654×). The engine beats Ollama single-stream by 1.49× (1.26× at
+metric that reaches 1000× is binary size: `qe` is 363,424 B (kernels and an n-gram draft table embedded LZMA-compressed), against
+703,507,162 B for Ollama's binary and libraries (1,936×). The engine beats Ollama single-stream by 1.51× (1.26× at
 one pass per token, without its exact speculative decoding),
-batched by 2.78× (best vs best; 2.51× without prompt-prefix sharing), starts 8.3× faster (0.53 s spawn → first token), uses less VRAM
+batched by 2.78× (best vs best; 2.50× without prompt-prefix sharing), starts 8.3× faster (0.53 s spawn → first token), uses less VRAM
 (4,598 vs 4,744 MiB) and 4.3× less host memory single-stream (240 MB vs 1.02 GB RSS), reaching 83% of the one-pass-per-token bandwidth ceiling single-stream. Batched output is token-identical
 to single-stream output at every batch size (32 prompts × 64 tokens, B = 2..64).
 
@@ -21,28 +21,28 @@ Ceilings are the Lean theorems in `proofs/Roofline.lean`. "Needed" is 1000 × Ol
 
 | Metric | Ollama | qe | qe / Ollama | Proven ceiling | Ceiling / Ollama | 1000× reachable? | Theorem |
 |---|---|---|---|---|---|---|---|
-| Single-stream tok/s (one pass per token) | 63.93 | **80.28** | 1.26× | 96.26 | 1.51× | **No** (needs 63,930) | `single_ceiling`, `single_not_1000x` |
-| Single-stream tok/s, any schedule (speculative decoding) | 63.93 | **95.47** (prompt lookup + n-gram table, exact) | 1.49× | 9,661 | 151× | **No** | `compute_ceiling`, `single_not_1000x_any_schedule` |
-| Batched aggregate tok/s (best N) | 427.4 (N=16) | **1190.0** (N=32) | 2.78× | 9,661 | 22.6× | **No** (needs 427,400) | `batched_not_1000x` |
+| Single-stream tok/s (one pass per token) | 63.93 | **80.39** | 1.26× | 96.26 | 1.51× | **No** (needs 63,930) | `single_ceiling`, `single_not_1000x` |
+| Single-stream tok/s, any schedule (speculative decoding) | 63.93 | **96.32** (prompt lookup + n-gram table, exact) | 1.51× | 9,661 | 151× | **No** | `compute_ceiling`, `single_not_1000x_any_schedule` |
+| Batched aggregate tok/s (best N) | 427.4 (N=16) | **1189.8** (N=32) | 2.78× | 9,661 | 22.6× | **No** (needs 427,400) | `batched_not_1000x` |
 | Single-stream tok/J | 0.321 | **0.404** | 1.26× | 4.315 (one pass per token) | 13.4× | **No** (needs 320.8) | `single_energy_not_1000x` |
-| Single-stream tok/J, any schedule | 0.321 | **0.487** (prompt lookup + n-gram table) | 1.52× | 161 | 502× | **No** | `single_energy_not_1000x_any_schedule` |
-| Batched tok/J (best N) | 2.246 (N=16) | **6.025** (N=32) | 2.68× | 161 | 72× | **No** (needs 2,246) | `batched_energy_not_1000x` |
+| Single-stream tok/J, any schedule | 0.321 | **0.486** (prompt lookup + n-gram table) | 1.51× | 161 | 502× | **No** | `single_energy_not_1000x_any_schedule` |
+| Batched tok/J (best N) | 2.246 (N=16) | **6.030** (N=32) | 2.68× | 161 | 72× | **No** (needs 2,246) | `batched_energy_not_1000x` |
 | Start → first token (spawn, warm page cache) | 4.358 s | **0.527 s** | 8.3× faster | ≥ 46.6 ms | 94× | **No** (needs 4.4 ms) | `startup_floor`, `startup_not_1000x` |
 | VRAM (per process) | 4,744 MiB (ctx 512/slot) | **4,598 MiB** (ctx sized per request) | 0.97× | 1000× less forces ≤ 3.44 tok/s | n/a | **No** at ≥ 1/10 of Ollama's speed | `vram_1000x_ceiling`, `vram_not_1000x` |
 | Host RSS | 1.02 GB | **240 MB** single-stream (token_embd rows read from the file per position; also batches ≤ 4: 589 → 249 MB at B = 4; larger batches keep the 350 MB table pinned: 596–608 MB) | 4.3× smaller | no proof (mostly the CUDA driver context) | n/a | not decided | n/a |
-| Binary + libraries | 703.5 MB | **265.1 KB** | **2,654× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
+| Binary + libraries | 703.5 MB | **363.4 KB** | **1,936× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
 
 Batched sweep (aggregate tok/s and tok/J, same 3 prompts cycled, 256 tokens each; run-to-run spread ~1.5%; N = 1 is
 the single-stream path with speculative decoding, prompt 0 only, prefill included):
 
 | N | Ollama tok/s | qe tok/s | ratio | Ollama tok/J | qe tok/J |
 |---|---|---|---|---|---|
-| 1 | 63.4 | 94.2 | 1.49 | 0.318 | 0.478 |
-| 2 | 108.2 | 168.1 | 1.55 | 0.545 | 0.875 |
-| 4 | 140.3 | 310.0 | 2.21 | 0.707 | 1.565 |
-| 8 | 164.9 | 513.7 | 3.12 | 0.838 | 2.603 |
-| 16 | 427.4 | 801.4 | 1.88 | 2.246 | 4.062 |
-| 32 | 254.9 | 1190.0 | 4.67 | 2.026 | 6.025 |
+| 1 | 63.4 | 94.4 | 1.49 | 0.318 | 0.480 |
+| 2 | 108.2 | 168.4 | 1.56 | 0.545 | 0.863 |
+| 4 | 140.3 | 312.4 | 2.23 | 0.707 | 1.579 |
+| 8 | 164.9 | 514.4 | 3.12 | 0.838 | 2.608 |
+| 16 | 427.4 | 802.9 | 1.88 | 2.246 | 4.055 |
+| 32 | 254.9 | 1189.8 | 4.67 | 2.026 | 6.030 |
 
 Long context (single stream, `--raw` prompt of repeated words, 128 generated tokens; f16 KV): attention reads
 147 KB of K/V per position per token, and the one-CTA-per-head attention kernel was latency-bound, not
@@ -116,10 +116,10 @@ Drafting 7 tokens into 8-row steps (the GEMM path), or drafting on 1-token match
 
 N-gram draft table (2026-12-18). When the text has no 4..2-token match (101–145 of ~200 steps per bench prompt), the
 draft comes from a table embedded in the binary: the most frequent next token after 2 tokens, else after 1, in qe's
-own greedy output on 2,435 prompts (`tools/ngram_prompts.json`: other topics and tasks than `bench/prompts.json`'s,
+own greedy output on 2,921 prompts (`tools/ngram_prompts.json`: other topics and tasks than `bench/prompts.json`'s,
 with every prompt about caches, CPUs, latency, CSV or Curitiba removed; `make ngram` regenerates it, ~10 min of GPU;
-935k tokens), kept where it followed the context in ≥ 30% of ≥ 6 occurrences (7,112 + 15,956 contexts, 111.9 KB raw,
-~76 KB compressed). A chain of 3 confident tokens drafts a 4-row step, else 1 token a
+1.12M tokens), kept where it followed the context in ≥ 25% of ≥ 4 occurrences (12,812 + 40,619 contexts, 255.9 KB raw,
+~172 KB compressed). A chain of 3 confident tokens drafts a 4-row step, else 1 token a
 2-row step; with no table entry the in-text follower of the last token is drafted as before. The output is unchanged
 (the same verification); `QE_NONGRAM=1` turns the table off. Simulated on recorded ids first (`build/sim_tab*.py`,
 cost model 1 / 1.041 / 1.12 per 1/2/4-row step): bench 1.080 → 1.119 tokens per step-cost, held-out corpus halves
@@ -137,7 +137,14 @@ runs), but mostly on the Portuguese bench prompt (90.39 → 94.66; the others +0
 the earlier prompts alone the simulated gain is +0.3% (1.3188 → 1.3230), so this round buys Portuguese coverage rather
 than a general improvement. Batched B = 4 297.5 → 310.0 tok/s; +12.3 KB of binary. Removing the 15 prompts near the bench's topics (8 on caching, 7 on CSV files)
 changed the simulated bench gain by −0.2% only (1.1321 → 1.1302 on the previous corpus). `tests/test_spec.py` also checks that the table loads and that its drafts are taken and
-accepted on prose (an off-by-one table value, or accepting table drafts unchecked, fails it). Cost: binary 187 → 265 KB.
+accepted on prose (an off-by-one table value, or accepting table drafts unchecked, fails it). A sixth round (2,921 prompts) added 486: Portuguese history, science and civics topics,
+how-tos, code tasks in 12 languages, and English explanations. 55 generated prompts were dropped before use because
+they were close to the Portuguese bench prompt (other cities' histories, immigration, colonization, urban topics), which
+alone had lifted its simulated rate 1.16 → 1.32. At ≥ 30% of ≥ 6 the round gave +0.1% measured (96.34 → 96.47; held-out
+simulation +0.8%). The larger corpus supports looser pruning: ≥ 25% of ≥ 4 simulates +1.7% over ≥ 30% of ≥ 6 on
+held-out output (1.3343 → 1.3564), and measured +1.0% (96.19 → 97.12 mean of the bench prompt medians, 7 interleaved
+runs: 95.42/98.54/94.62 → 95.52/96.36/99.49; the CSV prompt loses 2.2%, the Portuguese one gains 5.1%), batched B = 4
+309.5 → 312.3 (5 runs), startup unchanged (0.610 vs 0.613 s, 7 runs). Cost: binary 187 → 363 KB.
 
 Batched speculative decoding (graph batches ≤ 4, default; `QE_NOSPEC=1` off). Each sequence drafts as above, and one
 step runs every sequence's rows (slot s, positions len-1..len-1+d), at most 4 rows per sequence for B ≤ 2 and 2 for
@@ -376,7 +383,7 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   (`tests/test_prefill.py` checks nested prefixes over three levels against lock-step decoding, and catches a copy
   one position short). The benchmark cycles 3 prompts over the N sequences, as the Ollama run did, so at N = 32
   only 3 prompts are prefilled: prefill 0.95 → 0.13 s (N = 32: 947.3 → 1052.2 tok/s when it was added).
-  `QE_NOSHARE=1` turns it off; `results/engine.json` keeps that run as `batched32_noshare` (1017.8 tok/s, 2.38× Ollama's
+  `QE_NOSHARE=1` turns it off; `results/engine.json` keeps that run as `batched32_noshare` (1070.4 tok/s, 2.50× Ollama's
   best). Whether Ollama's runner reuses K/V across concurrent requests was not measured, so the conservative
   like-for-like batched ratio is 2.38×.
 - Prefill (single-stream and batched) packs prompt positions of all sequences into 32-row steps (a row's KV slot
