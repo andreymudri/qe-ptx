@@ -107,6 +107,10 @@ position 512. A row pair that straddles two sequences runs two passes. Decode on
 
 `test_spec` forces these graphs for B = 2, 3 and 4 against `QE_NOSPEC`.
 
+B = 16 with 32-row speculative steps still loses at long context. With 16 prompts of ~560 tokens (KV for longer ones
+does not fit next to the weights), decode ran at 701.0 tok/s without speculation, 629.4 with it, and 571.2 with it
+but without row sharing.
+
 Short contexts lose, and the bench prompts never reach position 512. Always on, the mean dropped 99.51 → 98.32 with
 the threshold at 128 and → 99.24 at 256. The 512-thread CTA is slower than `attn_decode`'s while attention is small.
 Not kept:
