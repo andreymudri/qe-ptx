@@ -38,11 +38,18 @@ CUdeviceptr cu_upload_weight(const GTensor *t);
 Q8Buf cu_q8_alloc(int n);
 // Bulk upload of tensors (file -> device) by `threads` pread workers through pinned buffers; 2-D Q4_K / Q6_K tensors
 // (matmul weights; the embedding table is uploaded separately) are repacked on the GPU (repack_q{4,6}k_il). base = the file mapping the tensors' data pointers point into.
-typedef struct { const GTensor *t; CUdeviceptr dst; } UpJob;
+// group: -1 for tensors before the layers, else the layer; the async upload marks each group's completion when groups
+// are non-decreasing in file order (else only the whole upload)
+typedef struct { const GTensor *t; CUdeviceptr dst; int group; } UpJob;
 // 2 MB-aligned anonymous memory advised for transparent huge pages; cu_thp_pin faults it in and registers it
 void *cu_thp_alloc(size_t n);
 void cu_thp_pin(void *p, size_t n, int devmap);
-void cu_upload_all(Cu *cu, int fd, const uint8_t *base, const UpJob *jobs, int n, int threads);
+void cu_upload_all(Cu *cu, int fd, const uint8_t *base, const UpJob *jobs, int n, int threads);   // start + finish
+typedef struct UpRun UpRun;
+UpRun *cu_upload_start(Cu *cu, int fd, const uint8_t *base, const UpJob *jobs, int n, int threads, int ngroups);
+// st waits on the device for every chunk of groups <= g (blocks the host until they have been issued)
+void cu_upload_wait_group(UpRun *r, int g, CUstream st);
+void cu_upload_finish(UpRun *r);   // join the workers (every copy and repack done), free
 
 // launchers (all async on cu->st)
 // B = number of sequences (grid.y); per-sequence buffers are contiguous. ctx = KV/prompt slots per sequence.

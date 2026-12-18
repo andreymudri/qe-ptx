@@ -51,6 +51,7 @@ static int res_find(const char *model, uint64_t arena, ResHdr *out, const char *
     return 1;
 }
 int engine_serve(Engine *e, const char *model) {
+    engine_upload_join(e);
     ResHdr r; res_ident(model, &r);
     r.arena = e->res_arena; r.embd_off = e->res_embd_off; r.pid = getpid();
     CK(cuIpcGetMemHandle(&r.h, e->arena));
@@ -74,14 +75,14 @@ static const int GRAPH_B[QE_NGRAPH] = {1, 2, 4, 8, 16, 32, 64};
 static int graph_round(int B) { int i = 0; while (i < QE_NGRAPH - 1 && GRAPH_B[i] < B) i++; return GRAPH_B[i]; }
 
 // Weights are sub-allocated from one device arena; uploads are queued and run in bulk (cu_upload_all).
-static UpJob up_jobs[512]; static int up_n; static CUdeviceptr up_next;
+static UpJob up_jobs[512]; static int up_n, up_group; static CUdeviceptr up_next;
 static void *cu_init_thread(void *a) { Engine *e = a; cu_init(&e->cu, qe_ptx, qe_ptx_mma, qe_ptx_mv); return NULL; }
 
 static CUdeviceptr up(Engine *e, const GTensor *t, int *type) {
     if (type) *type = t->type;
     e->weight_bytes += t->nbytes;
     CUdeviceptr d = up_next; up_next += (t->nbytes + 255) & ~(size_t)255;
-    up_jobs[up_n++] = (UpJob){t, d};
+    up_jobs[up_n++] = (UpJob){t, d, up_group};
     return d;
 }
 
@@ -147,6 +148,9 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int head) {
     prof(e, "embed");
     for (int l = 0; l < c->n_layer; l++) {
         DevLayer *L = &e->L[l];
+        if (e->pipe_wait) {   // pipelined load: layer l's weights have landed (events time the wait, see engine_generate)
+            CK(cuEventRecord(e->wev[2 * l], cu->st)); cu_upload_wait_group(e->up, l, cu->st); CK(cuEventRecord(e->wev[2 * l + 1], cu->st));
+        }
         if (B < 8 && !getenv("QE_NOMULTI")) {   // q, k, v in one launch; at B = 1 with the rmsnorm inside it
             CUdeviceptr ww[3] = {L->q, L->k, L->v}, yy[3] = {e->q, e->k, e->v}; int rr[3] = {QD, KVD, KVD}, ty[3] = {L->tq, L->tk, L->tv};
             if (B == 1) k_matvec_multi_norm(cu, 3, D, e->x, L->attn_norm, c->eps, ty, ww, rr, yy);
@@ -227,13 +231,20 @@ static void prof_step(Engine *e, int B) {
 }
 
 // prefill rows for a chunk of m positions: 2, 4, or a GEMM batch (8, 16, 32, 64)
+// pipelined load (engine_load returns while the weights upload): wait for the rest of the upload, then drop the file
+void engine_upload_join(Engine *e) {
+    if (!e->up) return;
+    cu_upload_finish(e->up); e->up = NULL;   // the workers synchronize their streams: every weight is on the device
+    gguf_close(&e->g);
+    e->load_s = now() - e->t_load0;
+}
 static int prefill_rows(int m) { int B = 2; while (B < m) B *= 2; return B; }
 // Prefill graph for B consecutive prompt positions of sequence 0 (state in e->pstate)
 static CUgraphExec prefill_graph(Engine *e, int B) {
     int i = B == 2 ? 0 : B == 4 ? 1 : 1 + B / 8;
     if (!e->pre[i]) {
         CUgraph graph;
-        CK(cuStreamBeginCapture(e->cu.st, CU_STREAM_CAPTURE_MODE_GLOBAL));
+        CK(cuStreamBeginCapture(e->cu.st, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
         enqueue_body(e, B, e->pstate, 0);
         CK(cuStreamEndCapture(e->cu.st, &graph));
         CK(cuGraphInstantiate(&e->pre[i], graph, 0));
@@ -264,7 +275,14 @@ static void prefill(Engine *e, int ns, const int *const *p, const int *np) {
         int B = prefill_rows(m);
         for (int i = m; i < B; i++) memcpy(st + 4 * i, st + 4 * (m - 1), 16);
         CK(cuMemcpyHtoDAsync(e->pstate, st, 16 * B, e->cu.st));   // pageable: staged before return, st reusable
-        CK(cuGraphLaunch(prefill_graph(e, B), e->cu.st));
+        if (e->up) {   // load still uploading: the same launches, un-captured, each layer after its weights land
+            if (!e->wev) {
+                e->wev = malloc(sizeof(CUevent) * 2 * e->w.c.n_layer);
+                for (int l = 0; l < 2 * e->w.c.n_layer; l++) CK(cuEventCreate(&e->wev[l], 0));
+            }
+            e->pipe_waited = 1; e->pipe_wait = 1; enqueue_body(e, B, e->pstate, 0); e->pipe_wait = 0;
+            engine_upload_join(e);
+        } else CK(cuGraphLaunch(prefill_graph(e, B), e->cu.st));
         m = 0;
     }
 }
@@ -274,7 +292,7 @@ static CUgraphExec graph_for(Engine *e, int B) {
     if (i == QE_NGRAPH || B > e->bmax) { fprintf(stderr, "batch %d unsupported (bmax %d)\n", B, e->bmax); exit(1); }
     if (!e->step[i]) {
         CUgraph graph;
-        CK(cuStreamBeginCapture(e->cu.st, CU_STREAM_CAPTURE_MODE_GLOBAL));
+        CK(cuStreamBeginCapture(e->cu.st, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
         enqueue_step(e, B);
         CK(cuStreamEndCapture(e->cu.st, &graph));
         CK(cuGraphInstantiate(&e->step[i], graph, 0));
@@ -319,6 +337,7 @@ int engine_ctx(Engine *e, int ctx) {
 int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     double t0 = now();
     memset(e, 0, sizeof *e);
+    e->t_load0 = t0;
     if (bmax > 64) { fprintf(stderr, "bmax > 64 unsupported\n"); return -1; }
     bmax = graph_round(bmax);
     e->bmax = bmax;
@@ -361,18 +380,25 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     if (attach) CK(cuIpcOpenMemHandle(&e->arena, rh.h, CU_IPC_MEM_LAZY_ENABLE_PEER_ACCESS));
     else CK(cuMemAlloc(&e->arena, arena));
     e->res_arena = arena; e->res_embd_off = embd_off; up_next = e->arena; up_n = 0;
+    up_group = -1;
     e->out_norm = up(e, e->w.out_norm, NULL);
     e->out = up(e, e->w.out, &e->t_out);
     e->L = calloc(c->n_layer, sizeof(DevLayer));
     for (int l = 0; l < c->n_layer; l++) {
         const LayerW *W = &e->w.L[l]; DevLayer *L = &e->L[l];
+        up_group = l;
         L->attn_norm = up(e, W->attn_norm, NULL); L->ffn_norm = up(e, W->ffn_norm, NULL);
         L->q_norm = up(e, W->q_norm, NULL); L->k_norm = up(e, W->k_norm, NULL);
         L->q = up(e, W->q, &L->tq); L->k = up(e, W->k, &L->tk); L->v = up(e, W->v, &L->tv); L->o = up(e, W->o, &L->to);
         L->gate = up(e, W->gate, &L->tg); L->up = up(e, W->up, &L->tu); L->down = up(e, W->down, &L->td);
     }
     double tu = now();
-    if (!attach) cu_upload_all(&e->cu, e->g.fd, e->g.base, up_jobs, up_n, getenv("QE_UPTHREADS") ? atoi(getenv("QE_UPTHREADS")) : 2);
+    // pipelined load: return while uploading; the first prefill runs each layer once its weights land (engine_upload_join)
+    int pipe = !attach && !serve && !getenv("QE_NOPIPE");
+    if (!attach) {
+        e->up = cu_upload_start(&e->cu, e->g.fd, e->g.base, up_jobs, up_n, getenv("QE_UPTHREADS") ? atoi(getenv("QE_UPTHREADS")) : 2, c->n_layer);
+        if (!pipe) { cu_upload_finish(e->up); e->up = NULL; }
+    }
     double tj = now();
     if (!attach) pthread_join(eth, NULL);
     for (int i = 0; i < npf; i++) pthread_join(pth[i], NULL);
@@ -395,8 +421,7 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     double td = now();
     if (ctx > 0 && engine_ctx(e, ctx)) return -1;
     // weights live on the GPU and the tokenizer copied its strings: drop the 5 GB file mapping
-    gguf_close(&e->g);
-    e->load_s = now() - t0;
+    if (!e->up) { gguf_close(&e->g); e->load_s = now() - t0; }
     if (getenv("QE_TIMING"))
         fprintf(stderr, "[load] open+tok %.3f  cu_init %.3f  alloc+kv %.3f  upload %.3f  bufs %.3f  graph+close %.3f\n",
                 ta - t0, tb - ta, tu - tb, tc - tu, td - tc, now() - td);
@@ -412,10 +437,12 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
     cu_h2d(e->prompt, prompt, sizeof(int) * np);
     cu_h2d(e->state, st, 16);
     prefill_capture(e, np - 1);
+    if (getenv("QE_PROFILE")) engine_upload_join(e);
     if (getenv("QE_PROFILE")) { cu_h2d(e->state, st, 16); prof_step(e, 1); cu_h2d(e->state, st, 16); }
     CUevent ev0, ev1, ev2; CK(cuEventCreate(&ev0, 0)); CK(cuEventCreate(&ev1, 0)); CK(cuEventCreate(&ev2, 0));
     CK(cuEventRecord(ev0, cu->st));
     prefill(e, 1, &prompt, &np);                // KV of positions 0..np-2
+    engine_upload_join(e);                      // np = 1: no prefill ran; the step below needs every weight
     CK(cuGraphLaunch(g, cu->st));               // last prompt token -> hist[np] = first generated token
     CK(cuEventRecord(ev1, cu->st));
     CK(cuEventSynchronize(ev1));                // first token ready: wall-clock mark for startup measurements
@@ -439,12 +466,17 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
     CK(cuEventSynchronize(ev2));
     if (!on_token && !stop_eos) cu_d2h(out, e->hist + 4 * np, sizeof(int) * n);
     float a, b; CK(cuEventElapsedTime(&a, ev0, ev1)); CK(cuEventElapsedTime(&b, ev1, ev2));
+    if (e->pipe_waited) {   // prefill time without the device's waits for the upload (they belong to the load)
+        for (int l = 0; l < e->w.c.n_layer; l++) { float w; CK(cuEventElapsedTime(&w, e->wev[2 * l], e->wev[2 * l + 1])); a -= w; }
+        e->pipe_waited = 0;
+    }
     *t_prefill = a * 1e-3; *t_decode = b * 1e-3;
     cuEventDestroy(ev0); cuEventDestroy(ev1); cuEventDestroy(ev2);
     return n;
 }
 
 void engine_generate_batch(Engine *e, int B, const int *const *prompts, const int *np, int n_gen, int *out, double *t_total) {
+    engine_upload_join(e);
     int Bg = graph_round(B);   // graph batch; padding sequences repeat sequence 0
     if (Bg > e->bmax) { fprintf(stderr, "batch %d > bmax %d\n", B, e->bmax); exit(1); }
     int maxnp = 0;

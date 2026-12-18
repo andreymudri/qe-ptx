@@ -274,15 +274,28 @@ void cu_thp_pin(void *p, size_t n, int devmap) {
 #define UP_CHUNK ((size_t)2 << 20)
 #define UP_NBUF 4
 typedef struct { const UpJob *j; size_t b0, b1; } UpChunk;
-typedef struct { Cu *cu; int fd; const uint8_t *base; UpChunk *ch; int nch, next; pthread_mutex_t mu; } UpCtx;
+// Completion marks: worker w records evc/evk[w*G + k] (its copy / repack stream) once it has issued all its chunks of
+// group k-1 (k = group + 1), then publishes pub[w] = k + 1 (marks done). Chunks are claimed in file order, so with non-decreasing
+// groups that is when it claims a chunk of a later group (or runs out); each mark covers all earlier work of its stream.
+struct UpRun {
+    Cu *cu; int fd; const uint8_t *base; UpChunk *ch; int nch, next; pthread_mutex_t mu; pthread_cond_t cv;
+    int nth, wid, G, mono; int pub[16]; CUevent *evc, *evk; pthread_t th[16];
+};
+typedef struct UpRun UpCtx;
 
 static void read_full(int fd, void *dst, size_t n, size_t off) {
     size_t got = 0;
     while (got < n) { ssize_t r = pread(fd, (uint8_t *)dst + got, n - got, off + got); if (r <= 0) { perror("pread"); exit(1); } got += r; }
 }
 
+static void up_publish(UpCtx *u, int w, int k, CUstream s, CUstream sk) {
+    CK(cuEventRecord(u->evc[w * u->G + k], s)); CK(cuEventRecord(u->evk[w * u->G + k], sk));
+    pthread_mutex_lock(&u->mu); u->pub[w] = k + 1; pthread_cond_broadcast(&u->cv); pthread_mutex_unlock(&u->mu);
+}
 static void *up_worker(void *arg) {
     UpCtx *u = arg;
+    pthread_mutex_lock(&u->mu); int w = u->wid++; pthread_mutex_unlock(&u->mu);
+    int done = 0;   // groups (k) published so far
     CK(cuCtxSetCurrent(u->cu->ctx));
     // copies on s, repacks on sk: a copy never queues behind a repack kernel, so the DMA engine stays busy
     // (one stream for both: 11.8 GB/s; split: see docs/REPORT.md). ev[b]: copy out of buf[b] done (host reuse);
@@ -298,6 +311,7 @@ static void *up_worker(void *arg) {
         pthread_mutex_lock(&u->mu); int i = u->next++; pthread_mutex_unlock(&u->mu);
         if (i >= u->nch) break;
         const UpChunk *c = &u->ch[i]; const GTensor *t = c->j->t; size_t n = c->b1 - c->b0;
+        if (u->mono) while (done < c->j->group + 1) up_publish(u, w, done++, s, sk);
         int b = k % UP_NBUF;
         CK(cuEventSynchronize(ev[b]));   // the previous copy out of this buffer has finished
         read_full(u->fd, buf[b], n, (size_t)(t->data - u->base) + c->b0);
@@ -318,6 +332,7 @@ static void *up_worker(void *arg) {
         }
         CK(cuEventRecord(ev[b], s));
     }
+    while (done < u->G) up_publish(u, w, done++, s, sk);
     CK(cuStreamSynchronize(s)); CK(cuStreamSynchronize(sk));
     for (int i = 0; i < UP_NBUF; i++) { CK(cuMemHostUnregister(buf[i])); CK(cuEventDestroy(ev[i])); CK(cuEventDestroy(kev[i])); if (scr[i]) CK(cuMemFree(scr[i])); }
     CK(cuStreamDestroy(s)); CK(cuStreamDestroy(sk));
@@ -330,18 +345,44 @@ static int up_cmp(const void *x, const void *y) {
     size_t oa = (size_t)(a->j->t->data - up_base) + a->b0, ob = (size_t)(b->j->t->data - up_base) + b->b0;
     return oa < ob ? -1 : oa > ob;
 }
-void cu_upload_all(Cu *cu, int fd, const uint8_t *base, const UpJob *jobs, int n, int threads) {
+UpRun *cu_upload_start(Cu *cu, int fd, const uint8_t *base, const UpJob *jobs, int n, int threads, int ngroups) {
+    if (threads > 16) threads = 16;
+    if (threads < 1) threads = 1;
     int cap = 0; for (int i = 0; i < n; i++) cap += (int)(jobs[i].t->nbytes / (UP_CHUNK / 2)) + 2;
-    UpCtx u = {cu, fd, base, malloc(sizeof(UpChunk) * cap), 0, 0, PTHREAD_MUTEX_INITIALIZER};
+    UpRun *u = calloc(1, sizeof *u);
+    *u = (UpRun){cu, fd, base, malloc(sizeof(UpChunk) * cap), 0, 0, PTHREAD_MUTEX_INITIALIZER, PTHREAD_COND_INITIALIZER};
     for (int i = 0; i < n; i++) {
         const GTensor *t = jobs[i].t;
         size_t unit = !is_il(t) ? 4096 : t->type == GT_Q6_K ? sizeof(BlockQ6K) : 144, step = UP_CHUNK / unit * unit;
         for (size_t b = 0; b < t->nbytes; b += step)
-            u.ch[u.nch++] = (UpChunk){&jobs[i], b, b + step < t->nbytes ? b + step : t->nbytes};
+            u->ch[u->nch++] = (UpChunk){&jobs[i], b, b + step < t->nbytes ? b + step : t->nbytes};
     }
-    up_base = base; qsort(u.ch, u.nch, sizeof(UpChunk), up_cmp);   // file order: cold reads stay sequential (1.81 -> 1.53 s)
-    pthread_t th[16]; if (threads > 16) threads = 16;
-    for (int i = 0; i < threads; i++) pthread_create(&th[i], NULL, up_worker, &u);
-    for (int i = 0; i < threads; i++) pthread_join(th[i], NULL);
-    free(u.ch);
+    up_base = base; qsort(u->ch, u->nch, sizeof(UpChunk), up_cmp);   // file order: cold reads stay sequential (1.81 -> 1.53 s)
+    u->nth = threads; u->G = ngroups + 1; u->mono = 1;
+    for (int i = 0; i < u->nch; i++) {
+        int g = u->ch[i].j->group;
+        if (g < -1 || g >= ngroups || (i && g < u->ch[i - 1].j->group)) u->mono = 0;
+    }
+    u->evc = malloc(sizeof(CUevent) * threads * u->G); u->evk = malloc(sizeof(CUevent) * threads * u->G);
+    for (int i = 0; i < threads * u->G; i++) {
+        CK(cuEventCreate(&u->evc[i], CU_EVENT_DISABLE_TIMING)); CK(cuEventCreate(&u->evk[i], CU_EVENT_DISABLE_TIMING));
+    }
+    for (int i = 0; i < threads; i++) pthread_create(&u->th[i], NULL, up_worker, u);
+    return u;
+}
+void cu_upload_wait_group(UpRun *u, int g, CUstream st) {
+    int k = u->mono ? g + 1 : u->G - 1;
+    if (k >= u->G) k = u->G - 1;
+    pthread_mutex_lock(&u->mu);
+    for (;;) { int ok = u->wid == u->nth; for (int w = 0; w < u->nth && ok; w++) ok = u->pub[w] >= k + 1; if (ok) break; pthread_cond_wait(&u->cv, &u->mu); }
+    pthread_mutex_unlock(&u->mu);
+    for (int w = 0; w < u->nth; w++) { CK(cuStreamWaitEvent(st, u->evc[w * u->G + k], 0)); CK(cuStreamWaitEvent(st, u->evk[w * u->G + k], 0)); }
+}
+void cu_upload_finish(UpRun *u) {
+    for (int i = 0; i < u->nth; i++) pthread_join(u->th[i], NULL);
+    for (int i = 0; i < u->nth * u->G; i++) { CK(cuEventDestroy(u->evc[i])); CK(cuEventDestroy(u->evk[i])); }
+    free(u->evc); free(u->evk); free(u->ch); free(u);
+}
+void cu_upload_all(Cu *cu, int fd, const uint8_t *base, const UpJob *jobs, int n, int threads) {
+    cu_upload_finish(cu_upload_start(cu, fd, base, jobs, n, threads, 0));
 }

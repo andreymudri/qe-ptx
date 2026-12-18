@@ -32,6 +32,8 @@ typedef struct {
     double first_token_unix;   // CLOCK_REALTIME when the first generated token was ready (engine_generate)
     size_t weight_bytes;
     size_t res_arena, res_embd_off;   // arena bytes and token_embd's offset in it (resident mode)
+    UpRun *up; double t_load0; int pipe_wait, pipe_waited;   // pipelined load: upload still running after engine_load returns
+    CUevent *wev;   // [2 * layer]: around each layer's upload wait in the pipelined prefill (excluded from prefill time)
 } Engine;
 
 // qe --serve / --attach: 0 normal load, 1 load and export the weights (engine_serve), 2 map a server's weights
@@ -41,7 +43,10 @@ int engine_serve(Engine *e, const char *model_path);   // export the arena, wait
 
 // ctx = KV slots per sequence; 0 defers the ctx-sized buffers to engine_ctx (e.g. after tokenizing the prompt)
 int engine_load(Engine *e, const char *model_path, int ctx, int bmax);
-int engine_ctx(Engine *e, int ctx);   // allocate / grow to ctx slots (<= 4096)
+int engine_ctx(Engine *e, int ctx);
+// engine_load returns while the weights still upload (unless QE_NOPIPE, --serve or --attach); the first single-stream
+// prefill runs each layer as its weights land. Generation entry points call this; load_s is set when it completes.
+void engine_upload_join(Engine *e);   // allocate / grow to ctx slots (<= 4096)
 // Single sequence. Stops early at EOS if stop_eos. Returns number generated.
 // on_token (may be NULL) is called per generated token; it forces a per-token sync.
 int engine_generate(Engine *e, const int *prompt, int n_prompt, int n_gen, int stop_eos, int *out,
