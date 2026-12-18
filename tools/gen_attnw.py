@@ -48,4 +48,35 @@ for base, W in (("attn_decode", 2), ("attn_decode", 1), ("attn_decode_kv8", 1), 
     k = re.sub(r"\[red(\+\d+)?\]", lambda m: "[%wred" + (m.group(1) or "") + "]", k)
     assert not re.search(r"[\[ ](sc|part|red)[\];+]", k.split("%wsc, %wh, %wctx, %wsc;")[1]), "unconverted shared reference"
     out.append(k)
+# _long: the same kernels with the scores in global memory (p_sc: one ctx'-float slice per CTA, CTA (x, y) at slice
+# y * n_head + x), so ctx is capped by VRAM, not shared memory. Same instructions on the same values, so the output is
+# bit-identical to attn_decode's and the _w1 variants'; the scores (4 B per position and head against 512 B of K/V)
+# stay in L1/L2. Launch: grid (n_head, B), 256 threads, + p_sc.
+for base in ("attn_decode", "attn_decode_kv8", "attn_decode_leaf"):
+    a = src.index(f".visible .entry {base}("); e = src.index("\n}\n", a) + 3
+    k, name = src[a:e], f"{base}_long"
+    k = rep(k, f".visible .entry {base}(", f".visible .entry {name}(")
+    k = rep(k, ".param .u64 p_os)", ".param .u64 p_os, .param .u64 p_sc)")
+    k = rep(k, "\t.shared .align 16 .f32 sc[4096];\n", "\t.reg .b64 %rdsc, %rdscb;\n\t.reg .b32 %lsa, %lsb;\n")
+    first = k.index("\tld.param.")
+    k = k[:first] + "\n".join([
+        "\tmov.u32 %lsa, %ctaid.y;", "\tmov.u32 %lsb, %nctaid.x;", "\tmul.lo.u32 %lsa, %lsa, %lsb;",
+        "\tmov.u32 %lsb, %ctaid.x;", "\tadd.u32 %lsa, %lsa, %lsb;",
+        "\tld.param.u32 %lsb, [p_ctx];", "\tadd.u32 %lsb, %lsb, 3;", "\tand.b32 %lsb, %lsb, -4;",
+        "\tmul.wide.u32 %rdsc, %lsa, %lsb;", "\tshl.b64 %rdsc, %rdsc, 2;",
+        "\tld.param.u64 %rdscb, [p_sc];", "\tadd.u64 %rdscb, %rdscb, %rdsc;"]) + "\n" + k[first:]
+    pat = re.compile(r"\tmov\.u32 (%r\d+), sc;\n\tshl\.b32 (%r\d+), (%\w+), 2;\n\tadd\.u32 \1, \1, \2;\n")
+    parts, n = [], 0
+    ms = list(pat.finditer(k)); assert len(ms) == 27, len(ms)
+    for i, m in enumerate(ms):
+        if i == 0: parts.append(k[:m.start()])
+        parts.append(f"\tmul.wide.u32 %rdsc, {m.group(3)}, 4;\n\tadd.u64 %rdsc, %rdsc, %rdscb;\n")
+        seg = k[m.end():ms[i + 1].start() if i + 1 < len(ms) else len(k)]
+        seg, c1 = re.subn(r"ld\.shared\.f32 (%\w+), \[" + re.escape(m.group(1)) + r"\]", r"ld.global.f32 \1, [%rdsc]", seg)
+        seg, c2 = re.subn(r"st\.shared\.f32 \[" + re.escape(m.group(1)) + r"\]", "st.global.f32 [%rdsc]", seg)
+        assert c1 + c2 >= 1; n += c1 + c2
+        parts.append(seg)
+    k = "".join(parts)
+    assert n == 28 and not re.search(r"\bsc\b", k), n
+    out.append(k)
 open(P, "w").write(src + BEGIN + "".join(out) + END)

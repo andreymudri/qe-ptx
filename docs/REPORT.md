@@ -8,8 +8,8 @@ Date: 2026-12-17. Raw data: `results/*.json`.
 
 1000× over Ollama is **not physically reachable on this GPU for any throughput or energy metric**.
 `proofs/Roofline.lean` proves this from constants measured on this machine (table below). The only
-metric that reaches 1000× is binary size: `qe` is 523,176 B (kernels and an n-gram draft table embedded LZMA-compressed), against
-703,507,162 B for Ollama's binary and libraries (1,345×). The engine beats Ollama single-stream by 1.54× (1.26× at
+metric that reaches 1000× is binary size: `qe` is 531,368 B (kernels and an n-gram draft table embedded LZMA-compressed), against
+703,507,162 B for Ollama's binary and libraries (1,324×). The engine beats Ollama single-stream by 1.54× (1.26× at
 one pass per token, without its exact speculative decoding),
 batched by 2.81× (best vs best; 2.53× without prompt-prefix sharing), starts 8.2× faster (0.53 s spawn → first token), uses less VRAM
 (4,598 vs 4,744 MiB) and 4.6× less host memory single-stream (223 MB vs 1.02 GB RSS), reaching 83% of the one-pass-per-token bandwidth ceiling single-stream. Batched output is token-identical
@@ -30,7 +30,7 @@ Ceilings are the Lean theorems in `proofs/Roofline.lean`. "Needed" is 1000 × Ol
 | Start → first token (spawn, warm page cache) | 4.358 s | **0.535 s** | 8.1× faster | ≥ 46.6 ms | 94× | **No** (needs 4.4 ms) | `startup_floor`, `startup_not_1000x` |
 | VRAM (per process) | 4,744 MiB (ctx 512/slot) | **4,598 MiB** (ctx sized per request) | 0.97× | 1000× less forces ≤ 3.44 tok/s | n/a | **No** at ≥ 1/10 of Ollama's speed | `vram_1000x_ceiling`, `vram_not_1000x` |
 | Host RSS | 1.02 GB | **223 MB** single-stream (the upload staging buffers are unmapped after load, 248 → 232 MB; tokenizer pieces in one blob and its hash tables at ~0.58 load, 232 → 223 MB; a bare CUDA context alone is 193 MB; token_embd rows read from the file per position; also batches ≤ 8: 589 → 249 MB at B = 4, 602 → 272 MB at B = 8; larger batches keep the 350 MB table pinned: 596–608 MB) | 4.6× smaller | no proof (mostly the CUDA driver context) | n/a | not decided | n/a |
-| Binary + libraries | 703.5 MB | **523.2 KB** | **1,345× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
+| Binary + libraries | 703.5 MB | **531.4 KB** | **1,324× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
 
 Batched sweep (aggregate tok/s and tok/J, same 3 prompts cycled, 256 tokens each; run-to-run spread ~1.5%; N = 1 is
 the single-stream path with speculative decoding, prompt 0 only, prefill included):
@@ -602,8 +602,13 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   decode-only.
 - The attention kernels keep all scores in shared memory. Up to ctx 4096 they use the fast static/2-head variants;
   above that, 1-head variants with dynamic shared memory (`attn_decode_w1`, `attn_decode_kv8_w1`,
-  `attn_decode_leaf_w1`, `attn_prefill_r2`, `attn_prefill_r2_kv8`) carry ctx up to 15,344 (`QE_CTX_MAX`; 64 KB
-  shared per CTA). A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
+  `attn_decode_leaf_w1`, `attn_prefill_r2`, `attn_prefill_r2_kv8`) carry ctx up to 15,344 (`QE_CTX_SHARED`; 64 KB
+  shared per CTA). Past that, `attn_decode_long` / `_kv8_long` / `_leaf_long` run the same instructions with the
+  scores in global memory (one ctx-float slice per row and head, 4 B per position against 512 B of K/V, L1/L2
+  resident), bit-identical to the shared-memory kernels (test_kernels; test_spec forces them with `QE_ATTNLONG=1`),
+  so ctx goes to the model's trained 40,960 (`QE_CTX_MAX`) as far as VRAM allows: f16 to ~19,000 positions,
+  `--kv8` to ~36,000. A 32,060-token prompt with `--kv8` prefills in 338 s (95 tok/s; every row reads all of K/V)
+  and decodes at 19.3 tok/s, answer correct. A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
   decodes at 36.8 tok/s; at 6,720 tokens decode goes 58.3 → 67.1 tok/s with the 1-head row-sharing kernel for
   speculative steps, ids identical. `engine_ctx` checks free VRAM first and prints the largest ctx that fits
   (and the `--kv8` hint). The default KV cache is f16 (like

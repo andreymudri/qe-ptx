@@ -21,7 +21,7 @@ static CUstream cu_stream;
 
 void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) { cu_ctx(cu); cu_modules(cu, ptx, ptx_mma, ptx_mv); }
 void cu_ctx(Cu *cu) {
-    cu->kv8 = 0; cu->attn_w2 = 0; cu->attn_r2 = 0;
+    cu->kv8 = 0; cu->attn_w2 = 0; cu->attn_r2 = 0; cu->asc = 0;
     CK(cuInit(0)); CUdevice dev; CK(cuDeviceGet(&dev, 0));
     CK(cuCtxCreate(&cu->ctx, NULL, 0, dev));
     // no kernel uses local memory, printf or device malloc (ptxas: 0-byte stack frames): drop their reservations (-34 MiB)
@@ -41,6 +41,7 @@ void cu_modules(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv
 #define F(f) CK(cuModuleGetFunction(&cu->f, cu->mod, #f))
     F(embed_q4k); F(rmsnorm_q8); F(q8_act); F(qk_norm_rope); F(attn_decode); F(argmax_step); F(qk_norm_rope_kv8); F(attn_decode_kv8); F(attn_rope); F(attn_decode_w2); F(attn_prefill_r2w2); F(attn_prefill_r2w2_kv8);
     F(attn_decode_w1); F(attn_decode_kv8_w1); F(attn_decode_leaf_w1); F(attn_prefill_r2); F(attn_prefill_r2_kv8);
+    F(attn_decode_long); F(attn_decode_kv8_long); F(attn_decode_leaf_long);
     CK(cuFuncSetAttribute(cu->attn_prefill_r2, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536));
     CK(cuFuncSetAttribute(cu->attn_prefill_r2_kv8, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536));
     CK(cuFuncSetAttribute(cu->attn_decode_w2, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536));
@@ -144,6 +145,13 @@ void k_attn(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr kc, CUdeviceptr v
             int nh, int nkv, float scale, const Q8Buf *oq) {
     unsigned a = nkv, g = nh / nkv, c = ctx, c4 = (c + 3) & ~3u;
     CUdeviceptr zq = 0, xq = oq ? oq->q : zq, xd = oq ? oq->d : zq, xs = oq ? oq->s : zq;
+    // past ctx 15,344 (64 KB of shared scores; or QE_ATTNLONG=1): the scores in global memory, same arithmetic
+    if (cu->asc) {
+        void *args[] = {&q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs, &cu->asc};
+        CUfunction f = cu->kv8 ? cu->attn_decode_kv8_long : cu->leaf ? cu->attn_decode_leaf_long : cu->attn_decode_long;
+        CK(cuLaunchKernel(f, nh, B, 1, 256, 1, 1, 0, cu->st, args, NULL));
+        return;
+    }
     int r2 = cu->attn_r2 && 2 * (128 + 8 * c4) <= 65536, w2 = cu->attn_w2 && 2 * (4160 + 4 * c4) <= 65536;
     // ctx 4,081-8,176: two rows of one head per CTA; prefill keeps the two-heads kernel while it fits (ctx <= 7,152:
     // 6,720-token prefill 11.66 s vs 11.93 s), speculative steps take this one (decode at ctx 6,800: 59.9 -> 68.7 tok/s)

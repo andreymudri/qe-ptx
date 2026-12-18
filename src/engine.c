@@ -440,7 +440,7 @@ static void enqueue_layer(Engine *e, int B, CUdeviceptr state, int head, int l, 
         prof(e, "mm_v");
         }
     }
-    if (head && B == 1 && !cu->kv8 && ctx <= 4096 && !getenv("QE_NOFUSE") && !getenv("QE_NOFUSE2")) {   // rope + attention, one launch
+    if (head && B == 1 && !cu->kv8 && ctx <= 4096 && !cu->asc && !getenv("QE_NOFUSE") && !getenv("QE_NOFUSE2")) {   // rope + attention, one launch
         k_attn_rope(cu, B, ctx, e->q, e->k, e->v, L->q_norm, L->k_norm, e->rope, state, e->kc[l], e->vc[l], c->eps,
                     c->n_head, c->n_kv, 1.0f / sqrtf((float)HD), &e->hq, e->att);
         prof(e, "attn_rope");
@@ -627,7 +627,7 @@ static int pair_on(void) { static int v = -1; if (v < 0) v = !getenv("QE_NOPAIR"
 // capture the prefill graphs that prefill() will use for npre rows, outside any timing
 static void prefill_capture(Engine *e, int npre) {
     if (npre >= PF_ROWS) prefill_graph(e, PF_ROWS);
-    if (npre >= 2 * PF_ROWS && pair_on()) prefill_pair_graph(e);
+    if (npre >= 2 * PF_ROWS && pair_on() && !e->cu.asc) prefill_pair_graph(e);
     if (npre % PF_ROWS) prefill_graph(e, prefill_rows(npre % PF_ROWS));
 }
 // Pipelined load (engine_load returned while the weights upload): the first PF_PIPE chunks run un-captured, layer by
@@ -678,7 +678,7 @@ static void prefill(Engine *e, int ns, const int *const *p, const int *np, const
             nc = 0; cur = st; m = 0;
             continue;
         }
-        if (m == PF_ROWS && pair_on() && !npend) { memcpy(pend, cur, sizeof pend); npend = 1; m = 0; continue; }
+        if (m == PF_ROWS && pair_on() && !e->cu.asc && !npend) { memcpy(pend, cur, sizeof pend); npend = 1; m = 0; continue; }
         if (npend && m == PF_ROWS) {   // two full chunks: one pair graph
             CK(cuMemcpyHtoDAsync(e->pstate, pend, sizeof pend, e->cu.st));
             CUgraphExec g = prefill_pair_graph(e);
@@ -753,24 +753,31 @@ static CUgraphExec lgraph_for(Engine *e, int B, int mode) {   // mode 1: rows sh
 // (prompt + tokens to generate), so a short chat does not reserve 4096 slots of KV. Re-sizing drops the graphs.
 int engine_ctx(Engine *e, int ctx) {
     if (ctx > QE_CTX_MAX) {
-        fprintf(stderr, "ctx %d > %d not supported (attention keeps a head's scores in 64 KB of shared memory)\n", ctx, QE_CTX_MAX);
+        fprintf(stderr, "ctx %d > %d not supported (the model's trained context)\n", ctx, QE_CTX_MAX);
         engine_upload_join(e);   // pipelined load: the caller exits on this error
         return -1;
     }
     if (ctx <= e->ctx) return 0;
     const Qwen3Cfg *c = &e->w.c;
     const int HD = c->head_dim, KVD = c->n_kv * HD, bmax = e->bmax;
+    // past QE_CTX_SHARED, attention keeps its scores in global memory: one ctx'-float slice per (row, head) for every
+    // activation row (as many as e->att holds); the prefill pairs, which would share it, are off then
+    const int lng = ctx > QE_CTX_SHARED || getenv("QE_ATTNLONG");
+    const size_t arows = bmax < PF_ROWS ? PF_ROWS : bmax;
     if (e->ctx) {   // grow: free the old buffers and every captured graph (they hold the old pointers)
         for (int l = 0; l < c->n_layer; l++) { CK(cuMemFree(e->kc[l])); CK(cuMemFree(e->vc[l])); }
         CK(cuMemFree(e->rope)); CK(cuMemFree(e->prompt)); CK(cuMemFree(e->hist));
         for (int i = 0; i < QE_NGRAPH; i++) if (e->step[i]) { CK(cuGraphExecDestroy(e->step[i])); e->step[i] = 0; }
     for (int m = 0; m < 2; m++) for (int i = 0; i < QE_NGRAPH; i++) if (e->lstep[m][i]) { CK(cuGraphExecDestroy(e->lstep[m][i])); e->lstep[m][i] = 0; }
         for (int i = 0; i < 10; i++) if (e->pre[i]) { CK(cuGraphExecDestroy(e->pre[i])); e->pre[i] = 0; }
+        if (e->p2.g) { CK(cuGraphExecDestroy(e->p2.g)); e->p2.g = 0; }
+        if (e->cu.asc) { CK(cuMemFree(e->cu.asc)); e->cu.asc = 0; }
     } else {
         e->kc = calloc(c->n_layer, sizeof(CUdeviceptr)); e->vc = calloc(c->n_layer, sizeof(CUdeviceptr));
     }
     {   // the KV cache must fit in what is free (after freeing the old one): say how far it can go
         size_t fr, tot, row = e->cu.kv8 ? (size_t)(KVD + KVD / 16) : (size_t)2 * KVD, per = 2 * (size_t)c->n_layer * row * bmax;
+        if (lng) per += 4 * arows * c->n_head;   // + the attention scores of every activation row
         CK(cuMemGetInfo(&fr, &tot));
         size_t need = per * ctx + ((size_t)64 << 20), have = fr;   // + rope, history and staging (< 64 MiB)
         if (need > have) {
@@ -783,6 +790,7 @@ int engine_ctx(Engine *e, int ctx) {
         }
     }
     e->ctx = ctx;
+    if (lng) e->cu.asc = cu_alloc(4 * arows * c->n_head * (((size_t)ctx + 3) & ~(size_t)3));
     e->cu.leaf = bmax == 1 && !e->cu.kv8 && !getenv("QE_NOTREE");   // tree speculation (single stream, f16 cache)
     for (int l = 0; l < c->n_layer; l++) {   // no zeroing: attention reads only written slots
         // int8 + f16 per 32, or f16 with one more row: the scratch K/V of a tree-speculation leaf (row bmax * ctx)

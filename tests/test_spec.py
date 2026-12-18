@@ -39,12 +39,25 @@ for i, p in enumerate(PROMPTS[:2]):
     ok = a == b and len(a) > 100
     fails += not ok
     print(f"prompt {i} ids at ctx 8192: {'ok' if ok else 'FAIL'}")
+    # past ctx 15,344 the scores go to global memory (the *_long kernels; QE_ATTNLONG=1 forces them, prefill pairs off)
+    os.environ["QE_ATTNLONG"] = "1"
+    a = next(l for l in qe(p, 200, False, True, ["--ctx", "8192"]).splitlines() if l.startswith("ids:"))
+    del os.environ["QE_ATTNLONG"]
+    ok = a == b
+    fails += not ok
+    print(f"prompt {i} ids, scores in global memory: {'ok' if ok else 'FAIL'}")
 args = [os.path.join(ROOT, "qe"), "--batch", "2", "-n", "160", "--bench", "--ids"] + sum([["-p", p] for p in PROMPTS[:2]], []) + sys.argv[1:]
 big = lambda x: [l for l in subprocess.run(args + x, capture_output=True, cwd=ROOT, check=True).stdout.decode("utf-8", "replace").splitlines() if l.startswith("ids[")]
 a, b = big(["--ctx", "6000"]), big([])
 ok = a == b and len(a) == 2
 fails += not ok
 print(f"--batch 2 ids at ctx 6000: {'ok' if ok else 'FAIL'}")
+os.environ["QE_ATTNLONG"] = "1"
+a = big(["--ctx", "6000"])
+del os.environ["QE_ATTNLONG"]
+ok = a == b
+fails += not ok
+print(f"--batch 2 ids, scores in global memory: {'ok' if ok else 'FAIL'}")
 for n in (1, 2):   # no speculative step at n = 1; one at n = 2
     a, b = (next(l for l in qe(PROMPTS[0], n, ns, True).splitlines() if l.startswith("ids:")) for ns in (False, True))
     ok = a == b and len(a.split()) == n + 1

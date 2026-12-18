@@ -11,7 +11,8 @@ typedef struct {
 
 #define QE_NGRAPH 7   // batch sizes 1, 2, 4, 8, 16, 32, 64
 // positions per sequence: attention keeps a head's scores in shared memory (4160 + 4 ctx' <= 65,536 bytes)
-#define QE_CTX_MAX 15344
+#define QE_CTX_MAX 40960   // the model's trained context (qwen3 8B)
+#define QE_CTX_SHARED 15344   // up to here attention keeps the scores in shared memory
 
 typedef struct {
     Cu cu;

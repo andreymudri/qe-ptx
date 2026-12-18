@@ -276,6 +276,21 @@ int main(int argc, char **argv) {
             int same = !memcmp(oa, ob, 4 * nq) && !memcmp(ba, bb, nq + 2 * nd);
             printf("%-34s %s\n", big == 2 ? "attn_prefill_r2 == decode_w1, 6000" : big ? "attn_prefill_r2w2 == decode, ctx 2048" : "attn_prefill_r2w2 == attn_decode", same ? "ok" : "FAIL");
             if (!same) fails++;
+            // _long (scores in global memory, ctx past 15,344) == the _w1 kernels (in oa / ba), f16 cache, leaf variant too
+            #define LONG_EQ(label) do { for (int lf = 0; lf < 2; lf++) { \
+                cu.leaf = lf; k_attn(&cu, NR, CX, q5, KC, VC, st5, o5, c->n_head, c->n_kv, scale, &qa); \
+                CK(cuStreamSynchronize(cu.st)); cu_d2h(oa, o5, 4 * nq); cu_d2h(ba, qa.q, nq); cu_d2h(ba + nq, qa.d, nd); cu_d2h(ba + nq + nd, qa.s, nd); \
+                cu.asc = asc; k_attn(&cu, NR, CX, q5, KC, VC, st5, o5, c->n_head, c->n_kv, scale, &qb); cu.asc = 0; cu.leaf = 0; \
+                CK(cuStreamSynchronize(cu.st)); cu_d2h(ob, o5, 4 * nq); cu_d2h(bb, qb.q, nq); cu_d2h(bb + nq, qb.d, nd); cu_d2h(bb + nq + nd, qb.s, nd); \
+                int sl = !memcmp(oa, ob, 4 * nq) && !memcmp(ba, bb, nq + 2 * nd); \
+                printf("%-34s %s\n", lf ? label " (leaf)" : label, sl ? "ok" : "FAIL"); if (!sl) fails++; \
+                if (cu.kv8) break; } } while (0)
+            CUdeviceptr asc = big == 2 ? cu_alloc(4 * (size_t)NR * c->n_head * CX) : 0;
+            #define KC kc2
+            #define VC vc2
+            if (big == 2) LONG_EQ("attn_decode_long == decode_w1, 6000");
+            #undef KC
+            #undef VC
             free(k2); free(v2); free(qh);
             {   // attn_prefill_r2w2_kv8 == attn_decode_kv8 bit for bit (int8 rows of KVD values + KVD/32 f16 scales),
                 // same rows, slots and positions, q8 output included
@@ -301,9 +316,18 @@ int main(int argc, char **argv) {
                 int same8 = !memcmp(oa, ob, 4 * nq) && !memcmp(ba, bb, nq + 2 * nd);
                 printf("%-34s %s\n", big == 2 ? "attn_prefill_r2_kv8 == kv8_w1, 6000" : big ? "attn_prefill_r2w2_kv8 == kv8, 2048" : "attn_prefill_r2w2_kv8 == kv8", same8 ? "ok" : "FAIL");
                 if (!same8) fails++;
+                cu.kv8 = 1;
+                #define KC kc8
+                #define VC vc8
+                if (big == 2) LONG_EQ("attn_decode_kv8_long == kv8_w1, 6000");
+                #undef KC
+                #undef VC
+                cu.kv8 = 0;
                 free(k8); free(v8);
             }
             free(oa); free(ob); free(ba); free(bb);
+            if (asc) CK(cuMemFree(asc));
+            #undef LONG_EQ
         }
         }
         free(s); cu_h2d(state, st, 16);
