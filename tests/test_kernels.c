@@ -14,6 +14,7 @@ static double relerr(const float *a, const float *b, int n) {
     for (int i = 0; i < n; i++) { double d = (double)a[i] - b[i]; num += d * d; den += (double)b[i] * b[i]; }
     return sqrt(num / (den + 1e-30));
 }
+static double nanmax(double a, double b) { return a != a || b != b ? NAN : fmax(a, b); }   // fmax drops a NaN
 static void check(const char *name, const float *gpu, const float *ref, int n, double tol) {
     double e = relerr(gpu, ref, n);
     int ok = e < tol && !isnan(e);
@@ -346,7 +347,7 @@ int main(int argc, char **argv) {
                 cu.fa = 1; cu.asc = part; k_attn(&cu, NR, CX, q5, kc2, vc2, st5, o5, c->n_head, c->n_kv, scale, &qb);
                 CK(cuStreamSynchronize(cu.st)); cu_d2h(ob, o5, 4 * nq); cu_d2h(bb, qb.q, nq); cu_d2h(bb + nq, qb.d, nd); cu_d2h(bb + nq + nd, qb.s, nd);
                 double er = 0;   // per row: a short row's large outputs would hide the long rows' error in one sum
-                for (int r = 0; r < NR; r++) er = fmax(er, relerr(ob + (size_t)r * QD, oa + (size_t)r * QD, QD));
+                for (int r = 0; r < NR; r++) er = nanmax(er, relerr(ob + (size_t)r * QD, oa + (size_t)r * QD, QD));
                 printf("%-34s rel.err %.2e (tol 1e-02) %s\n", "attn_fa vs fp32, 6000, worst row", er, er < 1e-2 ? "ok" : "FAIL");
                 if (!(er < 1e-2)) fails++;
                 FAWCHK("attn_fa_w == attn_fa, 2 slots", kc2, vc2, st5, NR);
@@ -401,7 +402,7 @@ int main(int argc, char **argv) {
                 CK(cuStreamSynchronize(cu.st)); cu_d2h(oa, o5, 4 * nq);
                 cu.fa = 1; cu.asc = part4; k_attn(&cu, NR, CX, q5, k4, v4, s4, o5, c->n_head, c->n_kv, scale, &qb);
                 CK(cuStreamSynchronize(cu.st)); cu_d2h(ob, o5, 4 * nq);
-                er = 0; for (int r = 0; r < NR; r++) er = fmax(er, relerr(ob + (size_t)r * QD, oa + (size_t)r * QD, QD));
+                er = 0; for (int r = 0; r < NR; r++) er = nanmax(er, relerr(ob + (size_t)r * QD, oa + (size_t)r * QD, QD));
                 printf("%-34s rel.err %.2e (tol 1e-02) %s\n", "attn_fa 3-slot quad, boundaries", er, er < 1e-2 ? "ok" : "FAIL");
                 if (!(er < 1e-2)) fails++;
                 FAWCHK("attn_fa_w == attn_fa, 3-slot quad", k4, v4, s4, NR);
@@ -453,7 +454,7 @@ int main(int argc, char **argv) {
                     CUdeviceptr part8 = cu_alloc((size_t)528 * (NR + 4) * c->n_head * nch8);
                     cu.fa = 1; cu.asc = part8; k_attn(&cu, NR, CX, q5, kc8, vc8, st5, o5, c->n_head, c->n_kv, scale, &qb);
                     CK(cuStreamSynchronize(cu.st)); cu_d2h(ob, o5, 4 * nq);
-                    double e8 = 0; for (int r = 0; r < NR; r++) e8 = fmax(e8, relerr(ob + (size_t)r * QD, oa + (size_t)r * QD, QD));
+                    double e8 = 0; for (int r = 0; r < NR; r++) e8 = nanmax(e8, relerr(ob + (size_t)r * QD, oa + (size_t)r * QD, QD));
                     printf("%-34s rel.err %.2e (tol 1e-02) %s\n", "attn_fa_kv8 vs kv8 fp32, worst row", e8, e8 < 1e-2 ? "ok" : "FAIL");
                     if (!(e8 < 1e-2)) fails++;
                     FAWCHK("attn_fa_w_kv8 == attn_fa_kv8", kc8, vc8, st5, NR);
@@ -496,6 +497,15 @@ int main(int argc, char **argv) {
                         { _Float16 t = (_Float16)((hi - 8) * sc); memcpy(&vh4[r * KVD + 32 * g + 2 * i + 1], &t, 2); }
                     }
                 }
+                {   // past each slot's last position: NaN scales and values (no kernel may read them; 0 x NaN would poison a row)
+                    int nmax[2] = {0, 0};
+                    for (int r = 0; r < NR; r++) if (sth[4 * r + 1] + 1 > nmax[sth[4 * r + 2]]) nmax[sth[4 * r + 2]] = sth[4 * r + 1] + 1;
+                    for (int sl = 0; sl < 2; sl++) for (size_t p = nmax[sl]; p < (size_t)CX; p++) {
+                        size_t r = (size_t)sl * CX + p; const uint16_t nan = 0x7E00;
+                        for (int g = 0; g < KVD / 32; g++) { memcpy(k4b + r * rk + KVD + 2 * g, &nan, 2); memcpy(v4b + r * rb + KVD / 2 + 2 * g, &nan, 2); }
+                        for (int i = 0; i < KVD; i++) kh4[r * KVD + i] = vh4[r * KVD + i] = nan;
+                    }
+                }
                 CUdeviceptr kc4 = cu_alloc(cbk), vc4 = cu_alloc(cb), kf = cu_alloc(ch), vf = cu_alloc(ch);
                 cu_h2d(kc4, k4b, cbk); cu_h2d(vc4, v4b, cb); cu_h2d(kf, kh4, ch); cu_h2d(vf, vh4, ch);
                 unsigned nch4 = (CX + 63) / 64;
@@ -507,7 +517,7 @@ int main(int argc, char **argv) {
                 float *of4 = malloc(4 * nq); CK(cuStreamSynchronize(cu.st)); cu_d2h(of4, o5, 4 * nq);
                 cu.kv8 = 2; k_attn(&cu, NR, CX, q5, kc4, vc4, st5, o5, c->n_head, c->n_kv, scale, &qb);
                 CK(cuStreamSynchronize(cu.st)); cu_d2h(ob, o5, 4 * nq);
-                double e4 = 0; for (int r = 0; r < NR; r++) e4 = fmax(e4, relerr(ob + (size_t)r * QD, oa + (size_t)r * QD, QD));
+                double e4 = 0; for (int r = 0; r < NR; r++) e4 = nanmax(e4, relerr(ob + (size_t)r * QD, oa + (size_t)r * QD, QD));
                 printf("%-34s rel.err %.2e (tol 1e-02) %s\n", "attn_fa_kv4 vs fp32, worst row", e4, e4 < 1e-2 ? "ok" : "FAIL");
                 if (!(e4 < 1e-2)) fails++;
                 int same4 = !memcmp(ob, of4, 4 * nq); { double md = 0; size_t nd4 = 0; for (size_t i = 0; i < nq; i++) if (ob[i] != of4[i]) { nd4++; md = fmax(md, fabs(ob[i] - of4[i])); } if (!same4) printf("  differ %zu of %zu, max %.3e, rel %.2e\n", nd4, nq, md, relerr(ob, of4, nq)); } free(of4);
