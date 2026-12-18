@@ -52,5 +52,12 @@ j = json.loads(subprocess.run([os.path.join(ROOT, "qe"), "-p", PROMPTS[3], "-n",
 ok = j["rss_kb"] < 400000
 fails += not ok
 print(f"single-stream RSS {j['rss_kb'] // 1024} MiB < 390 MiB: {'ok' if ok else 'FAIL'}")
+# so do batches of up to 4 (their speculative steps sync with the host anyway); the --batch ids above compare those
+# staged rows, one per (sequence, position), against QE_NOSPEC=1, which falls back to the pinned table
+j = json.loads(subprocess.run([os.path.join(ROOT, "qe"), "--batch", "4", "-n", "16", "--bench", "--json"] + sum([["-p", p] for p in PROMPTS], [])
+                              + sys.argv[1:], capture_output=True, text=True, cwd=ROOT, check=True).stdout.strip().splitlines()[-1])
+ok = j["rss_kb"] < 400000
+fails += not ok
+print(f"--batch 4 RSS {j['rss_kb'] // 1024} MiB < 390 MiB: {'ok' if ok else 'FAIL'}")
 print("speculative decode test" + (" " + " ".join(sys.argv[1:]) if sys.argv[1:] else "") + ":", "PASS" if not fails else "FAIL")
 sys.exit(fails != 0)

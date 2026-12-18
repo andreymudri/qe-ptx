@@ -29,7 +29,7 @@ Ceilings are the Lean theorems in `proofs/Roofline.lean`. "Needed" is 1000 × Ol
 | Batched tok/J (best N) | 2.246 (N=16) | **6.025** (N=32) | 2.68× | 161 | 72× | **No** (needs 2,246) | `batched_energy_not_1000x` |
 | Start → first token (spawn, warm page cache) | 4.358 s | **0.527 s** | 8.3× faster | ≥ 46.6 ms | 94× | **No** (needs 4.4 ms) | `startup_floor`, `startup_not_1000x` |
 | VRAM (per process) | 4,744 MiB (ctx 512/slot) | **4,598 MiB** (ctx sized per request) | 0.97× | 1000× less forces ≤ 3.44 tok/s | n/a | **No** at ≥ 1/10 of Ollama's speed | `vram_1000x_ceiling`, `vram_not_1000x` |
-| Host RSS | 1.02 GB | **240 MB** single-stream (token_embd rows read from the file per position; batched runs keep the 350 MB table pinned: 596–608 MB) | 4.3× smaller | no proof (mostly the CUDA driver context) | n/a | not decided | n/a |
+| Host RSS | 1.02 GB | **240 MB** single-stream (token_embd rows read from the file per position; also batches ≤ 4: 589 → 249 MB at B = 4; larger batches keep the 350 MB table pinned: 596–608 MB) | 4.3× smaller | no proof (mostly the CUDA driver context) | n/a | not decided | n/a |
 | Binary + libraries | 703.5 MB | **265.1 KB** | **2,654× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
 
 Batched sweep (aggregate tok/s and tok/J, same 3 prompts cycled, 256 tokens each; run-to-run spread ~1.5%; N = 1 is
@@ -165,8 +165,12 @@ host (speculative verification), so the host preads each row's 2.3 KB embedding 
 its position and copies it to a ctx-row device buffer, and the step's state names that position instead of the token
 (`embd_at`; without speculation the host stages each token the same way, one sync per step). RSS 579 → 240 MB,
 startup 0.528 → 0.517 s (A/B, 15 runs each), no-speculation decode 80.60 → 80.53 tok/s (6 interleaved runs), cold
-start unchanged (1.60 s, the weights' disk read). Batched runs (bmax > 1) and `--serve` keep the 350 MB table, read
-into host memory from t = 0 and pinned once the context exists (`QE_PINEMBD=1` forces that single-stream too);
+start unchanged (1.60 s, the weights' disk read). Batches of up to 4 stage rows the same way, one row per (KV slot, position), since their speculative steps
+return to the host anyway: RSS at B = 4 589 → 249 MB, B = 2 167.8 vs 167.9 and B = 4 309.3 vs 309.5 tok/s (5
+interleaved runs); a mutation that keys the rows by position only fails every `--batch` check of `tests/test_spec.py`.
+A batch of ≤ 4 that feeds itself on the device (`QE_NOSPEC`, `QE_STEPWISE`, one token) reads and pins the whole table
+first and re-captures its graphs. Larger batches and `--serve` keep the 350 MB table, read
+into host memory from t = 0 and pinned once the context exists (`QE_PINEMBD=1` forces that for any batch);
 `tests/test_engine.py` fails if a staged row is the wrong token's or one position off, and `tests/test_spec.py` checks
 the single-stream RSS;
 weight upload 0.365 s (4.672 GB = 4.35 GiB at 12.8 GB/s: 98% of the 13.0 GB/s that 2 MB DMA copies reach alone, peak
