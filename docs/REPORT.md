@@ -8,8 +8,8 @@ Date: 2026-12-17. Raw data: `results/*.json`.
 
 1000× over Ollama is **not physically reachable on this GPU for any throughput or energy metric**.
 `proofs/Roofline.lean` proves this from constants measured on this machine (table below). The only
-metric that reaches 1000× is binary size: `qe` is 551,848 B (kernels and an n-gram draft table embedded LZMA-compressed), against
-703,507,162 B for Ollama's binary and libraries (1,275×). The engine beats Ollama single-stream by 1.56× (1.24× at
+metric that reaches 1000× is binary size: `qe` is 560,040 B (kernels and an n-gram draft table embedded LZMA-compressed), against
+703,507,162 B for Ollama's binary and libraries (1,256×). The engine beats Ollama single-stream by 1.56× (1.24× at
 one pass per token, without its exact speculative decoding),
 batched by 2.96× (best vs best; 2.66× without prompt-prefix sharing), starts 8.2× faster (0.53 s spawn → first token), uses less VRAM
 (4,604 vs 4,744 MiB) and 4.6× less host memory single-stream (223 MB vs 1.02 GB RSS), reaching 82% of the one-pass-per-token bandwidth ceiling single-stream. Batched output is token-identical
@@ -30,7 +30,7 @@ Ceilings are the Lean theorems in `proofs/Roofline.lean`. "Needed" is 1000 × Ol
 | Start → first token (spawn, warm page cache) | 4.358 s | **0.536 s** | 8.1× faster | ≥ 46.6 ms | 94× | **No** (needs 4.4 ms) | `startup_floor`, `startup_not_1000x` |
 | VRAM (per process) | 4,744 MiB (ctx 512/slot) | **4,604 MiB** (ctx sized per request) | 0.97× | 1000× less forces ≤ 3.44 tok/s | n/a | **No** at ≥ 1/10 of Ollama's speed | `vram_1000x_ceiling`, `vram_not_1000x` |
 | Host RSS | 1.02 GB | **223 MB** single-stream (the upload staging buffers are unmapped after load, 248 → 232 MB; tokenizer pieces in one blob and its hash tables at ~0.58 load, 232 → 223 MB; a bare CUDA context alone is 193 MB; token_embd rows read from the file per position; also batches ≤ 8: 589 → 249 MB at B = 4, 602 → 272 MB at B = 8; larger batches keep the 350 MB table pinned: 596–608 MB) | 4.6× smaller | no proof (mostly the CUDA driver context) | n/a | not decided | n/a |
-| Binary + libraries | 703.5 MB | **551.8 KB** | **1,275× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
+| Binary + libraries | 703.5 MB | **560.0 KB** | **1,256× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
 
 Batched sweep (aggregate tok/s and tok/J, same 3 prompts cycled, 256 tokens each; run-to-run spread ~1.5%; N = 1 is
 the single-stream path with speculative decoding, prompt 0 only, prefill included):
@@ -607,7 +607,7 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   scores in global memory (one ctx-float slice per row and head, 4 B per position against 512 B of K/V, L1/L2
   resident), bit-identical to the shared-memory kernels (test_kernels; test_spec forces them with `QE_ATTNLONG=1`),
   so ctx goes to the model's trained 40,960 (`QE_CTX_MAX`) as far as VRAM allows: f16 to ~19,000 positions,
-  `--kv8` to ~36,000. A 32,060-token prompt with `--kv8` prefills in 338 s (95 tok/s; every row reads all of K/V)
+  `--kv8` to ~32,500 (with 396 MiB of VRAM held by the desktop). A 32,060-token prompt with `--kv8` prefills in 338 s (95 tok/s; every row reads all of K/V)
   and decodes at 19.3 tok/s, answer correct. `attn_prefill_r2_long` / `_kv8` (tools/gen_attnr.py, LONG) are the
   two-rows-per-CTA kernels with the same global scores (`red | part` in 8,320 B of shared memory), bit-identical
   too: on a 15,346-token prompt prefill 78.3 → 64.1 s and decode (speculative steps) 26.5 → 34.3 tok/s. They beat
@@ -635,7 +635,13 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   2.26 → 1.67 s (prefill pairs keep their own partial buffer); engine bench: speculative median 98.75 → 99.82
   tok/s, B = 32 1199.1 → 1263.7 tok/s, every batch size +1–5%; one pass per token 80.46 → 79.12 (−1.7%, about the
   run-to-run spread; the fused rope + attention launch is fp32-only). Agreement with llama.cpp's greedy ids
-  (whose flash attention is f16 too) goes 52 / 37 / 56 → 52 / 37 / 64 tokens. A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
+  (whose flash attention is f16 too) goes 52 / 37 / 56 → 52 / 37 / 64 tokens. The int8 cache has its own,
+  `attn_fa_kv8`: the K/V loads dequantize each int8 against its 32-value block's f16 scale into the same f16 tiles
+  (test_kernels: 3.9e-4 against the kv8 fp32 kernels, and a row alone == in its quad; an off-by-one scale offset
+  fails at 0.29). Capped at 128 registers (16 B of spills, 132 before), 9,342 tokens with `--kv8`: prefill
+  22.0 → 9.4 → 8.9 s, decode 52.4 → 82.2 → 82.4 tok/s. A 30,288-token needle-in-a-haystack prompt (numbered 4-digit lines, `build/long32k.txt`
+  from a seeded generator; ctx 32,400, the most that fits beside the weights): prefill 197.6 → 56.1 s (153 → 540
+  tok/s), decode 17.3 → 42.4 tok/s, needle found. A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
   decodes at 36.8 tok/s; at 6,720 tokens decode goes 58.3 → 67.1 tok/s with the 1-head row-sharing kernel for
   speculative steps, ids identical. `engine_ctx` checks free VRAM first and prints the largest ctx that fits
   (and the `--kv8` hint). The default KV cache is f16 (like

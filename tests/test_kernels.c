@@ -383,6 +383,25 @@ int main(int argc, char **argv) {
                 #define VC vc8
                 if (big == 2) LONG_EQ("attn_decode_kv8_long == kv8_w1, 6000");
                 if (big == 2) R2L("attn_prefill_r2_long_kv8 == kv8_w1");
+                if (big == 2) {   // attn_fa_kv8 (int8 K/V dequantised to f16): close to kv8_w1 (in oa) per row, rows alone == quad
+                    unsigned nch8 = (CX + 63) / 64;
+                    CUdeviceptr part8 = cu_alloc((size_t)528 * (NR + 4) * c->n_head * nch8);
+                    cu.fa = 1; cu.asc = part8; k_attn(&cu, NR, CX, q5, kc8, vc8, st5, o5, c->n_head, c->n_kv, scale, &qb);
+                    CK(cuStreamSynchronize(cu.st)); cu_d2h(ob, o5, 4 * nq);
+                    double e8 = 0; for (int r = 0; r < NR; r++) e8 = fmax(e8, relerr(ob + (size_t)r * QD, oa + (size_t)r * QD, QD));
+                    printf("%-34s rel.err %.2e (tol 1e-02) %s\n", "attn_fa_kv8 vs kv8 fp32, worst row", e8, e8 < 1e-2 ? "ok" : "FAIL");
+                    if (!(e8 < 1e-2)) fails++;
+                    int al8 = 1; float *o8 = malloc(4 * (size_t)QD);
+                    for (int r = 0; r < NR; r++) {
+                        k_attn(&cu, 1, CX, q5 + 4 * (size_t)r * QD, kc8, vc8, st5 + 16 * r, o5, c->n_head, c->n_kv, scale, &qa);
+                        CK(cuStreamSynchronize(cu.st)); cu_d2h(o8, o5, 4 * QD);
+                        al8 &= !memcmp(o8, ob + (size_t)r * QD, 4 * QD);
+                    }
+                    cu.fa = 0; cu.asc = 0;
+                    printf("%-34s %s\n", "attn_fa_kv8 row alone == quad", al8 ? "ok" : "FAIL");
+                    if (!al8) fails++;
+                    free(o8); CK(cuMemFree(part8));
+                }
                 #undef KC
                 #undef VC
                 cu.kv8 = 0;

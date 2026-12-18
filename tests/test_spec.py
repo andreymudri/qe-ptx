@@ -55,7 +55,7 @@ for i, p in enumerate(PROMPTS[:2]):
     ok = a == b
     fails += not ok
     print(f"prompt {i} ids, scores in global memory: {'ok' if ok else 'FAIL'}")
-# tensor-core attention (the f16 cache's default, also under QE_FA=0 here; --kv8 runs the above): speculative steps
+# tensor-core attention (the default, also under QE_FA=0 here; attn_fa_kv8 with --kv8): speculative steps
 # (2-8 rows in quads) == one row per step, and each sequence of a batch == its single-stream run
 old = setenv(QE_FA="1", QE_ATTNLONG="1")
 fa1 = []

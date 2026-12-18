@@ -34,18 +34,30 @@ NINF = "0fFF800000"
 MMA = "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32"
 
 
-def fa():
+def deq(words, sc, dst):   # int8 cache: 8 int8 (two words) times the block's f16 scale -> 4 f16 pairs in dst
+    out = ["\tcvt.f32.f16 %f50, %hs;" if sc == "%hs" else ""]
+    for t in range(4):
+        for b in range(2):
+            i = 2 * t + b
+            out += [f"\tbfe.s32 %r70, {words[i >> 2]}, {8 * (i & 3)}, 8;", f"\tcvt.rn.f32.s32 %f51, %r70;", f"\tmul.f32 %f51, %f51, %f50;",
+                    f"\tcvt.rn.f16.f32 %h{b}, %f51;"]
+        out += [f"\tmov.b32 {dst[t]}, {{%h0, %h1}};"]
+    return [x for x in out if x]
+
+
+def fa(KV8=False):
     L = []
     e = L.extend
-    e([".visible .entry attn_fa(",
+    e([f".visible .entry attn_fa{'_kv8' if KV8 else ''}(",
        "\t.param .u64 p_q, .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_state, .param .u64 p_part,",
        "\t.param .u32 p_nkv, .param .f32 p_scale, .param .u32 p_ctx, .param .u32 p_rows, .param .u32 p_nch)",
+       *([".maxnreg 128"] if KV8 else []),   # (132 registers otherwise: one CTA per SM)
        "{",
        "\t.reg .pred %p<40>, %pv<4>, %pa, %pb, %prun;",
        "\t.reg .b32 %r<90>, %n<4>, %sl<4>, %ld<4>, %qa<16>, %qb<16>, %k<16>, %vv<16>, %la<4>, %lb<4>;",
        "\t.reg .f32 %f<64>, %s<4>, %o<8>, %fm<2>, %fx<2>, %fs<2>;",
        "\t.reg .b64 %rd<24>;",
-       "\t.reg .b16 %h<4>;",
+       "\t.reg .b16 %h<4>, %hs;", "\t.reg .b32 %kw<2>;",
        f"\t.shared .align 16 .b8 fa_p[{16 * PS}];",
        f"\t.shared .align 16 .b8 fa_v[{C * VS}];",
        "\t.shared .align 16 .f32 fa_red[256];",
@@ -59,6 +71,7 @@ def fa():
        "\tmov.u32 %r12, %ctaid.z;                 // kv head",
        f"\tshl.b32 %r13, %r10, {(C * G).bit_length() - 1};                 // p0 of the group",
        "\tshl.b32 %r14, %r1, 2;                   // n_head",
+       "\tmul.lo.u32 %r15, %r1, 136;              // position stride (bytes) = nkv * 136 (int8 + f16 scale per 32)" if KV8 else
        "\tshl.b32 %r15, %r1, 8;                   // position stride (bytes) = nkv * 256",
        "\tshl.b32 %r16, %r11, 2;                  // first row"])
     # rows: n (0 if missing), slot
@@ -105,6 +118,7 @@ def fa():
        # V staging: thread t copies 16-byte chunk (t & 15) of positions (t >> 4) + 16u
        "\tshr.u32 %r40, %r5, 4;", "\tand.b32 %r41, %r5, 15;", "\tshl.b32 %r41, %r41, 4;",
        f"\tmad.lo.u32 %r42, %r40, {VS}, %r31;", "\tadd.u32 %r42, %r42, %r41;      // V store address (u = 0)",
+       *(["\tshr.u32 %r41, %r41, 1;                 // int8 cache: the chunk's 8 bytes"] if KV8 else []),
        # K: lane position (+ p0) 8w + g, bytes 16q + 64j of the head's 256; S columns of this lane (+ p0) 8w + 2q, +1
        "\tshl.b32 %r43, %r6, 3;", "\tadd.u32 %r43, %r43, %r8;",
        "\tshl.b32 %r44, %r6, 3;", "\tshl.b32 %r45, %r9, 1;", "\tadd.u32 %r44, %r44, %r45;",
@@ -114,13 +128,16 @@ def fa():
        "\tshl.b32 %r56, %r8, 2;", "\tadd.u32 %r56, %r56, %r32;            // red[.][g]",
        "\tsetp.eq.u32 %p9, %r9, 0;", "\tshl.b32 %r55, %r6, 4;", "\tadd.u32 %r55, %r55, %r8;", "\tshl.b32 %r55, %r55, 2;", "\tadd.u32 %r55, %r55, %r32;  // red[w][g]",
        ])
+    if KV8:   # scales of the kv head, relative to its values: nkv*128 + 8 kvh - 128 kvh; V chunk's scale: + 2 (chunk >> 2)
+        e(["\tshl.b32 %r67, %r1, 7;", "\tshl.b32 %r69, %r12, 3;", "\tadd.u32 %r67, %r67, %r69;", "\tshl.b32 %r69, %r12, 7;", "\tsub.u32 %r67, %r67, %r69;",
+           "\tshr.u32 %r68, %r41, 5;", "\tshl.b32 %r68, %r68, 1;", "\tadd.u32 %r68, %r68, %r67;"])
     for s in range(4):
         e([f"\t// ---- pass {s}: rows whose slot is row {s}'s"])
         # npass = max n over rows led by s; run if s leads and npass > the group's first position (%r13)
         e(["\tmov.u32 %r50, 0;"] + sum([[f"\tsetp.eq.u32 %p3, %ld{i}, {s};", f"\t@%p3 max.u32 %r50, %r50, %n{i};"] for i in range(4)], []) +
           [f"\tsetp.gt.u32 %prun, %r50, %r13;", f"\t@!%prun bra FA_SKIP{s};"])
         if s: e(["\tbar.sync 0;                              // the previous pass's shared reads are done"])
-        e([f"\tmul.lo.u32 %r51, %sl{s}, %r2;", "\tmul.wide.u32 %rd10, %r51, %r15;", "\tmul.wide.u32 %rd11, %r12, 256;", "\tadd.u64 %rd10, %rd10, %rd11;",
+        e([f"\tmul.lo.u32 %r51, %sl{s}, %r2;", "\tmul.wide.u32 %rd10, %r51, %r15;", f"\tmul.wide.u32 %rd11, %r12, {128 if KV8 else 256};", "\tadd.u64 %rd10, %rd10, %rd11;",
            "\tadd.u64 %rd12, %rd2, %rd10;            // K base of the slot and kv head", "\tadd.u64 %rd13, %rd3, %rd10;            // V base",
            f"\tsetp.eq.u32 %p4, %r20, {s};", "\tselp.b32 %r52, %r19, 0, %p4;            // nA this pass",
            f"\tsetp.eq.u32 %p5, %r22, {s};", "\tselp.b32 %r53, %r21, 0, %p5;            // nB this pass",
@@ -132,14 +149,25 @@ def fa():
         for u in range(4):
             e([*[f"\tmov.u32 %vv{4 * u + i}, 0;" for i in range(4)],
                f"\tadd.u32 %r54, %r40, {16 * u};", "\tadd.u32 %r54, %r54, %r62;", "\tsetp.lt.u32 %p6, %r54, %r50;",
-               "\tmul.wide.u32 %rd14, %r54, %r15;", "\tadd.u64 %rd14, %rd13, %rd14;", "\tcvt.u64.u32 %rd15, %r41;", "\tadd.u64 %rd14, %rd14, %rd15;",
-               f"\t@%p6 ld.global.v4.u32 {{%vv{4 * u}, %vv{4 * u + 1}, %vv{4 * u + 2}, %vv{4 * u + 3}}}, [%rd14];"])
+               "\tmul.wide.u32 %rd14, %r54, %r15;", "\tadd.u64 %rd14, %rd13, %rd14;"])
+            if KV8:   # (the dequantised f16 values, as the f16 cache would hold them)
+                e(["\tmov.u32 %kw0, 0;", "\tmov.u32 %kw1, 0;", "\tmov.b16 %hs, 0;", "\tcvt.u64.u32 %rd15, %r41;", "\tadd.u64 %rd15, %rd14, %rd15;",
+                   "\t@%p6 ld.global.v2.u32 {%kw0, %kw1}, [%rd15];", "\tcvt.u64.u32 %rd15, %r68;", "\tadd.u64 %rd15, %rd14, %rd15;",
+                   "\t@%p6 ld.global.b16 %hs, [%rd15];", *deq(("%kw0", "%kw1"), "%hs", [f"%vv{4 * u + t}" for t in range(4)])])
+            else:
+                e(["\tcvt.u64.u32 %rd15, %r41;", "\tadd.u64 %rd14, %rd14, %rd15;",
+                   f"\t@%p6 ld.global.v4.u32 {{%vv{4 * u}, %vv{4 * u + 1}, %vv{4 * u + 2}, %vv{4 * u + 3}}}, [%rd14];"])
         # K fragments
         e([*[f"\tmov.u32 %k{i}, 0;" for i in range(16)],
            "\tadd.u32 %r63, %r43, %r62;", "\tsetp.lt.u32 %p7, %r63, %r50;", "\tmul.wide.u32 %rd16, %r63, %r15;", "\tadd.u64 %rd16, %rd12, %rd16;",
-           "\tmul.wide.u32 %rd17, %r9, 16;", "\tadd.u64 %rd16, %rd16, %rd17;"])
+           f"\tmul.wide.u32 %rd17, %r9, {8 if KV8 else 16};", "\tadd.u64 %rd17, %rd16, %rd17;"])
         for j in range(4):
-            e([f"\t@%p7 ld.global.v4.u32 {{%k{4 * j}, %k{4 * j + 1}, %k{4 * j + 2}, %k{4 * j + 3}}}, [%rd16+{64 * j}];"])
+            if KV8:   # dims 32j + 8q .. + 7: 8 int8 and the scale of block j
+                e(["\tmov.u32 %kw0, 0;", "\tmov.u32 %kw1, 0;", "\tmov.b16 %hs, 0;",
+                   f"\t@%p7 ld.global.v2.u32 {{%kw0, %kw1}}, [%rd17+{32 * j}];", "\tcvt.u64.u32 %rd15, %r67;", "\tadd.u64 %rd15, %rd16, %rd15;",
+                   f"\t@%p7 ld.global.b16 %hs, [%rd15+{2 * j}];", *deq(("%kw0", "%kw1"), "%hs", [f"%k{4 * j + t}" for t in range(4)])])
+            else:
+                e([f"\t@%p7 ld.global.v4.u32 {{%k{4 * j}, %k{4 * j + 1}, %k{4 * j + 2}, %k{4 * j + 3}}}, [%rd17+{64 * j}];"])
         e([f"\tmov.f32 %s{i}, 0f00000000;" for i in range(4)])
         for ks in range(16):
             e([f"\t{MMA} {{%s0, %s1, %s2, %s3}}, {{%qa{ks}, %qb{ks}}}, {{%k{ks}}}, {{%s0, %s1, %s2, %s3}};"])
@@ -253,4 +281,4 @@ def comb():
 src = open(P).read()
 if BEGIN in src:
     src = src[:src.index(BEGIN)] + src[src.index(END) + len(END):]
-open(P, "w").write(src + BEGIN + "\n".join(fa() + comb()) + END)
+open(P, "w").write(src + BEGIN + "\n".join(fa() + fa(True) + comb()) + END)

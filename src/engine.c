@@ -762,16 +762,17 @@ int engine_ctx(Engine *e, int ctx) {
     if (ctx <= e->ctx) return 0;
     const Qwen3Cfg *c = &e->w.c;
     const int HD = c->head_dim, KVD = c->n_kv * HD, bmax = e->bmax;
-    // Attention: the f16 cache runs the tensor-core kernels (tools/gen_fa.py) at every ctx, their partials in cu.asc.
+    // Attention: the tensor-core kernels (tools/gen_fa.py) at every ctx, their partials in cu.asc; the int8 cache
+    // (--kv8) too, attn_fa_kv8 (9,342-token prompt: prefill 22.0 -> 8.9 s, decode 52.4 -> 82.4 tok/s).
     // Against the fp32 kernels: 15,346-token prompt, prefill 51.2 -> 17.7 s, decode 37.4 -> 69.3 tok/s; 9,342: 20.5 ->
     // 8.9 s, 58.3 -> 85.6; 6,565: 11.5 -> 5.7 s, 64.4 -> 84.4; 2,411: 2.31 -> 1.82 s; bench prompt 0 decode 96.9 ->
     // 99.7 tok/s; B = 32 (256 tokens) 6.73 -> 6.47 s; llama.cpp greedy agreement 52 / 37 / 56 -> 52 / 37 / 64 tokens.
-    // QE_FA=0 or --kv8: the fp32 kernels, scores in shared memory up to QE_CTX_SHARED and past it (or QE_ATTNLONG=1)
+    // QE_FA=0: the fp32 kernels, scores in shared memory up to QE_CTX_SHARED and past it (or QE_ATTNLONG=1)
     // in cu.asc, one ctx'-float slice per (row, head) for every activation row (as many as e->att holds; the prefill
     // pairs, which would share it, are off then): two rows per CTA (attn_prefill_r2_long) beat the one-row shared
     // kernels past 8,176 (9,342-token prompt: prefill 31.3 -> 24.8 s, decode 45.4 -> 54.5 tok/s; at 6,565 tokens the
     // shared ones win, 11.7 vs 13.5 s).
-    const int fa = !e->cu.kv8 && !(getenv("QE_FA") && !atoi(getenv("QE_FA")));
+    const int fa = !(getenv("QE_FA") && !atoi(getenv("QE_FA")));
     const int lng = fa || ctx > QE_CTX_SHARED || getenv("QE_ATTNLONG");
     const size_t arows = (bmax < PF_ROWS ? PF_ROWS : bmax) + 1;   // + 1: attn_prefill_r2_long's slices are row pairs
     if (e->ctx) {   // grow: free the old buffers and every captured graph (they hold the old pointers)
