@@ -113,6 +113,7 @@ int main(int argc, char **argv) {
         int np = tok_encode(e.tok, text, 1, p, cap);
         if (engine_ctx(&e, ctx ? ctx : (np + n < cap ? np + n : cap))) return 1;
         double tp, td;
+        if (getenv("QE_TOP2")) setenv("QE_NOSPEC", "1", 1);   // the logits buffer then holds the last token's row
         int got = engine_generate(&e, p, np, n, !bench, out, &tp, &td, bench ? NULL : print_tok);
         if (!got) return 1;
         if (bench) for (int i = 0; i < got; i++) print_tok(&e, out[i]);
