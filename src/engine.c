@@ -156,7 +156,9 @@ int engine_serve(Engine *e, const char *model) {
 #define SPEC_ROWS 4
 // rows a step may run: speculative steps add draft rows (single stream: up to SPEC_ROWS; batches of <= 8: up to 4 per
 // sequence, at most 32), so logits, state and history are sized for that many rows
-static int spec_rmax(int bmax) { return bmax <= 8 ? 4 * bmax : bmax; }
+// (a lone stream: SPEC_LONG, for long in-text matches)
+#define SPEC_LONG 8
+static int spec_rmax(int bmax) { return bmax == 1 ? SPEC_LONG : bmax <= 8 ? 4 * bmax : bmax; }
 // n-gram draft table (tools/gen_ngram.py, embedded after the cubins): the most frequent next token after 1, 2 or 3
 // tokens in qe's own output on 2,921 prompts unrelated to the bench's. Sorted keys, binary search.
 static uint32_t ng_n1, ng_n2, ng_n3, *ng_k1, *ng_v1, *ng_v2, *ng_v3; static uint64_t *ng_k2, *ng_k3; static int ng_off, ng_last;
@@ -201,12 +203,12 @@ static int ngram_next(int z, int a, int b) {   // next token after (z, a, b) (z 
     while (lo < hi) { uint32_t m = (lo + hi) / 2; if (ng_k1[m] < (uint32_t)b) lo = m + 1; else hi = m; }
     return lo < ng_n1 && ng_k1[lo] == (uint32_t)b ? (int)ng_v1[lo] : -1;
 }
-static int spec_draft(const int *h, int n, int *d) {
+static int spec_draft(const int *h, int n, int *d, int lmax) {   // lmax: drafts allowed for an in-text match of >= 3
     for (int m = n - 1 < 4 ? n - 1 : 4; m >= 2; m--)
         for (int j = n - m - 1; j >= 0; j--) {
             int k = 0; while (k < m && h[j + k] == h[n - m + k]) k++;
             if (k < m) continue;
-            int len = SPEC_ROWS - 1, a = n - (j + m);
+            int len = m >= 3 ? lmax : SPEC_ROWS - 1, a = n - (j + m);
             if (len > a) len = a;
             memcpy(d, h + j + m, sizeof(int) * len);
             return len;
@@ -842,27 +844,31 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
         CK(cuGraphLaunch(g, cu->st));           // last prompt token -> hist[np] = first generated token
     }
     CK(cuEventRecord(ev1, cu->st));
+    if (!getenv("QE_NOSPEC") && n_gen > 1 && !getenv("QE_LAZYG"))   // capture the speculative steps' graphs while the
+        for (int r = 2; r <= SPEC_LONG; r *= 2) graph_for(e, r);   // device runs the prefill, not inside the decode
     CK(cuEventSynchronize(ev1));                // first token ready: wall-clock mark for startup measurements
     { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); e->first_token_unix = ts.tv_sec + ts.tv_nsec * 1e-9; }
     if (e->pbuf) { CK(cuMemFree(e->pbuf)); e->pbuf = 0; }   // pipelined prefill's extra chunks (idle: ev1 passed)
     int n = 1, spec = !getenv("QE_NOSPEC") && n_gen > 1;
-    ng_off = getenv("QE_NONGRAM") != NULL; int ng_steps = 0, ng_acc = 0;
+    ng_off = getenv("QE_NONGRAM") != NULL; int ng_steps = 0, ng_acc = 0, l_steps = 0, l_acc = 0;
     if (spec) {
-        int *h = malloc(sizeof(int) * (size_t)(np + n_gen + SPEC_ROWS)), d[SPEC_ROWS], st4[4 * SPEC_ROWS], a[SPEC_ROWS];
+        int *h = malloc(sizeof(int) * (size_t)(np + n_gen + SPEC_LONG)), d[SPEC_LONG], st4[4 * SPEC_LONG], a[SPEC_LONG];
+        int lmax = getenv("QE_NOLONG") ? SPEC_ROWS - 1 : SPEC_LONG - 1;   // 8-row steps: long in-text matches
         memcpy(h, prompt, sizeof(int) * np);
         CK(cuStreamSynchronize(cu->st));
         cu_d2h(&h[np], e->hist + 4 * np, 4); out[0] = h[np];
         if (on_token) on_token(e, out[0]);
         int stop = stop_eos && out[0] == tok_eos(e->tok);
         while (n < n_gen && !stop) {
-            int P = np + n - 1, nd = spec_draft(h, np + n, d);   // h[np + n - 1] = out[n - 1] is at position P
+            int P = np + n - 1, nd = spec_draft(h, np + n, d, lmax);   // h[np + n - 1] = out[n - 1] is at position P
             ng_steps += ng_last;
             if (P + 1 + nd >= e->ctx) nd = e->ctx - P - 2 > 0 ? e->ctx - P - 2 : 0;
-            int R = nd == 0 ? 1 : nd == 1 ? 2 : 4;
+            int R = nd == 0 ? 1 : nd == 1 ? 2 : nd < SPEC_ROWS ? SPEC_ROWS : SPEC_LONG;
             for (int i = 0; i < R; i++) {   // rows past the draft repeat the last one (same slot, position, values)
                 if (i > nd) { memcpy(st4 + 4 * i, st4 + 4 * nd, 16); continue; }
                 st4[4 * i] = embd_at(e, i ? d[i - 1] : h[np + n - 1], 0, P + i); st4[4 * i + 1] = P + i; st4[4 * i + 2] = 0; st4[4 * i + 3] = np;
             }
+            l_steps += R == SPEC_LONG;
             CK(cuMemcpyHtoDAsync(e->state, st4, 16 * (size_t)R, cu->st));
             CK(cuGraphLaunch(graph_for(e, R), cu->st));
             for (int i = 0; i <= nd; i++)   // argmax_step: row i's next token at hist[i * ctx + P + i + 1]
@@ -874,10 +880,12 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
                 stop = stop_eos && a[i] == tok_eos(e->tok);
                 if (i < nd && a[i] != d[i]) break;
                 ng_acc += ng_last && i < nd;
+                l_acc += R == SPEC_LONG && i < nd;
             }
         }
         free(h);
         if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] n-gram table: %u + %u + %u contexts, %d drafted steps, %d tokens accepted\n", ng_n1, ng_n2, ng_n3, ng_steps, ng_acc);
+        if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] 8-row steps: %d, %d drafts accepted\n", l_steps, l_acc);
     } else if (on_token || stop_eos || e->hfed) {   // host-fed embeddings: the host stages every token's row
         CK(cuStreamSynchronize(cu->st));
         int t; cu_d2h(&t, e->hist + 4 * np, 4); out[0] = t;
@@ -929,7 +937,7 @@ static void bspec_run(Engine *e, int B, const int *const *prompts, const int *np
         int tot = 0;
         for (int s = 0; s < B; s++) {
             if (ng[s] >= n_gen) { nd[s] = -1; continue; }
-            int k = spec_draft(h[s], len[s], dd + s * SPEC_ROWS), room = n_gen - ng[s] - 1;
+            int k = spec_draft(h[s], len[s], dd + s * SPEC_ROWS, SPEC_ROWS - 1), room = n_gen - ng[s] - 1;
             if (k > room) k = room;   // no draft past the last token asked for (keeps len + k < ctx)
             nd[s] = k; tot += 1 + k;
         }

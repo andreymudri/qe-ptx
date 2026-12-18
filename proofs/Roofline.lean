@@ -199,8 +199,8 @@ theorem binary_1000x_witness : 437152 * 1000 ≤ 41123760 + 662383402 := by deci
 
 /-! ## 5. The measured engine is consistent with the ceilings -/
 
-/-- qe (results/engine.json): single-stream one pass per token 80.33 tok/s ≤ 96.26, 0.4038 tok/J ≤ 4.315; with exact
-speculative decoding 97.41 tok/s ≤ 9661 and 0.4994 tok/J ≤ 161; batched 1193.5 tok/s ≤ 9661. -/
-theorem measured_within : 8033 ≤ 9626 ∧ 4038 ≤ 43150 ∧ 9741 ≤ 966100 ∧ 4994 ≤ 1610000 ∧ 11935 ≤ 96610 := by decide
+/-- qe (results/engine.json): single-stream one pass per token 80.40 tok/s ≤ 96.26, 0.4037 tok/J ≤ 4.315; with exact
+speculative decoding 97.83 tok/s ≤ 9661 and 0.4989 tok/J ≤ 161; batched 1197.1 tok/s ≤ 9661. -/
+theorem measured_within : 8040 ≤ 9626 ∧ 4037 ≤ 43150 ∧ 9783 ≤ 966100 ∧ 4989 ≤ 1610000 ∧ 11971 ≤ 96610 := by decide
 
 end Roofline
