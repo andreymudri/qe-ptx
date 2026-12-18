@@ -33,6 +33,9 @@ for i, p in enumerate(PROMPTS):
     for name, env, extra in cases:
         out, err = qe(p, 200, dict(env, QE_SPECSTAT="1"), ["--draft", DRAFT] + extra)
         check(f"prompt {i} ids, {name}", ids(out) == (ref8 if "--kv8" in extra else ref) and len(ref) > 100)
+        if name == "default":   # the rate choice must try the draft model (it goes first) and get drafts accepted
+            m = re.search(r"draft model: (\d+) steps, (\d+) drafts, (\d+) accepted", err)
+            check(f"prompt {i} draft model used by default", m is not None and int(m.group(1)) >= 1 and int(m.group(3)) >= 1)
         if name.startswith("every round"):
             m = re.search(r"draft model: (\d+) steps, (\d+) drafts, (\d+) accepted", err)
             ok = m is not None and int(m.group(1)) > 10 and int(m.group(3)) >= 0.2 * int(m.group(2))

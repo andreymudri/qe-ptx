@@ -118,7 +118,7 @@ int main(int argc, char **argv) {
         if (engine_ctx(&e, ctx ? ctx : (np + n < cap ? np + n : cap))) return 1;
         static Engine dr;
         if (draft && !getenv("QE_NOSPEC")) {   // draft model for the speculative steps (output unchanged: the target verifies)
-            e.dwin = getenv("QE_DWIN") ? atoi(getenv("QE_DWIN")) : 1024;
+            e.dwin = getenv("QE_DWIN") && atoi(getenv("QE_DWIN")) > 0 ? atoi(getenv("QE_DWIN")) : 1024;
             int dctx = (np < e.dwin ? np : e.dwin) + n + 16;
             struct stat sb; size_t fr0, tot0;
             engine_upload_join(&e);   // the loader's job list is shared
@@ -128,14 +128,17 @@ int main(int argc, char **argv) {
             size_t need = stat(draft, &sb) ? 0 : (size_t)sb.st_size + (size_t)dctx * 64 * 4096 + ((size_t)320 << 20);
             if (!need || fr0 < need) fprintf(stderr, "[qe] --draft: %s; continuing without it\n", need ? "not enough free VRAM" : "cannot stat the model");
             else {
-                int res = qe_resident; qe_resident = 0; qe_pin_embd = 1;
-                if (engine_load(&dr, draft, 0, 1)) return 1;
-                qe_resident = res; qe_pin_embd = 0;
-                if (dr.w.c.vocab != e.w.c.vocab) { fprintf(stderr, "[qe] --draft: vocabulary differs\n"); return 1; }
-                if (engine_ctx(&dr, dctx)) return 1;
-                engine_upload_join(&dr);
+                int res = qe_resident; qe_resident = 0; qe_pin_embd = 1; qe_share_cu = &e.cu;
+                int bad = engine_load(&dr, draft, 0, 1);
+                qe_resident = res; qe_pin_embd = 0; qe_share_cu = NULL;
+                if (!bad && dr.w.c.vocab != e.w.c.vocab) bad = 1, fprintf(stderr, "[qe] --draft: vocabulary differs\n");
+                if (!bad) bad = engine_ctx(&dr, dctx);
+                if (!bad) engine_upload_join(&dr);
                 cu_use(&e.cu);
-                e.draft = &dr; e.dk = getenv("QE_DK") ? atoi(getenv("QE_DK")) : 4;
+                if (bad) fprintf(stderr, "[qe] --draft: not loaded; continuing without it\n");
+                else e.draft = &dr;
+                // 1..7 drafts: a speculative step verifies at most 8 rows (SPEC_LONG)
+                e.dk = getenv("QE_DK") ? atoi(getenv("QE_DK")) : 4; e.dk = e.dk < 1 ? 1 : e.dk > 7 ? 7 : e.dk;
             }
         }
         double tp, td;

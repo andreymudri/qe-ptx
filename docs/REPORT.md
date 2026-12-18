@@ -362,8 +362,8 @@ Running the 0.6B needed three engine changes:
   token for token.
 
 How a round works:
-- The draft runs as its own engine, with its own CUDA context. `cu_use` switches the current context and the
-  transfer stream between the two engines.
+- The draft runs as its own engine in the 8B's CUDA context, with its own streams. `cu_use` switches the transfer
+  stream between the two engines.
 - Its token_embd stays in mapped pinned memory, and its one-row graph feeds itself on the device. `argmax_step`
   takes prompt tokens below `n_prompt`, so one launch sequence of its graph drafts k tokens.
 - When the draft lags (accepted drafts and in-text rounds), it catches up with one prefill step over the missing
@@ -389,11 +389,22 @@ Measured (256 tokens, bench prompts; long prompts 128 tokens; ids identical in e
 
 | prompt | n-gram only | `--draft` | change |
 |---|---|---|---|
-| bench 0 (CPU cache) | 101.0 tok/s | 133.5 | +32% |
-| bench 1 | 98.2 | 141.5 | +44% |
-| bench 2 | 105.1 | 115.5 | +10% |
-| long2k (2,411 tokens) | 93.5 | 90.3 | −3.4% |
-| long6k (6,565 tokens) | 84.7 | 80.5 | −5.0% |
+| bench 0 (CPU cache) | 101.1 tok/s | 133.6 | +32% |
+| bench 1 | 98.3 | 151.3 | +54% |
+| bench 2 | 105.1 | 119.1 | +13% |
+| long2k (2,411 tokens) | 93.8 | 92.9 | −1.0% |
+| long6k (6,565 tokens) | 84.8 | 83.4 | −1.6% |
+
+These numbers include two later changes.
+- `split_for` returns 1 for K ≤ 1,024, the 0.6B's q, k, v, gate and up; the 8B has no such shape. Gate and up
+  then fuse into one launch and no reduce runs, so the 0.6B alone goes from 547 to 624 tok/s. The first version gave
+  133.5 / 141.5 / 115.5 and −3.4% / −5.0%.
+- The draft engine shares the 8B's CUDA context and loaded kernels (`cu_ctx_share`), and keeps its own streams and
+  workspace. Startup cost drops from +0.21 to +0.12 s, and VRAM use drops by 40 MiB.
+
+Not kept: a draft head restricted to the first 16k / 32k / 64k token ids, a fifth to a half of the head's 312 µs.
+It was slower on every bench prompt (best 134.1 / 142.7 / 103.4 tok/s), because the lost drafts cost more than the
+saved head time.
 
 On the long prompts the loss is the exploration rounds plus the draft's prefill. With the draft loaded but never
 used (`QE_DMAX=0`), decode equals base (93.3 / 84.4).
@@ -405,10 +416,10 @@ Drafts per round, always drafting (bench prompts 0/1/2):
 | tok/s | 120.5 / 125.2 / 112.1 | 129.5 / 144.6 / 117.4 | 130.5 / 148.9 / 114.7 | 129.5 / 144.8 / 111.3 | 122.5 / 139.4 / 99.2 |
 
 Cost of the draft:
-- VRAM: +456 MiB at a 103-position context (weights, a second CUDA context, the draft's K/V). `main.c` checks free
+- VRAM: +416 MiB at a 103-position context (weights, workspace, the draft's K/V). `main.c` checks free
   VRAM first and runs without the draft when it does not fit.
 - RSS: +310 MB (the draft's 127 MB token_embd pinned, its context).
-- Startup: spawn to exit with 2 tokens goes from 0.631 to 0.845 s (median of 5). The draft loads after the 8B's
+- Startup: spawn to exit with 2 tokens goes from 0.635 to 0.754 s (median of 5). The draft loads after the 8B's
   upload finishes, because the loader's job list is shared.
 
 The acceptance check in `tests/test_draft.py` needs at least 20% of drafts accepted when drafting every round. With

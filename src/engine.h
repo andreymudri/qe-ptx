@@ -57,6 +57,7 @@ typedef struct {
 // qe --serve / --attach: 0 normal load, 1 load and export the weights (engine_serve), 2 map a server's weights
 // (falls back to a normal load if none matches). Set before engine_load.
 extern int qe_resident;
+extern Cu *qe_share_cu;   // non-NULL: the next engine_load runs in that engine's CUDA context (a draft model)
 extern int qe_pin_embd;   // the next engine_load keeps all of token_embd in mapped pinned memory (a draft model)
 int engine_serve(Engine *e, const char *model_path);   // export the arena, wait for SIGINT/SIGTERM/SIGHUP
 

@@ -34,6 +34,19 @@ void cu_ctx(Cu *cu) {
     for (int i = 0; i < 2; i++) CK(cuEventCreate(&cu->evf[i], CU_EVENT_DISABLE_TIMING));
     for (int i = 0; i < 4; i++) { CK(cuStreamCreate(&cu->st2[i], CU_STREAM_NON_BLOCKING)); CK(cuEventCreate(&cu->evj[i], CU_EVENT_DISABLE_TIMING)); }
 }
+// a second engine in src's context: its kernels and modules, its own streams, events, workspace and counters
+void cu_ctx_share(Cu *cu, const Cu *src) {
+    *cu = *src;
+    cu->kv8 = 0; cu->emb6 = 0; cu->attn_w2 = 0; cu->attn_r2 = 0; cu->asc = 0; cu->fa = 0; cu->faw = 0; cu->leaf = 0;
+    CK(cuCtxSetCurrent(cu->ctx));
+    CK(cuStreamCreate(&cu->st, CU_STREAM_NON_BLOCKING));
+    cu_stream = cu->st;
+    cu->set = 0;
+    for (int i = 0; i < 2; i++) CK(cuEventCreate(&cu->evf[i], CU_EVENT_DISABLE_TIMING));
+    for (int i = 0; i < 4; i++) { CK(cuStreamCreate(&cu->st2[i], CU_STREAM_NON_BLOCKING)); CK(cuEventCreate(&cu->evj[i], CU_EVENT_DISABLE_TIMING)); }
+    cu->ws = cu_alloc(cu->ws_bytes);
+    cu->cnt = cu_alloc(4 * QE_NCNT); CK(cuMemsetD32(cu->cnt, 0, QE_NCNT));
+}
 void cu_modules(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
     char log[16384] = {0};
     CUjit_option o[] = {CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES, CU_JIT_OPTIMIZATION_LEVEL};
@@ -224,6 +237,9 @@ Q8Buf q8_at(Q8Buf b, int n, int t) {
 // split-K: >= 128 GEMM CTAs of 64 rows and <= 16 blocks per slice (the matvecs stage a slice in shared memory).
 // q/o 4096x4096: 2, k/v 1024x4096: 8, gate/up 12288x4096: 1, down 4096x12288: 4, output: 1.
 int split_for(int rows, int nb) {
+    // K <= 1,024 (Qwen3-0.6B's q/k/v/gate/up; no 8B shape): no split, so gate/up fuse (ffn_gu) and no reduce runs
+    // (0.6B decode 547 -> 624 tok/s)
+    if (nb <= 4) return 1;
     int split = 1;
     while ((nb + split - 1) / split > 16 || (rows / 64 * split < 128 && split * 2 <= nb)) split *= 2;
     int kc = (nb + split - 1) / split;

@@ -102,7 +102,7 @@ static size_t lzma_dec(const uint8_t *s, size_t sn, uint8_t *d, size_t n, unsign
 // uploading 4.3 GB. The handle file says which model file (size, mtime, inode) and which build (hash of the
 // embedded kernels, which fix the weight layout) the arena holds; any mismatch falls back to a normal load.
 // The arena also holds a raw copy of token_embd (the normal load keeps it in pinned host memory).
-int qe_resident, qe_pin_embd;
+int qe_resident, qe_pin_embd; Cu *qe_share_cu;
 #define RES_MAGIC 0x3152455349444e54ULL
 typedef struct { uint64_t magic, build, fsize, fmtime, fino, arena, embd_off; int64_t pid; CUipcMemHandle h; } ResHdr;
 static void res_path(char *p, size_t n) { const char *d = getenv("XDG_RUNTIME_DIR"); snprintf(p, n, "%s/qe-resident", d && *d ? d : "/tmp"); }
@@ -294,6 +294,11 @@ static void *lz_thread(void *a) {
 }
 static void *cu_init_thread(void *a) {
     Engine *e = a; const uint32_t *h = (const uint32_t *)qe_ptx;
+    if (qe_share_cu) {   // a draft model: the target's context and kernels (no second context: -0.1 s, -90 MiB)
+        cu_ctx_share(&e->cu, qe_share_cu);
+        pthread_join(lz_th, NULL); free(lz_img); lz_img = NULL;
+        return NULL;
+    }
     cu_ctx(&e->cu);
     pthread_join(lz_th, NULL);
     cu_modules(&e->cu, (const char *)lz_img, (const char *)lz_img + h[1], (const char *)lz_img + h[1] + h[2]);

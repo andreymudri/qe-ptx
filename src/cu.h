@@ -46,7 +46,8 @@ typedef struct { CUdeviceptr q; CUdeviceptr d; CUdeviceptr s; } Q8Buf;  // int8 
 
 void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv);
 void cu_use(Cu *cu);   // make cu's context current and route cu_h2d/cu_d2h through its stream (two engines)
-void cu_ctx(Cu *cu);   // cu_init = cu_ctx (driver, context, stream) + cu_modules (kernel images, functions, workspace)
+void cu_ctx(Cu *cu);
+void cu_ctx_share(Cu *cu, const Cu *src);   // instead of cu_init: a second engine in src's context   // cu_init = cu_ctx (driver, context, stream) + cu_modules (kernel images, functions, workspace)
 void cu_modules(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv);
 CUdeviceptr cu_alloc(size_t bytes);
 void cu_h2d(CUdeviceptr d, const void *h, size_t n);
