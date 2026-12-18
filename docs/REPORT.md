@@ -706,7 +706,16 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   reserved that worst case. With one allocation and a 160 MiB reserve for what is allocated after the check
   (measured: at the limit it gives, 2,411-, 15,346- and 30,288-token prompts run; 100 MiB ran out of memory), the
   largest ctx that fits beside the weights went 18,013 → 18,325–18,460 (f16) and 32,585–32,830 → 33,149–33,419
-  (`--kv8`), back to back on this desktop (the free VRAM moves a little between runs). The default KV cache is f16 (like
+  (`--kv8`), back to back on this desktop (the free VRAM moves a little between runs). The host-fed token
+  embedding rows (single stream and batches of ≤ 8) were one 2.3 KB device row per (slot, position). They are now a
+  1,024-row ring per slot on the device; the host buffer keeps a row per position, so the host never overwrites a
+  row before its copy runs. Copies and steps share one stream, and one launch reads at most 256 consecutive
+  positions of a slot. The first version broke every prompt over 1,024 tokens at its first generated token (2 →
+  671): the last prompt token was staged before the prefill, whose position np − 1 − 1,024 then took its ring row.
+  It is now staged again after the prefill, single stream and batched. Ids are identical to before for the 2,411-,
+  6,565-, 9,342- and 15,346-token prompts (f16 and `--kv8`) and for 3- and 2-sequence batches of 1,000+-token
+  prompts. The largest ctx that fits went 18,325–18,460 → 18,585–18,737 (f16) and 33,149–33,419 → 34,037–34,315
+  (`--kv8`); at those limits the 15,346- and 30,288-token prompts run. The default KV cache is f16 (like
   llama.cpp), so B = 64 with 256-token generations does not fit in 8 GiB (2.87 GB of KV). `--kv8` stores K/V as
   int8 with an f16 scale per 32 dims (47% less KV memory): B = 64 then fits and runs at 886 tok/s aggregate
   (B = 32: 924 tok/s), and B = 32 needs ~580 MiB less. It changes attention numerics (attention rel. error

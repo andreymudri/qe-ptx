@@ -26,7 +26,7 @@ typedef struct {
     CUdeviceptr embd, out_norm, out; int t_out;
     // single stream (bmax 1): token_embd stays in the file; the row of the token at position p is read into estage[p]
     // and copied to embd[p] (embd_at), and state[0] holds p (not the token id). Else embd is all of token_embd.
-    int hfed, efd; size_t eoff, erowb; uint8_t *estage;
+    int hfed, efd, ering; size_t eoff, erowb; uint8_t *estage;   // ering: device staging rows per slot
     // activations, token-major [bmax][...]
     CUdeviceptr x, q, k, v, att, gbuf, ubuf, logits;
     Q8Buf hq;

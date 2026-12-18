@@ -67,5 +67,16 @@ step, _ = run(["--batch", "8"] + ps, dict(FA, QE_STEPWISE="1"))
 ok = ids(shared) == ids(step) and len(ids(step)) == 8
 fails += not ok
 print(f"batch 8, nested prompt prefixes, attn_fa == stepwise over 24 tokens: {'ok' if ok else 'FAIL'}")
+# past the token_embd staging ring (1,024 device rows per slot, engine.c embd_row): the last prompt token's row must be
+# staged after the prefill, single stream and batched (staged before, it was overwritten: first id wrong)
+k = 1200
+out, err = run(["-p", text(k)])
+np_ = int(re.search(r"prompt (\d+) tok", err).group(1))
+single = next(l for l in out.splitlines() if l.startswith("ids:")).split()[1:]
+bat, _ = run(["--batch", "2", "-p", text(k), "-p", text(k) + " zebras"])
+bout, _ = run(["--batch", "2", "-p", text(k), "-p", text(k) + " zebras"], dict(os.environ, QE_STEPWISE="1"))
+ok = np_ > 1024 + 24 and single == ids(bout)[0].split(":", 1)[1].split() and ids(bat) == ids(bout) and len(single) == 24
+fails += not ok
+print(f"{k} words -> {np_} prompt tokens (past the staging ring), single and batch == stepwise: {'ok' if ok else 'FAIL'}")
 print("prefill test:", "PASS" if not fails else "FAIL")
 sys.exit(fails != 0)

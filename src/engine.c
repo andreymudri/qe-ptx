@@ -334,14 +334,19 @@ static void *pf_thread(void *arg) {
     free(buf); return NULL;
 }
 
-// host-fed embeddings (e->hfed): stage token tok's row for position pos of KV slot seq (row seq * ctx + pos of embd);
-// returns state[0] for that row. Every (slot, position) has its own staging row, so no copy in flight is overwritten.
-static int embd_row(Engine *e, int tok, int row) {   // token_embd row of tok staged into staging row row
+// host-fed embeddings (e->hfed): stage token tok's row for position pos of KV slot seq (host row seq * ctx + pos of
+// estage, row bmax * ctx: a tree leaf's); returns state[0], the device row. Every (slot, position) has its own host
+// row, so the host never overwrites a row whose copy has not run. The device keeps a ring of e->ering rows per slot
+// (position mod e->ering): every copy and every step is on cu.st, so the copy of position p + ering runs after the
+// steps that read position p, and one launch reads at most PF_PIPE * PF_ROWS = 256 consecutive positions of a slot
+// (prefill), far below the ring (2.3 KB of VRAM per position less: --kv8 fits ~2.8% more ctx).
+static int embd_row(Engine *e, int tok, int row) {   // token_embd row of tok staged into host staging row row
     if (!e->hfed) return tok;
     uint8_t *h = e->estage + (size_t)row * e->erowb;
     if (pread(e->efd, h, e->erowb, e->eoff + (size_t)tok * e->erowb) != (ssize_t)e->erowb) { perror("pread token_embd row"); exit(1); }
-    CK(cuMemcpyHtoDAsync(e->embd + (size_t)row * e->erowb, h, e->erowb, e->cu.st));
-    return row;
+    int dr = row == e->bmax * e->ctx ? e->bmax * e->ering : row / e->ctx * e->ering + row % e->ctx % e->ering;
+    CK(cuMemcpyHtoDAsync(e->embd + (size_t)dr * e->erowb, h, e->erowb, e->cu.st));
+    return dr;
 }
 static int embd_at(Engine *e, int tok, int seq, int pos) { return embd_row(e, tok, seq * e->ctx + pos); }
 // token_embd -> mapped pinned host memory (a decode step reads one 2.3 KB row of its 350 MB), filled by
@@ -805,11 +810,11 @@ int engine_ctx(Engine *e, int ctx) {
         size_t fr, tot, row = e->cu.kv8 ? (size_t)(KVD + KVD / 16) : (size_t)2 * KVD, per = 2 * (size_t)c->n_layer * row * bmax;
         if (lng) per += 4 * arows * c->n_head;   // + the attention scores of every activation row
         // (attn_fa: a 528-byte partial per 256 positions, ~2.1 B per position)
-        per += (size_t)4 * HD + 8 * (size_t)spec_rmax(bmax) + (e->hfed ? bmax * e->erowb : 0);   // rope, prompt/hist, token_embd rows
+        per += (size_t)4 * HD + 8 * (size_t)spec_rmax(bmax);   // rope, prompt/hist (token_embd staging: in the reserve)
         CK(cuMemGetInfo(&fr, &tot));
         // + fixed buffers, graphs and the allocations after this check: 160 MiB, measured (at the limit this gives,
         // 2,411- and 15,346/30,288-token prompts run with f16 and --kv8; 100 MiB ran out of memory with f16)
-        size_t rsv = (size_t)160 << 20;
+        size_t rsv = ((size_t)160 << 20) + (e->hfed ? (size_t)bmax * 1024 * e->erowb : 0);   // + the token_embd staging ring
         size_t need = per * ctx + rsv, have = fr;
         if (need > have) {
             size_t fixed = rsv;
@@ -845,7 +850,8 @@ int engine_ctx(Engine *e, int ctx) {
     e->prompt = cu_alloc(4 * hb * ctx); e->hist = cu_alloc(4 * hb * ctx);
     if (e->hfed) {   // one staged token_embd row per (KV slot, position)
         if (e->estage) { CK(cuMemFree(e->embd)); CK(cuMemFreeHost(e->estage)); }
-        e->embd = cu_alloc((size_t)(bmax * ctx + 1) * e->erowb); CK(cuMemAllocHost((void **)&e->estage, (size_t)(bmax * ctx + 1) * e->erowb));
+        e->ering = ctx < 1024 ? ctx : 1024;
+        e->embd = cu_alloc((size_t)(bmax * e->ering + 1) * e->erowb); CK(cuMemAllocHost((void **)&e->estage, (size_t)(bmax * ctx + 1) * e->erowb));
     }
     graph_for(e, 1);
     return 0;
@@ -978,6 +984,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
         k_argmax_step(cu, 1, e->ctx, e->logits, c->vocab, e->state, e->prompt, e->hist);
     } else {
         prefill(e, 1, &prompt, &np, NULL, NULL);            // KV of positions 0..np-2
+        embd_at(e, prompt[np - 1], 0, np - 1);   // again: the prefill staged position np - 1 - ering into its ring row
         engine_upload_join(e);                  // np = 1: no prefill ran; the step below needs every weight
         CK(cuGraphLaunch(g, cu->st));           // last prompt token -> hist[np] = first generated token
     }
@@ -1230,6 +1237,8 @@ void engine_generate_batch(Engine *e, int B, const int *const *prompts, const in
             prefill(e, n, sp, sn, sj, ss);
         }
     }
+    if (e->hfed)   // again after the prefill, which staged position j - ering into each row's ring row (embd_row)
+        for (int s = 0; s < Bg; s++) { int src = s < B ? s : 0; embd_at(e, prompts[src][np[src] - 1], s, np[src] - 1); }
     if (bspec) bspec_run(e, B, prompts, np, n_gen, out);
     else for (int i = 0; i < steps; i++) CK(cuGraphLaunch(i < w2from ? g : lgraph_for(e, Bg, 2), e->cu.st));
     CK(cuEventRecord(ev1, e->cu.st));
