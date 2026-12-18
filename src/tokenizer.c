@@ -97,22 +97,25 @@ Tokenizer *tok_load(const GGUF *g) {
     t->n = (int)toks->arr_n;
     t->piece = malloc(sizeof(char *) * t->n); t->plen = malloc(sizeof(int) * t->n); t->type = malloc(sizeof(int) * t->n);
     const uint8_t **ix = gguf_str_index(toks);
+    size_t tot = 0;   // all pieces in one blob (151k separate mallocs cost ~4 MB of chunk overhead)
+    for (int i = 0; i < t->n; i++) { uint64_t l; memcpy(&l, ix[i], 8); tot += l + 1; }
+    char *blob = malloc(tot);
     for (int i = 0; i < t->n; i++) {
         uint64_t l; memcpy(&l, ix[i], 8);
         t->type[i] = types ? ((const int32_t *)types->val)[i] : 1;
-        char *buf = malloc(l + 1);
+        char *buf = blob; blob += l + 1;
         if (t->type[i] == 1) t->plen[i] = vocab_bytes((const char *)ix[i] + 8, (int)l, buf);
         else { memcpy(buf, ix[i] + 8, l); t->plen[i] = (int)l; }
         t->piece[i] = buf;
     }
     free(ix);
-    t->scap = 1; while (t->scap < t->n * 2) t->scap <<= 1;
+    t->scap = 1; while (t->scap < t->n + t->n / 4) t->scap <<= 1;
     t->sid = malloc(sizeof(int) * t->scap); memset(t->sid, -1, sizeof(int) * t->scap);
     for (int i = 0; i < t->n; i++) str_put(t, i);
     for (int b = 0; b < 256; b++) { char c = (char)b; t->byte_tok[b] = str_find(t, &c, 1); }
     // merges: "A B" in gpt2-unicode form
     int nm = (int)merges->arr_n;
-    t->mcap = 1; while (t->mcap < nm * 2) t->mcap <<= 1;
+    t->mcap = 1; while (t->mcap < nm + nm / 4) t->mcap <<= 1;
     t->mkey = malloc(8 * t->mcap); memset(t->mkey, 0xff, 8 * t->mcap);
     t->mrank = malloc(4 * t->mcap); t->mout = malloc(4 * t->mcap);
     const uint8_t **mx = gguf_str_index(merges);
