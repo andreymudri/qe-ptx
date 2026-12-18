@@ -285,6 +285,14 @@ static void *pf_thread(void *arg) {
     free(buf); return NULL;
 }
 
+// host-fed embeddings (e->hfed): stage token tok's row for position pos (embd[pos]); returns state[0] for that row
+static int embd_at(Engine *e, int tok, int pos) {
+    if (!e->hfed) return tok;
+    uint8_t *h = e->estage + (size_t)pos * e->erowb;
+    if (pread(e->efd, h, e->erowb, e->eoff + (size_t)tok * e->erowb) != (ssize_t)e->erowb) { perror("pread token_embd row"); exit(1); }
+    CK(cuMemcpyHtoDAsync(e->embd + (size_t)pos * e->erowb, h, e->erowb, e->cu.st));
+    return pos;
+}
 // token_embd -> mapped pinned host memory (a decode step reads one 2.3 KB row of its 350 MB), filled by
 // pread on its own thread from t = 0 (no context needed: it overlaps cuInit); pinned once the context exists
 static void *embd_fill(void *a) {
@@ -576,7 +584,7 @@ static void prefill(Engine *e, int ns, const int *const *p, const int *np, const
     for (;;) {
         while (s < ns && j >= np[s] - 1) { s++; j = j0 && s < ns ? j0[s] : 0; }
         if (s < ns && m < PF_ROWS) {
-            cur[4 * m] = p[s][j]; cur[4 * m + 1] = j; cur[4 * m + 2] = slot ? slot[s] : s; cur[4 * m + 3] = 0; m++; j++;
+            cur[4 * m] = embd_at(e, p[s][j], j); cur[4 * m + 1] = j; cur[4 * m + 2] = slot ? slot[s] : s; cur[4 * m + 3] = 0; m++; j++;
             continue;
         }
         if (!m && !nc && !npend) break;
@@ -658,6 +666,10 @@ int engine_ctx(Engine *e, int ctx) {
     e->rope = cu_alloc(sizeof(float) * 2 * ctx * (HD / 2)); cu_h2d(e->rope, rope, sizeof(float) * 2 * ctx * (HD / 2)); free(rope);
     size_t hb = spec_rmax(bmax);   // argmax_step row r uses prompt/hist r (speculative steps)
     e->prompt = cu_alloc(4 * hb * ctx); e->hist = cu_alloc(4 * hb * ctx);
+    if (e->hfed) {   // one staged token_embd row per position
+        if (e->estage) { CK(cuMemFree(e->embd)); CK(cuMemFreeHost(e->estage)); }
+        e->embd = cu_alloc(ctx * e->erowb); CK(cuMemAllocHost((void **)&e->estage, ctx * e->erowb));
+    }
     graph_for(e, 1);
     return 0;
 }
@@ -683,13 +695,14 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
         arena = embd_off;
     }
     int serve = qe_resident == 1;
+    e->hfed = bmax == 1 && !attach && !serve && !getenv("QE_PINEMBD");
     int npf = attach ? 0 : getenv("QE_PREFETCH") ? atoi(getenv("QE_PREFETCH")) : 1;
     pthread_t pth[16]; if (npf > 16) npf = 16;
     if (npf > 0) {
         const Qwen3Cfg *c0 = &e->w.c;
         pf.fd = e->g.fd; pf.base = e->g.base; pf.n = 0; pf.next = 0;
         pf.off = malloc(sizeof(size_t) * (e->g.size / PF_PIECE + 64 * (size_t)e->g.nt));
-        pf_add(e->w.out); pf_add(e->w.embd);
+        pf_add(e->w.out); if (!e->hfed) pf_add(e->w.embd);
         for (int l = 0; l < c0->n_layer; l++) {
             const LayerW *W = &e->w.L[l];
             const GTensor *ts[] = {W->attn_norm, W->ffn_norm, W->q_norm, W->k_norm, W->q, W->k, W->v, W->o, W->gate, W->up, W->down};
@@ -698,7 +711,7 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
         qsort(pf.off, pf.n, sizeof(size_t), pf_cmp);
         for (int i = 0; i < npf; i++) pthread_create(&pth[i], NULL, pf_thread, NULL);
     }
-    pthread_t eth; if (!attach) pthread_create(&eth, NULL, embd_fill, e);
+    pthread_t eth; if (!attach && !e->hfed) pthread_create(&eth, NULL, embd_fill, e);
     e->tok = tok_load(&e->g);
     double ta = now();
     pthread_join(cth, NULL);
@@ -729,13 +742,15 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
         if (!pipe) { cu_upload_finish(e->up); e->up = NULL; }
     }
     double tj = now();
-    if (!attach) pthread_join(eth, NULL);
+    if (!attach && !e->hfed) pthread_join(eth, NULL);
     for (int i = 0; i < npf; i++) pthread_join(pth[i], NULL);
     if (npf > 0) free(pf.off);
     if (getenv("QE_TIMING")) fprintf(stderr, "[load] upload_all %.3f  embd wait %.3f\n", tj - tu, now() - tj);
     if (attach || serve) {   // token_embd in the arena (raw ggml blocks, as embed_q4k reads them)
         e->embd = e->arena + embd_off;
         if (serve) { CK(cuMemcpyHtoD(e->embd, e->embd_host, e->w.embd->nbytes)); munmap(e->embd_host, e->w.embd->nbytes); e->embd_host = NULL; }
+    } else if (e->hfed) {   // rows are read per position from the file (embd_at); buffers sized with ctx (engine_ctx)
+        e->efd = dup(e->g.fd); e->eoff = (size_t)(e->w.embd->data - e->g.base); e->erowb = e->w.embd->nbytes / c->vocab;
     } else {
         cu_thp_pin(e->embd_host, e->w.embd->nbytes, 1);
         CK(cuMemHostGetDevicePointer(&e->embd, e->embd_host, 0));
@@ -767,7 +782,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
     }
     Cu *cu = &e->cu;
     CUgraphExec g = graph_for(e, 1);
-    int st[4] = {prompt[np - 1], np - 1, 0, np};
+    int st[4] = {embd_at(e, prompt[np - 1], np - 1), np - 1, 0, np};
     cu_h2d(e->prompt, prompt, sizeof(int) * np);
     cu_h2d(e->state, st, 16);
     // pipelined load: the last prompt token rides in the first prefill chunk, so the first token waits for the last
@@ -808,8 +823,8 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
             if (P + 1 + nd >= e->ctx) nd = e->ctx - P - 2 > 0 ? e->ctx - P - 2 : 0;
             int R = nd == 0 ? 1 : nd == 1 ? 2 : 4;
             for (int i = 0; i < R; i++) {   // rows past the draft repeat the last one (same slot, position, values)
-                int j = i <= nd ? i : nd;
-                st4[4 * i] = j ? d[j - 1] : h[np + n - 1]; st4[4 * i + 1] = P + j; st4[4 * i + 2] = 0; st4[4 * i + 3] = np;
+                if (i > nd) { memcpy(st4 + 4 * i, st4 + 4 * nd, 16); continue; }
+                st4[4 * i] = embd_at(e, i ? d[i - 1] : h[np + n - 1], P + i); st4[4 * i + 1] = P + i; st4[4 * i + 2] = 0; st4[4 * i + 3] = np;
             }
             CK(cuMemcpyHtoDAsync(e->state, st4, 16 * (size_t)R, cu->st));
             CK(cuGraphLaunch(graph_for(e, R), cu->st));
@@ -826,11 +841,12 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
         }
         free(h);
         if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] n-gram table: %u + %u contexts, %d drafted steps, %d tokens accepted\n", ng_n1, ng_n2, ng_steps, ng_acc);
-    } else if (on_token || stop_eos) {
+    } else if (on_token || stop_eos || e->hfed) {   // host-fed embeddings: the host stages every token's row
         CK(cuStreamSynchronize(cu->st));
         int t; cu_d2h(&t, e->hist + 4 * np, 4); out[0] = t;
         if (on_token) on_token(e, t);
         while (n < n_gen && !(stop_eos && t == tok_eos(e->tok))) {
+            if (e->hfed) { int s4[4] = {embd_at(e, t, np + n - 1), np + n - 1, 0, np}; CK(cuMemcpyHtoDAsync(e->state, s4, 16, cu->st)); }
             CK(cuGraphLaunch(g, cu->st));
             CK(cuMemcpyDtoHAsync(&t, e->hist + 4 * (np + n), 4, cu->st));
             CK(cuStreamSynchronize(cu->st));
@@ -842,7 +858,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
     }
     CK(cuEventRecord(ev2, cu->st));
     CK(cuEventSynchronize(ev2));
-    if (!on_token && !stop_eos && !spec) cu_d2h(out, e->hist + 4 * np, sizeof(int) * n);
+    if (!on_token && !stop_eos && !spec && !e->hfed) cu_d2h(out, e->hist + 4 * np, sizeof(int) * n);
     float a, b; CK(cuEventElapsedTime(&a, ev0, ev1)); CK(cuEventElapsedTime(&b, ev1, ev2));
     if (e->pipe_waited) {   // prefill time without the device's waits for the upload (they belong to the load)
         for (int l = 0; l < e->w.c.n_layer; l++) { float w; CK(cuEventElapsedTime(&w, e->wev[2 * l], e->wev[2 * l + 1])); a -= w; }
@@ -889,7 +905,7 @@ static void bspec_run(Engine *e, int B, const int *const *prompts, const int *np
         nsteps++; nrows += R;
         for (int s = 0; s < B; s++)
             for (int i = 0; i <= nd[s]; i++, r++) {
-                st[4 * r] = i ? dd[s * SPEC_ROWS + i - 1] : h[s][len[s] - 1];
+                st[4 * r] = embd_at(e, i ? dd[s * SPEC_ROWS + i - 1] : h[s][len[s] - 1], len[s] - 1 + i);   // hfed: B = 1
                 st[4 * r + 1] = len[s] - 1 + i; st[4 * r + 2] = s; st[4 * r + 3] = np[s];
             }
         for (; r < R; r++) memcpy(st + 4 * r, st + 4 * (r - 1), 16);   // padding: same slot, position and values
@@ -931,7 +947,7 @@ void engine_generate_batch(Engine *e, int B, const int *const *prompts, const in
         int src = s < B ? s : 0, j = stepwise ? 0 : np[src] - 1;
         memcpy(pr + (size_t)s * e->ctx, prompts[src], sizeof(int) * np[src]);
         pp[s] = prompts[src]; pn[s] = np[src];
-        st[4 * s] = prompts[src][j]; st[4 * s + 1] = j; st[4 * s + 2] = s; st[4 * s + 3] = np[src];
+        st[4 * s] = embd_at(e, prompts[src][j], j); st[4 * s + 1] = j; st[4 * s + 2] = s; st[4 * s + 3] = np[src];   // hfed: Bg = 1
     }
     cu_h2d(e->prompt, pr, sizeof(int) * (size_t)Bg * e->ctx);
     cu_h2d(e->state, st, 16 * Bg);
@@ -986,6 +1002,7 @@ void engine_generate_batch(Engine *e, int B, const int *const *prompts, const in
         }
     }
     int bspec = !stepwise && !getenv("QE_NOSPEC") && Bg <= 4 && n_gen > 1;
+    if (e->hfed && !bspec) { fprintf(stderr, "--batch 1 without speculative steps needs QE_PINEMBD=1 (self-feeding steps)\n"); exit(1); }
     if (bspec) bspec_run(e, B, prompts, np, n_gen, out);
     else for (int i = 0; i < steps; i++) CK(cuGraphLaunch(g, e->cu.st));
     CK(cuEventRecord(ev1, e->cu.st));

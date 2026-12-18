@@ -45,5 +45,12 @@ nums = [int(w) for w in st[0].replace(",", " ").split() if w.isdigit()] if st el
 ok = len(nums) == 4 and nums[0] > 1000 and nums[1] > 1000 and nums[2] >= 5 and nums[3] >= 3
 fails += not ok
 print(f"n-gram drafts: {'ok' if ok else 'FAIL'} ({st[0].strip() if st else 'no stats line'})")
+# single stream reads token_embd rows from the file per position (host-fed embeddings): no 350 MB pinned copy
+import json
+j = json.loads(subprocess.run([os.path.join(ROOT, "qe"), "-p", PROMPTS[3], "-n", "16", "--bench", "--json"] + sys.argv[1:],
+                              capture_output=True, text=True, cwd=ROOT, check=True).stdout.strip().splitlines()[-1])
+ok = j["rss_kb"] < 400000
+fails += not ok
+print(f"single-stream RSS {j['rss_kb'] // 1024} MiB < 390 MiB: {'ok' if ok else 'FAIL'}")
 print("speculative decode test" + (" " + " ".join(sys.argv[1:]) if sys.argv[1:] else "") + ":", "PASS" if not fails else "FAIL")
 sys.exit(fails != 0)
