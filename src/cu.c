@@ -28,8 +28,9 @@ void cu_ctx(Cu *cu) {
     CK(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 0)); CK(cuCtxSetLimit(CU_LIMIT_PRINTF_FIFO_SIZE, 0)); CK(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 0));
     CK(cuStreamCreate(&cu->st, CU_STREAM_NON_BLOCKING));
     cu_stream = cu->st;
-    CK(cuEventCreate(&cu->evf, CU_EVENT_DISABLE_TIMING));
-    for (int i = 0; i < 2; i++) { CK(cuStreamCreate(&cu->st2[i], CU_STREAM_NON_BLOCKING)); CK(cuEventCreate(&cu->evj[i], CU_EVENT_DISABLE_TIMING)); }
+    cu->set = 0;
+    for (int i = 0; i < 2; i++) CK(cuEventCreate(&cu->evf[i], CU_EVENT_DISABLE_TIMING));
+    for (int i = 0; i < 4; i++) { CK(cuStreamCreate(&cu->st2[i], CU_STREAM_NON_BLOCKING)); CK(cuEventCreate(&cu->evj[i], CU_EVENT_DISABLE_TIMING)); }
 }
 void cu_modules(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
     char log[16384] = {0};

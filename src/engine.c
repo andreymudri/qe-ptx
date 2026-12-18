@@ -293,16 +293,17 @@ static void enqueue_layer(Engine *e, int B, CUdeviceptr state, int head, int l, 
         if (side_ok(e, B)) {   // k and v GEMMs on side branches beside q's (independent; own workspace slices)
             CUstream s0 = cu->st; CUdeviceptr w0 = cu->ws;
             size_t oq = (size_t)split_for(QD, D / 256) * B * QD * 4, ok = (size_t)split_for(KVD, D / 256) * B * KVD * 4;
-            CK(cuEventRecord(cu->evf, s0));
+            int o = 2 * cu->set;
+            CK(cuEventRecord(cu->evf[cu->set], s0));
             for (int i = 0; i < 2; i++) {
-                CK(cuStreamWaitEvent(cu->st2[i], cu->evf, 0));
-                cu->st = cu->st2[i]; cu->ws = w0 + ((oq + i * ok + 255) & ~(size_t)255);
+                CK(cuStreamWaitEvent(cu->st2[o + i], cu->evf[cu->set], 0));
+                cu->st = cu->st2[o + i]; cu->ws = w0 + ((oq + i * ok + 255) & ~(size_t)255);
                 if (i == 0) mm(e, B, L->tk, L->k, KVD, D, e->k, 0); else mm(e, B, L->tv, L->v, KVD, D, e->v, 0);
-                CK(cuEventRecord(cu->evj[i], cu->st2[i]));
+                CK(cuEventRecord(cu->evj[o + i], cu->st2[o + i]));
             }
             cu->st = s0; cu->ws = w0;
             mm(e, B, L->tq, L->q, QD, D, e->q, 0);
-            for (int i = 0; i < 2; i++) CK(cuStreamWaitEvent(s0, cu->evj[i], 0));
+            for (int i = 0; i < 2; i++) CK(cuStreamWaitEvent(s0, cu->evj[o + i], 0));
             prof(e, "mm_qkv");
         } else {
         mm(e, B, L->tq, L->q, QD, D, e->q, 0);
@@ -320,6 +321,8 @@ static void enqueue_layer(Engine *e, int B, CUdeviceptr state, int head, int l, 
     } else {
     k_qk_norm_rope(cu, B, ctx, e->q, e->k, e->v, L->q_norm, L->k_norm, e->rope, state, e->kc[l], e->vc[l], c->eps, c->n_head, c->n_kv);
     prof(e, "qknorm_rope");
+    if (e->kv_rec) CK(cuEventRecord(e->kv_rec, cu->st));         // prefill pair: this chunk's layer-l K/V is written
+    if (e->kv_wait) CK(cuStreamWaitEvent(cu->st, e->kv_wait, 0));   // prefill pair: the first chunk's is
     // prefill (no head): two heads of a kv group per CTA share K/V reads (bit-identical; 3,400-token prefill -15%).
     // Decode keeps one head per CTA: the 512-thread CTA's 40 KB of shared memory leaves fewer warps per SM (B = 32 -1%).
     cu->attn_w2 = !head && !getenv("QE_NOW2");
@@ -346,12 +349,13 @@ static void enqueue_layer(Engine *e, int B, CUdeviceptr state, int head, int l, 
         k_rmsnorm_q8(cu, B, x, L->ffn_norm, D, c->eps, e->hq);
         prof(e, "rmsnorm");
         if (side_ok(e, B)) {   // up's GEMM on a side branch beside gate's (split 1: no workspace)
-            CK(cuEventRecord(cu->evf, cu->st)); CK(cuStreamWaitEvent(cu->st2[0], cu->evf, 0));
-            CUstream s0 = cu->st; cu->st = cu->st2[0];
+            int o = 2 * cu->set;
+            CK(cuEventRecord(cu->evf[cu->set], cu->st)); CK(cuStreamWaitEvent(cu->st2[o], cu->evf[cu->set], 0));
+            CUstream s0 = cu->st; cu->st = cu->st2[o];
             mm(e, B, L->tu, L->up, F, D, e->ubuf, 0);
-            CK(cuEventRecord(cu->evj[0], cu->st)); cu->st = s0;
+            CK(cuEventRecord(cu->evj[o], cu->st)); cu->st = s0;
             mm(e, B, L->tg, L->gate, F, D, e->gbuf, 0);
-            CK(cuStreamWaitEvent(s0, cu->evj[0], 0));
+            CK(cuStreamWaitEvent(s0, cu->evj[o], 0));
             prof(e, "mm_gate_up");
         } else {
         mm(e, B, L->tg, L->gate, F, D, e->gbuf, 0);
@@ -440,9 +444,54 @@ static CUgraphExec prefill_graph(Engine *e, int B) {
 // PF_ROWS: a 64-row step costs more than two 32-row steps (49.2 vs 2 x 22.8 ms at B = 64 / 32), and padding the
 // last chunk to a power of two costs less than splitting it (QE_PROFILE step totals)
 #define PF_ROWS 32
+// Prefill pairs (graph mode, after the upload): two full PF_ROWS chunks in one graph, the second on a branch of its own
+// with its own residual stream, state, scratch, split-K workspace and side streams. Its layer-l attention waits for the
+// first chunk's layer-l K/V write (an event between the branches); nothing else is shared, so every row's arithmetic
+// is the one-chunk graph's. One chunk's GEMMs then overlap the other's attention. QE_NOPAIR=1: one chunk per graph.
+static void swap_pair(Engine *e) {
+#define SW(f) { CUdeviceptr t = e->f; e->f = e->p2.f; e->p2.f = t; }
+    SW(q) SW(k) SW(v) SW(att) SW(gbuf) SW(ubuf)
+#undef SW
+    Q8Buf t = e->hq; e->hq = e->p2.hq; e->p2.hq = t;
+    CUdeviceptr w = e->cu.ws; e->cu.ws = e->p2.ws; e->p2.ws = w;
+    CUstream s = e->cu.st; e->cu.st = e->p2.st; e->p2.st = s;
+    e->cu.set ^= 1;
+}
+static CUgraphExec prefill_pair_graph(Engine *e) {
+    if (e->p2.g) return e->p2.g;
+    Cu *cu = &e->cu; const Qwen3Cfg *c = &e->w.c; const int B = PF_ROWS, D = c->dim, F = c->ffn;
+    const int QD = c->n_head * c->head_dim, KVD = c->n_kv * c->head_dim;
+    e->p2.x = cu_alloc(4 * B * D); e->p2.q = cu_alloc(4 * B * QD); e->p2.k = cu_alloc(4 * B * KVD); e->p2.v = cu_alloc(4 * B * KVD);
+    e->p2.att = cu_alloc(4 * B * QD); e->p2.gbuf = cu_alloc(4 * B * F); e->p2.ubuf = cu_alloc(4 * B * F);
+    e->p2.hq = cu_q8_alloc(B * (F > QD ? F : QD)); e->p2.state = cu_alloc(16 * B); e->p2.ws = cu_alloc(cu->ws_bytes);
+    CK(cuStreamCreate(&e->p2.st, CU_STREAM_NON_BLOCKING));
+    CK(cuEventCreate(&e->p2.evf, CU_EVENT_DISABLE_TIMING)); CK(cuEventCreate(&e->p2.evk, CU_EVENT_DISABLE_TIMING));
+    CK(cuEventCreate(&e->p2.evj, CU_EVENT_DISABLE_TIMING));
+    CUgraph graph;
+    CK(cuStreamBeginCapture(cu->st, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
+    k_embed(cu, B, e->embd, D / 256, e->pstate, e->x);
+    CK(cuEventRecord(e->p2.evf, cu->st)); CK(cuStreamWaitEvent(e->p2.st, e->p2.evf, 0));
+    swap_pair(e); k_embed(cu, B, e->embd, D / 256, e->p2.state, e->p2.x); swap_pair(e);
+    // QE_PAIR_DELAY=n (tests): n embeds into the first chunk's attention scratch before each of its layers (overwritten
+    // by its attention), so the second chunk runs ahead and a missing K/V wait shows up as different ids
+    int delay = getenv("QE_PAIR_DELAY") ? atoi(getenv("QE_PAIR_DELAY")) : 0;
+    for (int l = 0; l < c->n_layer; l++) {
+        for (int i = 0; i < delay; i++) k_embed(cu, B, e->embd, D / 256, e->pstate, e->att);
+        e->kv_rec = e->p2.evk; enqueue_layer(e, B, e->pstate, 0, l, e->x); e->kv_rec = NULL;
+        swap_pair(e); e->kv_wait = e->p2.evk; enqueue_layer(e, B, e->p2.state, 0, l, e->p2.x); e->kv_wait = NULL; swap_pair(e);
+    }
+    CK(cuEventRecord(e->p2.evj, e->p2.st)); CK(cuStreamWaitEvent(cu->st, e->p2.evj, 0));
+    CK(cuStreamEndCapture(cu->st, &graph));
+    CK(cuGraphInstantiate(&e->p2.g, graph, 0));
+    CK(cuGraphDestroy(graph));
+    return e->p2.g;
+}
+static int pair_on(void) { static int v = -1; if (v < 0) v = !getenv("QE_NOPAIR"); return v; }
+
 // capture the prefill graphs that prefill() will use for npre rows, outside any timing
 static void prefill_capture(Engine *e, int npre) {
     if (npre >= PF_ROWS) prefill_graph(e, PF_ROWS);
+    if (npre >= 2 * PF_ROWS && pair_on()) prefill_pair_graph(e);
     if (npre % PF_ROWS) prefill_graph(e, prefill_rows(npre % PF_ROWS));
 }
 // Pipelined load (engine_load returned while the weights upload): the first PF_PIPE chunks run un-captured, layer by
@@ -476,14 +525,14 @@ static void prefill_piped(Engine *e, int nc, const int *st, const int *Bc, const
 // positions j0[s]..np[s]-2 of sequence s (j0 NULL: from 0) into KV cache slot slot[s] (NULL: s)
 static void prefill(Engine *e, int ns, const int *const *p, const int *np, const int *j0, const int *slot) {
     int st[PF_PIPE * PF_ROWS * 4], Bc[PF_PIPE], mc[PF_PIPE], nc = 0, m = 0, s = 0, j = j0 && ns ? j0[0] : 0;
-    int *cur = st;
+    int *cur = st, pend[PF_ROWS * 4], npend = 0;   // pend: a full chunk waiting for a second one (prefill pairs)
     for (;;) {
         while (s < ns && j >= np[s] - 1) { s++; j = j0 && s < ns ? j0[s] : 0; }
         if (s < ns && m < PF_ROWS) {
             cur[4 * m] = p[s][j]; cur[4 * m + 1] = j; cur[4 * m + 2] = slot ? slot[s] : s; cur[4 * m + 3] = 0; m++; j++;
             continue;
         }
-        if (!m && !nc) break;
+        if (!m && !nc && !npend) break;
         int B = m ? prefill_rows(m) : 0;
         for (int i = m; i < B; i++) memcpy(cur + 4 * i, cur + 4 * (m - 1), 16);
         if (e->up) {   // collect up to PF_PIPE chunks, then run them pipelined
@@ -492,6 +541,20 @@ static void prefill(Engine *e, int ns, const int *const *p, const int *np, const
             prefill_piped(e, nc, st, Bc, mc);
             nc = 0; cur = st; m = 0;
             continue;
+        }
+        if (m == PF_ROWS && pair_on() && !npend) { memcpy(pend, cur, sizeof pend); npend = 1; m = 0; continue; }
+        if (npend && m == PF_ROWS) {   // two full chunks: one pair graph
+            CK(cuMemcpyHtoDAsync(e->pstate, pend, sizeof pend, e->cu.st));
+            CUgraphExec g = prefill_pair_graph(e);
+            CK(cuMemcpyHtoDAsync(e->p2.state, cur, 16 * B, e->cu.st));
+            CK(cuGraphLaunch(g, e->cu.st));
+            npend = 0; m = 0;
+            continue;
+        }
+        if (npend) {   // a lone full chunk
+            CK(cuMemcpyHtoDAsync(e->pstate, pend, sizeof pend, e->cu.st));
+            CK(cuGraphLaunch(prefill_graph(e, PF_ROWS), e->cu.st));
+            npend = 0;
         }
         if (!m) break;
         CK(cuMemcpyHtoDAsync(e->pstate, cur, 16 * B, e->cu.st));   // pageable: staged before return, st reusable

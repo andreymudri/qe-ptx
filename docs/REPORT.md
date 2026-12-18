@@ -77,7 +77,16 @@ half-warp per 256-byte row, the score butterfly re-derived for two lane partials
 against the original tree) took the score loop from 34 to 30 µs, but the V loop, which then has 4 warps for its 8
 ordered chains, went from 36 to 40 µs; and 4 heads per CTA at 63 registers measured the same as 2. What remains is one SM's load throughput (score and V loops ~35 µs each):
 32 or 8 active CTAs take the same time, and 16 positions per pass, other cache operators, or dropping the f16
-conversions changed it by ≤ 3%.
+conversions changed it by ≤ 3%. Two heads per CTA for B = 1 decode at 3,490 tokens was slower too (68.3 → 67.9 tok/s).
+
+Prefill pairs: after the upload, two full 32-row chunks run in one graph on parallel branches. The second chunk has its
+own residual stream, state, scratch, split-K workspace and side streams, and its layer-l attention waits on an event
+recorded after the first chunk's layer-l K/V write; nothing else is shared, so each row's arithmetic is the one-chunk
+graph's. One chunk's GEMMs then overlap the other's attention. 3,490-token prefill 4.57 → 4.36 s (+5%), the same ids
+and the same top-2 logits. `tests/test_prefill.py` covers pairs, a lone full chunk and a tail (420 words; 150 under
+`QE_NOPIPE`) and, with `QE_PAIR_DELAY` holding each pair's first chunk back, catches a missing wait between the
+branches through the last token's logits: the ids of its repeated phrase did not change. Costs 20 MiB of VRAM, only
+for prompts with two or more full chunks after the pipelined first 256 rows. `QE_NOPAIR=1` turns it off.
 
 Splitting the scores over 2–8 CTAs per head (scores are independent per position; the last CTA to finish runs the
 unchanged softmax and V sum) was built and measured bit-identical, but gained at most 1.3% more, because the

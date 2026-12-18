@@ -2,7 +2,10 @@
 """Chunked prefill (up to 32 prompt positions per graph, padded to 2, 4, 8, 16 or 32 rows, the GEMM from 8 rows)
 must leave the same KV cache as feeding the prompt one token per step: the first 24 generated ids of `qe --raw -p P`
 must equal sequence 0 of `QE_STEPWISE=1 qe --raw --batch 2 -p P -p P` (lock-step, no prefill). Prompt lengths cover
-every padded size, full 32-position chunks and prompts of two to five chunks.
+every padded size, full 32-position chunks and prompts of two to five chunks; 420 words, and 150 under QE_NOPIPE, run
+the chunks after the pipelined load as pair graphs (two chunks on parallel branches), a lone full chunk and a tail;
+QE_PAIR_DELAY holds each pair's first chunk back, so a missing wait between the branches changes the last token's
+logits (compared with QE_TOP2 against QE_NOPAIR=1; the ids of this repeated phrase do not change).
 Batched prefill with prefix sharing (a sequence copies the K/V of an earlier one's common prompt prefix, in levels):
 every sequence of `qe --raw --batch 8` over prompts that nest (20 < 45 < 70 words: levels 0, 1, 2), one unrelated
 prompt and four repeats must equal the same batch under QE_STEPWISE."""
@@ -17,15 +20,22 @@ def run(args, env=None):
                        env=env)
     return r.stdout, r.stderr
 fails, sizes = 0, set()
-for k in (1, 2, 3, 5, 7, 12, 20, 32, 33, 40, 63, 64, 65, 90, 150):
-    out, err = run(["-p", text(k)])
+for k, pe in [(k, None) for k in (1, 2, 3, 5, 7, 12, 20, 32, 33, 40, 63, 64, 65, 90, 150, 420)] + [(150, "QE_NOPIPE"),
+                                                                                                (420, "QE_PAIR_DELAY")]:
+    out, err = run(["-p", text(k)], dict(os.environ, **{pe: "1" if pe == "QE_NOPIPE" else "40"}) if pe else None)
     np_ = int(re.search(r"prompt (\d+) tok", err).group(1))
     single = next(l for l in out.splitlines() if l.startswith("ids:")).split()[1:]
     bout, _ = run(["--batch", "2", "-p", text(k), "-p", text(k)], dict(os.environ, QE_STEPWISE="1"))
     step = next(l for l in bout.splitlines() if l.startswith("ids[0]")).split(":", 1)[1].split()
     ok = single == step
+    if pe or k == 420:   # pair graphs: the repeated-phrase ids barely react to one corrupted row, so also require the
+        # last token's two best logits to equal the one-chunk-per-graph run's (a missing branch wait changes them)
+        top = lambda ev: next(l for l in run(["-p", text(k)], dict(os.environ, QE_TOP2="1", **ev))[0].splitlines()
+                              if l.startswith("top2:"))
+        ev = {pe: "1" if pe == "QE_NOPIPE" else "40"} if pe else {}
+        ok = ok and top(ev) == top(dict(ev, QE_NOPAIR="1"))
     fails += not ok
-    print(f"{k:3d} words -> {np_:3d} prompt tokens: prefill == stepwise over 24 tokens: {'ok' if ok else 'FAIL'}")
+    print(f"{k:3d} words -> {np_:3d} prompt tokens{' (' + pe + ')' if pe else ''}: prefill == stepwise over 24 tokens: {'ok' if ok else 'FAIL'}")
 ps = ["-p", text(20), "-p", text(45), "-p", text(70), "-p", "zebras " + text(30)]
 def ids(out): return [l for l in out.splitlines() if l.startswith("ids[")]
 shared, _ = run(["--batch", "8"] + ps)

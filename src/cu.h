@@ -23,7 +23,8 @@ typedef struct {
     CUfunction splitk_reduce;
     CUfunction ordmv_mix[3], ordmv_gu[3], ordmv_mixn;   // up to 3 Q4_K/Q6_K matrices on the same x in one launch; fused gate/up/q8 [1,2,4 tokens]
     CUfunction ordmv[2][3];  // matvecs in the GEMM's float order [Q4_K,Q6_K][1,2,4 tokens per lane]
-    CUstream st2[2]; CUevent evf, evj[2];   // side branches of a captured step (enqueue_layer)
+    CUstream st2[4]; CUevent evf[2], evj[4];   // side branches of a captured step (enqueue_layer), two sets
+    int set;                                 // the set in use (1: the second chunk of a prefill pair)
     CUdeviceptr ws; size_t ws_bytes;
     CUdeviceptr cnt;   // ordmv split-K arrival counters, one per row block (rows / 128 <= QE_NCNT); each launch leaves them 0
 } Cu;
