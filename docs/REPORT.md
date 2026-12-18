@@ -610,7 +610,10 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   `--kv8` to ~36,000. A 32,060-token prompt with `--kv8` prefills in 338 s (95 tok/s; every row reads all of K/V)
   and decodes at 19.3 tok/s, answer correct. `attn_prefill_r2_long` / `_kv8` (tools/gen_attnr.py, LONG) are the
   two-rows-per-CTA kernels with the same global scores (`red | part` in 8,320 B of shared memory), bit-identical
-  too: on a 15,346-token prompt prefill 78.3 → 64.1 s and decode (speculative steps) 26.5 → 34.3 tok/s. A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
+  too: on a 15,346-token prompt prefill 78.3 → 64.1 s and decode (speculative steps) 26.5 → 34.3 tok/s. They beat
+  the one-row shared-memory kernels from ctx 8,177 (`QE_CTX_SHARED`, where two rows per CTA stop fitting in 64 KB):
+  9,342-token prompt, prefill 31.3 → 24.5 s, decode 45.4 → 54.9 tok/s; at 6,565 tokens the shared kernels still
+  win (prefill 11.7 vs 13.5 s), so they keep ctx ≤ 8,176. A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
   decodes at 36.8 tok/s; at 6,720 tokens decode goes 58.3 → 67.1 tok/s with the 1-head row-sharing kernel for
   speculative steps, ids identical. `engine_ctx` checks free VRAM first and prints the largest ctx that fits
   (and the `--kv8` hint). The default KV cache is f16 (like

@@ -145,7 +145,7 @@ void k_attn(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr kc, CUdeviceptr v
             int nh, int nkv, float scale, const Q8Buf *oq) {
     unsigned a = nkv, g = nh / nkv, c = ctx, c4 = (c + 3) & ~3u;
     CUdeviceptr zq = 0, xq = oq ? oq->q : zq, xd = oq ? oq->d : zq, xs = oq ? oq->s : zq;
-    // past ctx 15,344 (64 KB of shared scores; or QE_ATTNLONG=1): the scores in global memory, same arithmetic
+    // past ctx 8,176 (engine.h QE_CTX_SHARED; or QE_ATTNLONG=1): the scores in global memory, same arithmetic
     if (cu->asc) {
         if (cu->attn_r2) {   // prefill and speculative steps: two rows per CTA, red | part in 8,320 B of shared memory
             unsigned rows = B; void *args[] = {&q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs, &rows, &cu->asc};
