@@ -2,7 +2,8 @@
 """Build the n-gram draft table embedded in qe (single-stream speculative decoding, src/engine.c spec_draft) from a
 corpus of qe's own output (tools/ngram_corpus.py). For every context of 1 token (a) and of 2 tokens (a, b) seen at
 least NMIN times, the most frequent next token is kept if it followed that context at least TH of the time; for 3 tokens
-(z, a, b), at least NMIN3 times and TH3 of the time.
+(z, a, b), at least NMIN3 times and TH3 of the time. A context whose token equals what the lookup falls back to
+(3 tokens -> 2 -> 1) is dropped: the drafts are the same, the table smaller.
 
 OUT (little-endian): u32 n1, u32 n2, u32 n3; n1 varint deltas of the sorted 1-token keys; n1 3-byte next tokens; n2
 varint deltas of the sorted 2-token keys a * 151936 + b (u64); n2 3-byte next tokens; n3 varint deltas of the sorted
@@ -34,6 +35,9 @@ def table(seqs, order, nmin=NMIN, th=TH):
 if __name__ == "__main__":
     seqs = [list(map(int, l.split())) for l in open(sys.argv[2]) if l.strip()]
     T1, T2, T3 = table(seqs, 1), table(seqs, 2), table(seqs, 3, NMIN3, TH3)
+    full2 = dict(T2)   # the 3-token fallback is the 2-token lookup, itself falling back to 1 token
+    T3 = {(z, a, b): t for (z, a, b), t in T3.items() if t != full2.get((a, b), T1.get((b,)))}
+    T2 = {(a, b): t for (a, b), t in T2.items() if t != T1.get((b,))}
     out = struct.pack("<III", len(T1), len(T2), len(T3)); p = 0
     for (a,) in sorted(T1): out += varint(a - p); p = a
     out += b"".join(struct.pack("<I", T1[k])[:3] for k in sorted(T1)); p = 0
