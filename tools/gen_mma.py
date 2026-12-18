@@ -189,7 +189,7 @@ def q4k_scales_u8(L, H, j, f):
         else: L += [f"\tcvt.rn.f32.u8 {f[i]}, {w};"]
 
 
-Q4K_RG = {4:int(os.environ.get("QE_Q4K_RG", "2"))}   # NT -> 8-row groups per warp in gemm_q4k (CTA = 64 * RG rows)
+Q4K_RG = {2: 2, 4:int(os.environ.get("QE_Q4K_RG", "2"))}   # NT -> 8-row groups per warp in gemm_q4k (CTA = 64 * RG rows)
 
 
 def gen_q4k(NT, RG=None, gu=False):
