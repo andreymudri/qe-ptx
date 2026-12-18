@@ -478,6 +478,15 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   Folding it into the o matvec, whose last CTA (an arrival counter over the launch) replays `rmsnorm_q8` bit for bit
   with its 128 threads, gave identical ids and logits but ran 1.1% slower (80.72 → 79.82): that replay is on the
   critical path, where in the q/k/v launch it hides under the weight stream.
+- Measured dead ends of 2026-12-18. B = 64 is slower than B = 32 even where it fits (96 tokens, f16 KV: 1184 vs 1292
+  tok/s; at 256 tokens its 2,736 MiB of KV does not fit: the CUDA context alone takes ~467 MiB of the 8 GiB, the same
+  as a bare driver context). In-text draft variants on recorded ids (`build/sim12.py`, 200 held-out outputs, the
+  current cost model): matches up to 6 or 8 tokens instead of 4, a majority vote over the earlier occurrences, or a
+  3-token table context overriding a 2-token in-text match all stay within +0.06% (1.4022 → ≤ 1.4031 tokens per
+  step-cost), bench ids unchanged. Entropy-coding the weights for the upload (the warm start is PCIe-bound, 4.67 GB
+  at 12.8 GB/s): Q4_K nibbles carry 3.86 of 4 bits, Q6_K quants 5.81 of 6 (output) to 5.02 (some ffn_down), so an
+  order-0 coder saves ≤ ~5% of the bytes, ≤ ~20 ms of the 0.53 s, for a > 13 GB/s GPU decoder and a derived copy of
+  the model on disk: not done.
 - Self-speculation by early exit (no second model; none smaller is on this machine) was ruled out by measurement
   (2026-12-18, a temporary hook running the first L layers + final norm + head before each full step at the same
   position, teacher-forced, `QE_NOSPEC`). Agreement with the full model's greedy token: L = 20 2/18, 30 25/71,
