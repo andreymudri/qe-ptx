@@ -319,6 +319,10 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   each fork/join cost more: −1.5% tok/s. Prefetching the next matrix's first blocks from every matvec's epilogue
   (1–4 blocks per slice, each matrix of the chain) stayed within ±0.2%: at the 200 W cap, moving DRAM traffic
   earlier buys no time.
+- Removing the FFN RMSNorm launch at B = 1 would be worth at most 1.3% (skipping it outright: 80.71 → 81.75 tok/s).
+  Folding it into the o matvec, whose last CTA (an arrival counter over the launch) replays `rmsnorm_q8` bit for bit
+  with its 128 threads, gave identical ids and logits but ran 1.1% slower (80.72 → 79.82): that replay is on the
+  critical path, where in the q/k/v launch it hides under the weight stream.
 - An exact pruned output head was ruled out by measurement. Q6_K keeps the 2 high bits of each quant in their own
   plane, so a first pass over 39% of the bytes could give every logit ± a rigorous bound, and only rows whose bound
   reaches the best row would need the exact pass. On 189 real decode states, the bound (7.5 · Σ|d·sc·x|) has a
