@@ -289,6 +289,12 @@ int main(int argc, char **argv) {
             #define KC kc2
             #define VC vc2
             if (big == 2) LONG_EQ("attn_decode_long == decode_w1, 6000");
+            #define R2L(label) do { \
+                cu.attn_r2 = 1; cu.asc = asc; k_attn(&cu, NR, CX, q5, KC, VC, st5, o5, c->n_head, c->n_kv, scale, &qb); cu.asc = 0; cu.attn_r2 = 0; \
+                CK(cuStreamSynchronize(cu.st)); cu_d2h(ob, o5, 4 * nq); cu_d2h(bb, qb.q, nq); cu_d2h(bb + nq, qb.d, nd); cu_d2h(bb + nq + nd, qb.s, nd); \
+                int sl = !memcmp(oa, ob, 4 * nq) && !memcmp(ba, bb, nq + 2 * nd); \
+                printf("%-34s %s\n", label, sl ? "ok" : "FAIL"); if (!sl) fails++; } while (0)
+            if (big == 2) R2L("attn_prefill_r2_long == decode_w1");
             #undef KC
             #undef VC
             free(k2); free(v2); free(qh);
@@ -320,6 +326,7 @@ int main(int argc, char **argv) {
                 #define KC kc8
                 #define VC vc8
                 if (big == 2) LONG_EQ("attn_decode_kv8_long == kv8_w1, 6000");
+                if (big == 2) R2L("attn_prefill_r2_long_kv8 == kv8_w1");
                 #undef KC
                 #undef VC
                 cu.kv8 = 0;
@@ -328,6 +335,7 @@ int main(int argc, char **argv) {
             free(oa); free(ob); free(ba); free(bb);
             if (asc) CK(cuMemFree(asc));
             #undef LONG_EQ
+            #undef R2L
         }
         }
         free(s); cu_h2d(state, st, 16);

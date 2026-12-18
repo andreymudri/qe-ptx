@@ -41,7 +41,7 @@ void cu_modules(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv
 #define F(f) CK(cuModuleGetFunction(&cu->f, cu->mod, #f))
     F(embed_q4k); F(rmsnorm_q8); F(q8_act); F(qk_norm_rope); F(attn_decode); F(argmax_step); F(qk_norm_rope_kv8); F(attn_decode_kv8); F(attn_rope); F(attn_decode_w2); F(attn_prefill_r2w2); F(attn_prefill_r2w2_kv8);
     F(attn_decode_w1); F(attn_decode_kv8_w1); F(attn_decode_leaf_w1); F(attn_prefill_r2); F(attn_prefill_r2_kv8);
-    F(attn_decode_long); F(attn_decode_kv8_long); F(attn_decode_leaf_long);
+    F(attn_decode_long); F(attn_decode_kv8_long); F(attn_decode_leaf_long); F(attn_prefill_r2_long); F(attn_prefill_r2_long_kv8);
     CK(cuFuncSetAttribute(cu->attn_prefill_r2, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536));
     CK(cuFuncSetAttribute(cu->attn_prefill_r2_kv8, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536));
     CK(cuFuncSetAttribute(cu->attn_decode_w2, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536));
@@ -147,6 +147,11 @@ void k_attn(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr kc, CUdeviceptr v
     CUdeviceptr zq = 0, xq = oq ? oq->q : zq, xd = oq ? oq->d : zq, xs = oq ? oq->s : zq;
     // past ctx 15,344 (64 KB of shared scores; or QE_ATTNLONG=1): the scores in global memory, same arithmetic
     if (cu->asc) {
+        if (cu->attn_r2) {   // prefill and speculative steps: two rows per CTA, red | part in 8,320 B of shared memory
+            unsigned rows = B; void *args[] = {&q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs, &rows, &cu->asc};
+            CK(cuLaunchKernel(cu->kv8 ? cu->attn_prefill_r2_long_kv8 : cu->attn_prefill_r2_long, nh, (B + 1) / 2, 1, 256, 1, 1, 8320, cu->st, args, NULL));
+            return;
+        }
         void *args[] = {&q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs, &cu->asc};
         CUfunction f = cu->kv8 ? cu->attn_decode_kv8_long : cu->leaf ? cu->attn_decode_leaf_long : cu->attn_decode_long;
         CK(cuLaunchKernel(f, nh, B, 1, 256, 1, 1, 0, cu->st, args, NULL));

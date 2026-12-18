@@ -40,9 +40,11 @@ for i, p in enumerate(PROMPTS[:2]):
     fails += not ok
     print(f"prompt {i} ids at ctx 8192: {'ok' if ok else 'FAIL'}")
     # past ctx 15,344 the scores go to global memory (the *_long kernels; QE_ATTNLONG=1 forces them, prefill pairs off)
+    # (prompt 1: its speculative steps take the two-row kernel from the first step, QE_R2POS=0)
     os.environ["QE_ATTNLONG"] = "1"
+    if i == 1: os.environ["QE_R2POS"] = "0"
     a = next(l for l in qe(p, 200, False, True, ["--ctx", "8192"]).splitlines() if l.startswith("ids:"))
-    del os.environ["QE_ATTNLONG"]
+    del os.environ["QE_ATTNLONG"]; os.environ.pop("QE_R2POS", None)
     ok = a == b
     fails += not ok
     print(f"prompt {i} ids, scores in global memory: {'ok' if ok else 'FAIL'}")
