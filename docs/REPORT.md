@@ -409,6 +409,15 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
 
 ## Known limitations
 
+- Largest lever left (2026-12-18), not built: long-prompt prefill. Attention is ~55% of a 3,400-token prefill and is
+  bound by one SM's load-instruction throughput: every prompt row's CTA issues its own loads of the same K/V rows (the
+  two-head CTA lets L1 serve the second head but halves no load instructions). A kernel where one CTA computes R
+  query rows of a sequence from each loaded K/V row, each row keeping its own score butterfly, softmax order and V
+  chains (so the bits stay those of `attn_decode`), would cut load instructions per (row, position) by R. It needs a
+  rewrite of `attn_decode`'s ~1,000 hand-written PTX lines (prologue, softmax and q8 epilogue, besides the generated
+  loops), with R × ctx floats of shared memory for the scores (R = 2: 32 KB at ctx 4,096). Bound if attention ran 2×
+  faster: ~27% shorter long-prompt prefill. It does not move any metric in the table: the bench prompts have 37–48
+  tokens, prefilled in one or two 32-row chunks.
 - B = 16 is 2.15× Ollama (Ollama's best point). The int8 tensor-core GEMM runs at B = 8, 16, 32 and 64 (other
   B use the matvec in groups of 4, 2 and 1 tokens). It reaches 8–20% of int8 peak: per 32-weight sub-block every
   output needs a float scale step (exact numerics), and its shared-memory scale loads and register pressure, not
