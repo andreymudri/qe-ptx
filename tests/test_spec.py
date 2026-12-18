@@ -38,12 +38,13 @@ for B in (2, 3, 4, 6, 8):
         ok = a == b and len(a) == B and all(len(l.split()) == 161 for l in a)
         fails += not ok
         print(f"--batch {B}{' rows ' + rows if rows else ''} ids: {'ok' if ok else 'FAIL'}")
-# the embedded n-gram table loads and its drafts are taken and accepted on ordinary prose (not only on repeats)
+# the embedded n-gram table loads and its drafts are taken and accepted on ordinary prose (not only on repeats); its
+# fallback section loads and drafts when nothing else does
 o = subprocess.run([os.path.join(ROOT, "qe"), "-p", PROMPTS[3], "-n", "200", "--bench"] + sys.argv[1:], capture_output=True,
                    text=True, cwd=ROOT, check=True, env=dict(os.environ, QE_SPECSTAT="1")).stderr
 st = [l for l in o.splitlines() if "n-gram table" in l]
 nums = [int(w) for w in st[0].replace(",", " ").split() if w.isdigit()] if st else []
-ok = len(nums) == 5 and nums[0] > 1000 and nums[1] > 1000 and nums[2] > 1000 and nums[3] >= 5 and nums[4] >= 3
+ok = len(nums) == 8 and nums[0] > 1000 and nums[1] > 1000 and nums[2] > 1000 and nums[3] >= 5 and nums[4] >= 3 and nums[5] > 10000 and nums[6] >= 3
 fails += not ok
 print(f"n-gram drafts: {'ok' if ok else 'FAIL'} ({st[0].strip() if st else 'no stats line'})")
 # long in-text matches (>= 3 tokens) draft up to 7 tokens into 8-row steps; on a repeat most of them are accepted

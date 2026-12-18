@@ -161,6 +161,9 @@ int engine_serve(Engine *e, const char *model) {
 static int spec_rmax(int bmax) { return bmax == 1 ? SPEC_LONG : bmax <= 8 ? 4 * bmax : bmax; }
 // n-gram draft table (tools/gen_ngram.py, embedded after the cubins): the most frequent next token after 1, 2 or 3
 // tokens in qe's own output on 2,921 prompts unrelated to the bench's. Sorted keys, binary search.
+// A fallback section (n0) holds the most frequent next token after every other corpus token, at any share: spec_draft
+// drafts it only when nothing else does.
+static uint32_t ng_n0, *ng_k0, *ng_v0; static int ng_nofb, ng_fb;   // ng_fb: single stream only (batches of 4: -0.8%)
 static uint32_t ng_n1, ng_n2, ng_n3, *ng_k1, *ng_v1, *ng_v2, *ng_v3; static uint64_t *ng_k2, *ng_k3; static int ng_off, ng_last;
 static const uint8_t *ng_keys(const uint8_t *p, const uint8_t *e, uint32_t n, uint32_t *k32, uint64_t *k64) {
     uint64_t x = 0;   // n varint deltas of sorted keys
@@ -187,7 +190,19 @@ static void ngram_load(const uint8_t *p, size_t n) {
     if (p) p = ng_keys(p, e, n2, NULL, ng_k2);
     p = ng_vals(p, e, n2, ng_v2);
     if (p) p = ng_keys(p, e, n3, NULL, ng_k3);
-    if (ng_vals(p, e, n3, ng_v3)) ng_n1 = n1, ng_n2 = n2, ng_n3 = n3;   // else no table: drafts fall back to the text
+    if (!(p = ng_vals(p, e, n3, ng_v3))) return;   // no table: drafts fall back to the text
+    ng_n1 = n1, ng_n2 = n2, ng_n3 = n3;
+    uint32_t n0;
+    ng_nofb = getenv("QE_NOFALLBACK") != NULL;
+    if ((size_t)(e - p) < 4) return;
+    memcpy(&n0, p, 4); p += 4;
+    ng_k0 = malloc(4 * (size_t)n0 + 1); ng_v0 = malloc(4 * (size_t)n0 + 1);
+    if (ng_vals(ng_keys(p, e, n0, ng_k0, NULL), e, n0, ng_v0)) ng_n0 = n0;
+}
+static int ngram_fallback(int b) {   // the fallback section's next token after b, else -1
+    uint32_t lo = 0, hi = ng_n0;
+    while (lo < hi) { uint32_t m = (lo + hi) / 2; if (ng_k0[m] < (uint32_t)b) lo = m + 1; else hi = m; }
+    return lo < ng_n0 && ng_k0[lo] == (uint32_t)b ? (int)ng_v0[lo] : -1;
 }
 static int ngram_next(int z, int a, int b) {   // next token after (z, a, b) (z >= 0), else after (a, b), else after b, else -1
     uint64_t k = (uint64_t)a * 151936 + (uint64_t)b; uint32_t lo = 0, hi = ng_n3;
@@ -216,9 +231,9 @@ static int hist_follow(const int *h, int n) {   // the most frequent follower of
     }
     return -1;
 }
-static int sp_text, sp_chain;   // the last spec_draft: from an in-text match; its table chain's length (d holds it)
+static int sp_text, sp_chain, sp_fb;   // the last spec_draft: from an in-text match; its table chain's length (d holds it)
 static int spec_draft(const int *h, int n, int *d, int lmax) {   // lmax: drafts allowed for an in-text match of >= 3
-    ng_last = 0; sp_text = 1; sp_chain = 0;
+    ng_last = 0; sp_text = 1; sp_chain = 0; sp_fb = 0;
     for (int m = n - 1 < 4 ? n - 1 : 4; m >= 2; m--)
         for (int j = n - m - 1; j >= 0; j--) {
             int k = 0; while (k < m && h[j + k] == h[n - m + k]) k++;
@@ -236,6 +251,7 @@ static int spec_draft(const int *h, int n, int *d, int lmax) {   // lmax: drafts
         if (k) return ng_last = 1, k == SPEC_ROWS - 1 ? k : 1;
     }
     int t = hist_follow(h, n);   // 1 token (2-row step): the in-text follower of the last token
+    if (t < 0 && ng_fb && !ng_off && !ng_nofb && n >= 1) t = ngram_fallback(h[n - 1]), sp_fb = t >= 0;
     if (t < 0) return 0;
     d[0] = t;
     return 1;
@@ -874,7 +890,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
     { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); e->first_token_unix = ts.tv_sec + ts.tv_nsec * 1e-9; }
     if (e->pbuf) { CK(cuMemFree(e->pbuf)); e->pbuf = 0; }   // pipelined prefill's extra chunks (idle: ev1 passed)
     int n = 1, spec = !getenv("QE_NOSPEC") && n_gen > 1;
-    ng_off = getenv("QE_NONGRAM") != NULL; int ng_steps = 0, ng_acc = 0, l_steps = 0, l_acc = 0, t_rows = 0, t_hits = 0, t_steps = 0; double t_host = 0;
+    ng_off = getenv("QE_NONGRAM") != NULL; ng_fb = 1; int ng_steps = 0, ng_acc = 0, fb_steps = 0, fb_acc = 0, l_steps = 0, l_acc = 0, t_rows = 0, t_hits = 0, t_steps = 0; double t_host = 0;
     if (spec) {
         int *h = malloc(sizeof(int) * (size_t)(np + n_gen + SPEC_LONG)), d[SPEC_LONG], st4[4 * SPEC_LONG], a[SPEC_LONG];
         int lmax = getenv("QE_NOLONG") ? SPEC_ROWS - 1 : SPEC_LONG - 1;   // 8-row steps: long in-text matches
@@ -888,7 +904,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
         while (n < n_gen && !stop) {
             double tq0 = now();
             int P = np + n - 1, nd = spec_draft(h, np + n, d, lmax);   // h[np + n - 1] = out[n - 1] is at position P
-            ng_steps += ng_last;
+            ng_steps += ng_last; fb_steps += sp_fb; int fb = sp_fb;
             if (P + 1 + nd >= e->ctx) nd = e->ctx - P - 2 > 0 ? e->ctx - P - 2 : 0;
             int alt = tree && nd >= 1 && nd + 2 <= SPEC_LONG ? spec_alt(h, np + n, d[0]) : -1;
             // with a leaf, a 4-row step holds 2 drafts: 3 drafts drop their last (no 8-row step), and a table chain
@@ -920,6 +936,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
                 stop = stop_eos && a[i] == tok_eos(e->tok);
                 if (i < nd && a[i] != d[i]) break;
                 ng_acc += ng_last && i < nd;
+                fb_acc += fb && i < nd;
                 l_acc += R == SPEC_LONG && i < nd;
             }
             if (alt >= 0 && a[0] != d[0] && a[0] == alt && n < n_gen && !stop) {
@@ -937,7 +954,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
             }
         }
         free(h);
-        if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] n-gram table: %u + %u + %u contexts, %d drafted steps, %d tokens accepted\n", ng_n1, ng_n2, ng_n3, ng_steps, ng_acc);
+        if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] n-gram table: %u + %u + %u contexts, %d drafted steps, %d tokens accepted; fallback %u contexts, %d drafts, %d accepted\n", ng_n1, ng_n2, ng_n3, ng_steps, ng_acc, ng_n0, fb_steps, fb_acc);
         if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] 8-row steps: %d, %d drafts accepted\n", l_steps, l_acc);
         if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] tree leaves: %d, %d taken; host drafting %.1f us per step\n", t_rows, t_hits, 1e6 * t_host / (t_steps ? t_steps : 1));
     } else if (on_token || stop_eos || e->hfed) {   // host-fed embeddings: the host stages every token's row
@@ -983,7 +1000,7 @@ static void bspec_run(Engine *e, int B, const int *const *prompts, const int *np
     if (cap < B) cap = B;
     int **h = malloc(sizeof(int *) * B), *len = malloc(sizeof(int) * B), *ng = calloc(B, sizeof(int)), *nd = malloc(sizeof(int) * B);
     int *dd = malloc(sizeof(int) * B * SPEC_ROWS), *st = malloc(16 * (size_t)rmax), *a = malloc(sizeof(int) * rmax);
-    ng_off = getenv("QE_NONGRAM") != NULL;
+    ng_off = getenv("QE_NONGRAM") != NULL; ng_fb = 0;
     for (int s = 0; s < B; s++) {
         h[s] = malloc(sizeof(int) * (size_t)(np[s] + n_gen + SPEC_ROWS)); memcpy(h[s], prompts[s], sizeof(int) * np[s]); len[s] = np[s];
     }

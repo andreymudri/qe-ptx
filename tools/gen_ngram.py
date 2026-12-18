@@ -7,7 +7,8 @@ least NMIN times, the most frequent next token is kept if it followed that conte
 
 OUT (little-endian): u32 n1, u32 n2, u32 n3; n1 varint deltas of the sorted 1-token keys; n1 3-byte next tokens; n2
 varint deltas of the sorted 2-token keys a * 151936 + b (u64); n2 3-byte next tokens; n3 varint deltas of the sorted
-3-token keys (z * 151936 + a) * 151936 + b (u64); n3 3-byte next tokens. Ties keep the token seen first.
+3-token keys (z * 151936 + a) * 151936 + b (u64); n3 3-byte next tokens; u32 n0, n0 varint deltas of the sorted
+fallback 1-token keys, n0 3-byte next tokens (absent in older tables). Ties keep the token seen first.
 
 usage: gen_ngram.py OUT corpus.txt"""
 import struct, sys
@@ -45,5 +46,12 @@ if __name__ == "__main__":
     out += b"".join(struct.pack("<I", T2[k])[:3] for k in sorted(T2)); p = 0
     for z, a, b in sorted(T3): x = (z * V + a) * V + b; out += varint(x - p); p = x
     out += b"".join(struct.pack("<I", T3[k])[:3] for k in sorted(T3))
+    # fallback section: the most frequent next token after every other token seen in the corpus, at any count or share.
+    # spec_draft uses it only when nothing else drafts (no in-text match, no table entry, no in-text follower), never in
+    # a chain: a 2-row step costs ~6% more than a 1-row step and these drafts are accepted ~16% of the time
+    T0 = {k: t for k, t in table(seqs, 1, 1, 0.0).items() if k not in T1}
+    out += struct.pack("<I", len(T0)); p = 0
+    for (a,) in sorted(T0): out += varint(a - p); p = a
+    out += b"".join(struct.pack("<I", T0[k])[:3] for k in sorted(T0))
     open(sys.argv[1], "wb").write(out)
-    print(f"{sys.argv[1]}: {len(T1)} + {len(T2)} + {len(T3)} contexts from {sum(map(len, seqs))} tokens, {len(out)} bytes", file=sys.stderr)
+    print(f"{sys.argv[1]}: {len(T1)} + {len(T2)} + {len(T3)} contexts (+ {len(T0)} fallback) from {sum(map(len, seqs))} tokens, {len(out)} bytes", file=sys.stderr)
