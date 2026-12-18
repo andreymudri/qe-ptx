@@ -21,8 +21,8 @@ U = 8   # positions per warp pass (t + 8u), two register sets: pass i+1's loads 
 RW = 2  # rows per CTA
 
 def gen(KV8, W, LONG=False):   # KV8: the int8 cache of tools/gen_kv8.py (int8 word + its block's f16 scale per load)
-    # LONG (W = 1, attn_prefill_r2_long): the scores in global memory (p_sc, the slice of row y and head h at
-    # (y n_head + h) ctx' floats, as attn_decode_long), red | part in 8,320 bytes of shared memory: no ctx limit
+    # LONG (W = 1, attn_prefill_r2_long): the scores in global memory (p_sc: row pair y, head h at (y n_head + h)
+    # 2 ctx' floats, position-major, so (rows + 1) n_head ctx' floats), red | part in 8,320 B of shared: no ctx limit
     # W: heads (of one kv group) per CTA, part h = threads 256h..256h+255 as gen_attnw.py. W = 2 fits ctx <= 4,080;
     # W = 1 (attn_prefill_r2, 128 + 8 ctx' bytes) ctx <= 8,176
     NAME = f"attn_prefill_r2" + (f"w{W}" if W > 1 else "") + ("_long" if LONG else "")
@@ -41,9 +41,9 @@ def gen(KV8, W, LONG=False):   # KV8: the int8 cache of tools/gen_kv8.py (int8 w
       "\t.reg .b64 %rd<24>, %rdu<16>, %rdk<2>, %rdv<2>, %rdo<2>, %rdq<4>;",
       "\t.reg .f32 %f<48>, %fq<8>, %fa<8>, %fp<16>, %fs, %fk, %fr, %fm<2>, %fx<2>, %fsum<2>, %fv<8>, %fw<32>;",
       "\t.reg .b16 %h<4>;", "\t.reg .b32 %wh, %wbar, %wbase;")
-    if LONG: e("\t.reg .b64 %rdsc<2>, %rdt;")
+    if LONG: e("\t.reg .b64 %rdsc, %rdt;")
     if KV8: e(f"\t.reg .b16 %hk<{2*U}>;", "\t.reg .b32 %rk3, %rk5;", "\t.reg .f32 %fk0;", f"\t.reg .b64 %rds<{2*U}>;")
-    if W > 1: L.insert(L.index("{"), ".maxnreg 128")   # 512 threads: <= 128 registers
+    if W > 1 or LONG: L.insert(L.index("{"), ".maxnreg 128")   # 512 threads (or two CTAs per SM): <= 128 registers
     # parameters, CTA order
     e("\tld.param.u64 %rd1, [p_q];", "\tld.param.u64 %rd2, [p_kc];", "\tld.param.u64 %rd3, [p_vc];", "\tld.param.u64 %rd4, [p_state];",
       "\tld.param.u64 %rd5, [p_out];", "\tld.param.u32 %r1, [p_nkv];", "\tld.param.u32 %r2, [p_grp];", "\tld.param.f32 %f40, [p_scale];",
@@ -70,12 +70,11 @@ def gen(KV8, W, LONG=False):   # KV8: the int8 cache of tools/gen_kv8.py (int8 w
       "\tshl.b32 %wbase, %r45, 1;", "\tmov.u32 %wbase, 0;" if LONG else "\tmax.u32 %wbase, %wbase, 8192;", "\tadd.u32 %wbase, %wbase, 128;", "\tmul.lo.u32 %wbase, %wbase, %wh;",
       "\tmov.u32 %rrd0, dsm_r2;", "\tadd.u32 %rrd0, %rrd0, %wbase;", "\tadd.u32 %rrd1, %rrd0, 64;",
       "\tadd.u32 %rsc0, %rrd0, 128;", "\tadd.u32 %rsc1, %rsc0, %r45;", "\tmov.u32 %rpt0, %rsc0;", "\tadd.u32 %rpt1, %rsc0, 4096;")
-    if LONG:   # row r's slice: (rrow_r n_head + head) ctx' floats (%r45 = 4 ctx'); part at dsm + 128 (sc is not there)
-        for r in range(RW):
-            e(f"\tshl.b32 %r30, %r41, 1;", f"\tadd.u32 %r30, %r30, {r};", "\tmad.lo.u32 %r30, %r30, %r42, %r4;",
-              "\tmul.wide.u32 %rdt, %r30, %r45;", f"\tld.param.u64 %rdsc{r}, [p_sc];", f"\tadd.u64 %rdsc{r}, %rdsc{r}, %rdt;")
+    if LONG:   # the pair's slice: (pair n_head + head) 2 ctx' floats, [position][row] (%r45 = 4 ctx'); part at dsm + 128
+        e("\tmad.lo.u32 %r30, %r41, %r42, %r4;", "\tshl.b32 %r31, %r45, 1;", "\tmul.wide.u32 %rdt, %r30, %r31;",
+          "\tld.param.u64 %rdsc, [p_sc];", "\tadd.u64 %rdsc, %rdsc, %rdt;")
     def scad(r, idx, a32, t32):   # address of row r's score idx: (lines, operand)
-        if LONG: return [f"\tmul.wide.u32 %rdt, {idx}, 4;", f"\tadd.u64 %rdt, %rdsc{r}, %rdt;"], "[%rdt]", "global"
+        if LONG: return [f"\tmad.wide.u32 %rdt, {idx}, 8, %rdsc;"], f"[%rdt+{4*r}]", "global"
         return [f"\tshl.b32 {t32}, {idx}, 2;", f"\tadd.u32 {a32}, %rsc{r}, {t32};"], f"[{a32}]", "shared"
     for r in range(RW):
         e(f"\tshl.b32 %rrow{r}, %r41, 1;", f"\tadd.u32 %rrow{r}, %rrow{r}, {r};            // row")

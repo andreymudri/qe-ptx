@@ -765,7 +765,7 @@ int engine_ctx(Engine *e, int ctx) {
     // shared-memory kernels would go to 15,344, but two rows per CTA (attn_prefill_r2_long) beat them: 9,342-token
     // prompt, prefill 31.3 -> 24.8 s, decode 45.4 -> 54.5 tok/s (at 6,565 tokens the shared kernels win, 11.7 vs 13.5 s)
     const int lng = ctx > QE_CTX_SHARED || getenv("QE_ATTNLONG");
-    const size_t arows = bmax < PF_ROWS ? PF_ROWS : bmax;
+    const size_t arows = (bmax < PF_ROWS ? PF_ROWS : bmax) + 1;   // + 1: attn_prefill_r2_long's slices are row pairs
     if (e->ctx) {   // grow: free the old buffers and every captured graph (they hold the old pointers)
         for (int l = 0; l < c->n_layer; l++) { CK(cuMemFree(e->kc[l])); CK(cuMemFree(e->vc[l])); }
         CK(cuMemFree(e->rope)); CK(cuMemFree(e->prompt)); CK(cuMemFree(e->hist));

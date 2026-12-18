@@ -17,7 +17,7 @@ typedef struct {
     CUfunction attn_decode_w1, attn_decode_kv8_w1, attn_decode_leaf_w1, attn_prefill_r2, attn_prefill_r2_kv8;   // dynamic shared scores: ctx > 4096
     CUfunction attn_decode_long, attn_decode_kv8_long, attn_decode_leaf_long;   // scores in global memory (tools/gen_attnw.py)
     CUfunction attn_prefill_r2_long, attn_prefill_r2_long_kv8;   // and two rows per CTA (tools/gen_attnr.py)
-    CUdeviceptr asc;             // nonzero: k_attn runs the _long kernels, scores in asc (rows x n_head x ctx' floats)
+    CUdeviceptr asc;             // nonzero: k_attn runs the _long kernels, scores in asc ((rows + 1) x n_head x ctx' floats)
     int attn_r2;                 // k_attn uses it (prefill), before attn_w2
     int attn_w2;                 // k_attn uses it (prefill)
     CUfunction qk_norm_rope_leaf, attn_decode_leaf;   // tree-speculation leaf rows (tools/gen_leaf.py)

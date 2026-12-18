@@ -285,7 +285,7 @@ int main(int argc, char **argv) {
                 int sl = !memcmp(oa, ob, 4 * nq) && !memcmp(ba, bb, nq + 2 * nd); \
                 printf("%-34s %s\n", lf ? label " (leaf)" : label, sl ? "ok" : "FAIL"); if (!sl) fails++; \
                 if (cu.kv8) break; } } while (0)
-            CUdeviceptr asc = big == 2 ? cu_alloc(4 * (size_t)NR * c->n_head * CX) : 0;
+            CUdeviceptr asc = big == 2 ? cu_alloc(4 * (size_t)(NR + 1) * c->n_head * CX) : 0;
             #define KC kc2
             #define VC vc2
             if (big == 2) LONG_EQ("attn_decode_long == decode_w1, 6000");

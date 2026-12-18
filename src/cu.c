@@ -24,7 +24,8 @@ void cu_ctx(Cu *cu) {
     cu->kv8 = 0; cu->attn_w2 = 0; cu->attn_r2 = 0; cu->asc = 0;
     CK(cuInit(0)); CUdevice dev; CK(cuDeviceGet(&dev, 0));
     CK(cuCtxCreate(&cu->ctx, NULL, 0, dev));
-    // no kernel uses local memory, printf or device malloc (ptxas: 0-byte stack frames): drop their reservations (-34 MiB)
+    // no kernel uses printf or device malloc, and only attn_prefill_r2_long(_kv8) local memory (ptxas: 32/40-byte stack
+    // frames, past ctx 8,176; the driver grows the reservation at their first launch): drop the reservations (-34 MiB)
     CK(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 0)); CK(cuCtxSetLimit(CU_LIMIT_PRINTF_FIFO_SIZE, 0)); CK(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 0));
     CK(cuStreamCreate(&cu->st, CU_STREAM_NON_BLOCKING));
     cu_stream = cu->st;
