@@ -321,7 +321,7 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   B = 32 1061 → 1104 tok/s (+4%), and single-stream unchanged. But the coarser activations doubled to quadrupled the logit error
   against the fp32 CPU reference: RMS 0.065 / 0.078 / 0.096 → 0.128 / 0.136 / 0.393 on the three prompts. Prompt 1
   then flipped a near-tie at token 0. The per-32 activation scale is what keeps qe as close to fp32 as llama.cpp.
-- The B = 32 Q4_K GEMM is issue-bound, not tensor-bound: its SASS loop issues ~1,600 instructions per 128 `IMMA`
+- The B = 32 Q4_K GEMM was issue-bound, not tensor-bound: its SASS loop issued ~1,600 instructions per 128 `IMMA`
   (256 FFMA, 192 FMUL, 144 FADD, 170 IADD3, …), about 39 TOPS at one instruction per cycle per scheduler against
   24.6 achieved. Each int32 → float conversion was `IADD` (+0x4B400000) + `FADD`. Starting every `mma` chain from
   0x4B400000 instead of 0 puts the bias in the accumulator itself (the sums stay below 2^22), which removes 128 IADDs
@@ -336,6 +336,14 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   790 → 801 at B = 16, 507 → 513 at B = 8 (5 interleaved runs each). The ordered matvecs (2/4-row speculative steps)
   got the same unpacking: B = 4 down 84.6 → 82.2 µs, single-stream speculative +0.2%. Q6_K's int8 scales already
   compiled to `I2F.S8` with a byte select.
+  CUPTI PC sampling (the `pc_sampling_continuous` sample as root, B = 32 decode) then gave the stall mix. gemm_q4k_nt4
+  is 59% of GPU samples: issuing or ready behind another warp 32%, FP32 pipe busy 16%, fixed-latency dependencies
+  16% (mostly the FFMA chains), MIO queue full 10% (the header SHFLs and LDS), the per-block barrier 7%, and the
+  activation tile's store waiting on its global load 5%. gemm_q6k_nt4 (21%) looks the same. With 4 warps per
+  scheduler, "selected" at 15–17% means the issue slots are ~60% used, and no single pipe is saturated. Three
+  rebalancing attempts, all bit-identical, measured within noise or slower: half of the Q4_K conversions on I2F
+  instead of FADD (FP pipe → XU), the bias trick in the Q6_K GEMM (834 → 713 instructions, output head 1584 →
+  1637 µs), and paired v2 loads of the Q6_K activation scales (ptxas had already merged them into LDS.64).
   The gate/up GEMMs launch 96 CTAs of 128 rows (RG = 2) onto 68 resident slots, so the last wave is part-empty. Smaller CTAs
   don't help: RG = 1 (64 rows, 192 CTAs) is 25–28% slower on every Q4_K shape (ffn_up 116 → 147 µs, attn_q 50 → 59 µs),
   because each activation fragment read from shared memory then feeds one 8-row group instead of two. Bigger CTAs don't fit:
