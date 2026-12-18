@@ -65,7 +65,9 @@ and 4 a lane keeps the half of its positions selected by one lane bit and adds i
 xor 2 and 1 finish inside 4-lane groups, and lane l ends with position (l >> 2) & 7. Each position's sum combines
 exactly the subtrees of its own butterfly (float addition commutes), so scores, tokens and logits are unchanged (top-2
 logits printed identical to 6 decimals at 2,600 positions, f16 and int8 KV); 9 shuffles replace 40. Attention at 3,800
-positions: 225 → 111 → 73 µs per layer. What remains is one SM's load throughput (score and V loops ~35 µs each):
+positions: 225 → 111 → 73 µs per layer. Attention CTAs now run the heads of a kv group first, then rows, then groups, so CTAs running together read the
+same K/V from L2: 3,400-token prefill 5.61 → 5.39 s (scheduling only; B = 32 decode unchanged within noise, while
+rows-first was 2% slower there). What remains is one SM's load throughput (score and V loops ~35 µs each):
 32 or 8 active CTAs take the same time, and 16 positions per pass, other cache operators, or dropping the f16
 conversions changed it by ≤ 3%.
 
@@ -77,8 +79,9 @@ binary margin (748 KB), so the cubins are now embedded LZ4-compressed (`tools/pa
 decoded on a thread of their own while the context is created (~1 ms, off the critical path).
 
 Speculative decoding, exact (single stream, default; `QE_NOSPEC=1` turns it off). Draft tokens come from the
-text itself (prompt lookup): the tokens that followed the latest earlier occurrence of the last 4..1 tokens of
-prompt + output (1 draft token for a 1-token match, 3 otherwise). One step of 2 or 4 rows (positions pos..pos+d of
+text itself (prompt lookup): the tokens that followed the latest earlier occurrence of the last 4..2 tokens of
+prompt + output (3 draft tokens), else the most frequent follower of the last token (1 draft token; +0.6% over its
+latest follower). One step of 2 or 4 rows (positions pos..pos+d of
 the same sequence) checks them, and the matching prefix plus one token is kept. Rows of a step are bit-identical to
 single-row steps (the batch identity above), and a rejected row's K/V is rewritten by the step that next reaches
 its position before any row attends to it, so the output is exactly the plain greedy output (`tests/test_spec.py`:

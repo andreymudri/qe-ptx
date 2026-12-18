@@ -92,7 +92,17 @@ static int spec_draft(const int *h, int n, int *d) {
         for (int j = n - m - 1; j >= 0; j--) {
             int k = 0; while (k < m && h[j + k] == h[n - m + k]) k++;
             if (k < m) continue;
-            int len = m == 1 ? 1 : SPEC_ROWS - 1, a = n - (j + m);   // a single-token match drafts 1 (2-row step)
+            if (m == 1) {   // a single-token match drafts 1 token (2-row step): the most frequent follower of the
+                int f[256], nf = 0, best = h[j + 1], bc = 0;   // last token's latest 256 occurrences, latest on ties
+                for (int i = j; i >= 0 && nf < 256; i--) if (h[i] == h[n - 1]) f[nf++] = h[i + 1];
+                for (int x = 0; x < nf; x++) {
+                    int c = 0; for (int y = 0; y < nf; y++) c += f[y] == f[x];
+                    if (c > bc) bc = c, best = f[x];
+                }
+                d[0] = best;
+                return 1;
+            }
+            int len = SPEC_ROWS - 1, a = n - (j + m);
             if (len > a) len = a;
             memcpy(d, h + j + m, sizeof(int) * len);
             return len;
