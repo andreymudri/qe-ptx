@@ -203,7 +203,22 @@ static int ngram_next(int z, int a, int b) {   // next token after (z, a, b) (z 
     while (lo < hi) { uint32_t m = (lo + hi) / 2; if (ng_k1[m] < (uint32_t)b) lo = m + 1; else hi = m; }
     return lo < ng_n1 && ng_k1[lo] == (uint32_t)b ? (int)ng_v1[lo] : -1;
 }
+static int hist_follow(const int *h, int n) {   // the most frequent follower of h[n-1] in h, latest 256 occurrences,
+    for (int j = n - 2; j >= 0; j--) {               // latest on ties; -1 if it never occurred
+        if (h[j] != h[n - 1]) continue;
+        int f[256], nf = 0, best = h[j + 1], bc = 0;
+        for (int i = j; i >= 0 && nf < 256; i--) if (h[i] == h[n - 1]) f[nf++] = h[i + 1];
+        for (int x = 0; x < nf; x++) {
+            int c = 0; for (int y = 0; y < nf; y++) c += f[y] == f[x];
+            if (c > bc) bc = c, best = f[x];
+        }
+        return best;
+    }
+    return -1;
+}
+static int sp_text, sp_chain;   // the last spec_draft: from an in-text match; its table chain's length (d holds it)
 static int spec_draft(const int *h, int n, int *d, int lmax) {   // lmax: drafts allowed for an in-text match of >= 3
+    ng_last = 0; sp_text = 1; sp_chain = 0;
     for (int m = n - 1 < 4 ? n - 1 : 4; m >= 2; m--)
         for (int j = n - m - 1; j >= 0; j--) {
             int k = 0; while (k < m && h[j + k] == h[n - m + k]) k++;
@@ -213,24 +228,31 @@ static int spec_draft(const int *h, int n, int *d, int lmax) {   // lmax: drafts
             memcpy(d, h + j + m, sizeof(int) * len);
             return len;
         }
-    ng_last = 0;
+    sp_text = 0;
     if (!ng_off && n >= 2) {   // a chain of 3 drafts a 4-row step; 1 or 2 draft a 2-row step
         int k = 0, z = n >= 3 ? h[n - 3] : -1, a = h[n - 2], b = h[n - 1];
         for (; k < SPEC_ROWS - 1; k++) { int t = ngram_next(z, a, b); if (t < 0) break; d[k] = t; z = a; a = b; b = t; }
+        sp_chain = k;
         if (k) return ng_last = 1, k == SPEC_ROWS - 1 ? k : 1;
     }
-    for (int j = n - 2; j >= 0; j--) {
-        if (h[j] != h[n - 1]) continue;   // 1 token (2-row step): the most frequent follower of the last token's
-        int f[256], nf = 0, best = h[j + 1], bc = 0;   // latest 256 occurrences, latest on ties
-        for (int i = j; i >= 0 && nf < 256; i--) if (h[i] == h[n - 1]) f[nf++] = h[i + 1];
-        for (int x = 0; x < nf; x++) {
-            int c = 0; for (int y = 0; y < nf; y++) c += f[y] == f[x];
-            if (c > bc) bc = c, best = f[x];
+    int t = hist_follow(h, n);   // 1 token (2-row step): the in-text follower of the last token
+    if (t < 0) return 0;
+    d[0] = t;
+    return 1;
+}
+// tree speculation: a second candidate for the first draft token (!= first), checked by one leaf row at the same
+// position; from the n-gram table, else (not after an in-text draft: hit rate 7%, build/sim15.py) the last token's
+// in-text follower, else the in-text match. -1: none
+static int spec_alt(const int *h, int n, int first) {
+    if (!ng_off && n >= 2) { int t = ngram_next(n >= 3 ? h[n - 3] : -1, h[n - 2], h[n - 1]); if (t >= 0 && t != first) return t; }
+    if (sp_text && !getenv("QE_TREEALL")) return -1;
+    int t = hist_follow(h, n); if (t >= 0 && t != first) return t;
+    for (int m = n - 1 < 4 ? n - 1 : 4; m >= 2; m--)
+        for (int j = n - m - 1; j >= 0; j--) {
+            int k = 0; while (k < m && h[j + k] == h[n - m + k]) k++;
+            if (k == m) return h[j + m] != first ? h[j + m] : -1;
         }
-        d[0] = best;
-        return 1;
-    }
-    return 0;
+    return -1;
 }
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
@@ -298,14 +320,14 @@ static void *pf_thread(void *arg) {
 
 // host-fed embeddings (e->hfed): stage token tok's row for position pos of KV slot seq (row seq * ctx + pos of embd);
 // returns state[0] for that row. Every (slot, position) has its own staging row, so no copy in flight is overwritten.
-static int embd_at(Engine *e, int tok, int seq, int pos) {
+static int embd_row(Engine *e, int tok, int row) {   // token_embd row of tok staged into staging row row
     if (!e->hfed) return tok;
-    int row = seq * e->ctx + pos;
     uint8_t *h = e->estage + (size_t)row * e->erowb;
     if (pread(e->efd, h, e->erowb, e->eoff + (size_t)tok * e->erowb) != (ssize_t)e->erowb) { perror("pread token_embd row"); exit(1); }
     CK(cuMemcpyHtoDAsync(e->embd + (size_t)row * e->erowb, h, e->erowb, e->cu.st));
     return row;
 }
+static int embd_at(Engine *e, int tok, int seq, int pos) { return embd_row(e, tok, seq * e->ctx + pos); }
 // token_embd -> mapped pinned host memory (a decode step reads one 2.3 KB row of its 350 MB), filled by
 // pread on its own thread from t = 0 (no context needed: it overlaps cuInit); pinned once the context exists
 static void *embd_fill(void *a) {
@@ -691,8 +713,10 @@ int engine_ctx(Engine *e, int ctx) {
         e->kc = calloc(c->n_layer, sizeof(CUdeviceptr)); e->vc = calloc(c->n_layer, sizeof(CUdeviceptr));
     }
     e->ctx = ctx;
+    e->cu.leaf = bmax == 1 && !e->cu.kv8 && !getenv("QE_NOTREE");   // tree speculation (single stream, f16 cache)
     for (int l = 0; l < c->n_layer; l++) {   // no zeroing: attention reads only written slots
-        size_t kvb = e->cu.kv8 ? (size_t)bmax * ctx * (KVD + KVD / 16) : (size_t)2 * bmax * ctx * KVD;   // int8 + f16 per 32, or f16
+        // int8 + f16 per 32, or f16 with one more row: the scratch K/V of a tree-speculation leaf (row bmax * ctx)
+        size_t kvb = e->cu.kv8 ? (size_t)bmax * ctx * (KVD + KVD / 16) : (size_t)2 * (bmax * ctx + 1) * KVD;
         CK(cuMemAlloc(&e->kc[l], kvb)); CK(cuMemAlloc(&e->vc[l], kvb));
     }
     // exact RoPE table, double precision on the host
@@ -707,7 +731,7 @@ int engine_ctx(Engine *e, int ctx) {
     e->prompt = cu_alloc(4 * hb * ctx); e->hist = cu_alloc(4 * hb * ctx);
     if (e->hfed) {   // one staged token_embd row per (KV slot, position)
         if (e->estage) { CK(cuMemFree(e->embd)); CK(cuMemFreeHost(e->estage)); }
-        e->embd = cu_alloc((size_t)bmax * ctx * e->erowb); CK(cuMemAllocHost((void **)&e->estage, (size_t)bmax * ctx * e->erowb));
+        e->embd = cu_alloc((size_t)(bmax * ctx + 1) * e->erowb); CK(cuMemAllocHost((void **)&e->estage, (size_t)(bmax * ctx + 1) * e->erowb));
     }
     graph_for(e, 1);
     return 0;
@@ -850,29 +874,45 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
     { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); e->first_token_unix = ts.tv_sec + ts.tv_nsec * 1e-9; }
     if (e->pbuf) { CK(cuMemFree(e->pbuf)); e->pbuf = 0; }   // pipelined prefill's extra chunks (idle: ev1 passed)
     int n = 1, spec = !getenv("QE_NOSPEC") && n_gen > 1;
-    ng_off = getenv("QE_NONGRAM") != NULL; int ng_steps = 0, ng_acc = 0, l_steps = 0, l_acc = 0;
+    ng_off = getenv("QE_NONGRAM") != NULL; int ng_steps = 0, ng_acc = 0, l_steps = 0, l_acc = 0, t_rows = 0, t_hits = 0, t_steps = 0; double t_host = 0;
     if (spec) {
         int *h = malloc(sizeof(int) * (size_t)(np + n_gen + SPEC_LONG)), d[SPEC_LONG], st4[4 * SPEC_LONG], a[SPEC_LONG];
         int lmax = getenv("QE_NOLONG") ? SPEC_ROWS - 1 : SPEC_LONG - 1;   // 8-row steps: long in-text matches
+        // tree speculation: one leaf row checks an alternative first draft token (f16 KV: scratch row bmax * ctx)
+        int tree = e->cu.leaf, srow = e->bmax * e->ctx;
         memcpy(h, prompt, sizeof(int) * np);
         CK(cuStreamSynchronize(cu->st));
         cu_d2h(&h[np], e->hist + 4 * np, 4); out[0] = h[np];
         if (on_token) on_token(e, out[0]);
         int stop = stop_eos && out[0] == tok_eos(e->tok);
         while (n < n_gen && !stop) {
+            double tq0 = now();
             int P = np + n - 1, nd = spec_draft(h, np + n, d, lmax);   // h[np + n - 1] = out[n - 1] is at position P
             ng_steps += ng_last;
             if (P + 1 + nd >= e->ctx) nd = e->ctx - P - 2 > 0 ? e->ctx - P - 2 : 0;
-            int R = nd == 0 ? 1 : nd == 1 ? 2 : nd < SPEC_ROWS ? SPEC_ROWS : SPEC_LONG;
-            for (int i = 0; i < R; i++) {   // rows past the draft repeat the last one (same slot, position, values)
-                if (i > nd) { memcpy(st4 + 4 * i, st4 + 4 * nd, 16); continue; }
+            int alt = tree && nd >= 1 && nd + 2 <= SPEC_LONG ? spec_alt(h, np + n, d[0]) : -1;
+            // with a leaf, a 4-row step holds 2 drafts: 3 drafts drop their last (no 8-row step), and a table chain
+            // of 2 keeps its second (build/sim16.py: held-out 1.402 -> 1.417 tokens per step-cost, every bench prompt up)
+            if (alt >= 0 && nd == 3) nd = 2;
+            if (alt >= 0 && nd == 1 && ng_last && sp_chain >= 2 && P + 3 < e->ctx) nd = 2;
+            int lr = alt >= 0 ? nd + 1 : nd;
+            int R = lr == 0 ? 1 : lr == 1 ? 2 : lr < SPEC_ROWS ? SPEC_ROWS : SPEC_LONG;
+            for (int i = 0; i < R; i++) {   // rows past the last repeat it (same slot, position, values)
+                if (i > lr) { memcpy(st4 + 4 * i, st4 + 4 * lr, 16); continue; }
+                if (i > nd) {   // the leaf: alt at position P + 1, K/V in the scratch row (gen_leaf.py)
+                    st4[4 * i] = embd_row(e, alt, srow); st4[4 * i + 1] = P + 1; st4[4 * i + 2] = (int)(0x80000000u | (unsigned)srow); st4[4 * i + 3] = np;
+                    continue;
+                }
                 st4[4 * i] = embd_at(e, i ? d[i - 1] : h[np + n - 1], 0, P + i); st4[4 * i + 1] = P + i; st4[4 * i + 2] = 0; st4[4 * i + 3] = np;
             }
+            t_rows += alt >= 0; int al = -1;
+            t_host += now() - tq0; t_steps++;
             l_steps += R == SPEC_LONG;
             CK(cuMemcpyHtoDAsync(e->state, st4, 16 * (size_t)R, cu->st));
             CK(cuGraphLaunch(graph_for(e, R), cu->st));
             for (int i = 0; i <= nd; i++)   // argmax_step: row i's next token at hist[i * ctx + P + i + 1]
                 CK(cuMemcpyDtoHAsync(&a[i], e->hist + 4 * ((size_t)i * e->ctx + P + i + 1), 4, cu->st));
+            if (alt >= 0) CK(cuMemcpyDtoHAsync(&al, e->hist + 4 * ((size_t)lr * e->ctx + P + 2), 4, cu->st));
             CK(cuStreamSynchronize(cu->st));
             for (int i = 0; i <= nd && n < n_gen && !stop; i++) {   // a[i] follows row i; it is valid while rows match
                 out[n] = h[np + n] = a[i]; n++;
@@ -882,10 +922,24 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
                 ng_acc += ng_last && i < nd;
                 l_acc += R == SPEC_LONG && i < nd;
             }
+            if (alt >= 0 && a[0] != d[0] && a[0] == alt && n < n_gen && !stop) {
+                // the leaf's token was the right one: its next token is exact too, and its K/V (scratch row) becomes
+                // position P + 1's, which row 1 (the rejected draft) wrote
+                out[n] = h[np + n] = al; n++; t_hits++;
+                if (on_token) on_token(e, al);
+                stop = stop_eos && al == tok_eos(e->tok);
+                const int KVD = e->w.c.n_kv * e->w.c.head_dim; const size_t rb = 2 * (size_t)KVD;
+                if (!getenv("QE_TREE_NOCOPY"))   // (mutation switch for tests/test_spec.py)
+                    for (int l = 0; l < e->w.c.n_layer; l++) {
+                        CK(cuMemcpyDtoDAsync(e->kc[l] + (size_t)(P + 1) * rb, e->kc[l] + (size_t)srow * rb, rb, cu->st));
+                        CK(cuMemcpyDtoDAsync(e->vc[l] + (size_t)(P + 1) * rb, e->vc[l] + (size_t)srow * rb, rb, cu->st));
+                    }
+            }
         }
         free(h);
         if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] n-gram table: %u + %u + %u contexts, %d drafted steps, %d tokens accepted\n", ng_n1, ng_n2, ng_n3, ng_steps, ng_acc);
         if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] 8-row steps: %d, %d drafts accepted\n", l_steps, l_acc);
+        if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] tree leaves: %d, %d taken; host drafting %.1f us per step\n", t_rows, t_hits, 1e6 * t_host / (t_steps ? t_steps : 1));
     } else if (on_token || stop_eos || e->hfed) {   // host-fed embeddings: the host stages every token's row
         CK(cuStreamSynchronize(cu->st));
         int t; cu_d2h(&t, e->hist + 4 * np, 4); out[0] = t;

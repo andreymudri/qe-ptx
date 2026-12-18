@@ -14,6 +14,8 @@ typedef struct {
     CUfunction embed_q4k, rmsnorm_q8, q8_act, qk_norm_rope, attn_decode, argmax_step;
     CUfunction attn_decode_w2;   // two heads of a kv group per CTA (tools/gen_attnw.py)
     int attn_w2;                 // k_attn uses it (prefill)
+    CUfunction qk_norm_rope_leaf, attn_decode_leaf;   // tree-speculation leaf rows (tools/gen_leaf.py)
+    int leaf;                    // 1: k_qk_norm_rope / k_attn use the _leaf variants (single stream, f16 cache)
     CUfunction attn_rope;   // qk_norm_rope + attn_decode in one launch (B = 1 decode, f16 cache; tools/gen_fuse.py)
     CUfunction repack_il[2];  // GGML blocks -> interleaved weight layout (tools/gen_ord.py) [Q4_K, Q6_K]
     CUfunction qk_norm_rope_kv8, attn_decode_kv8;   // int8 KV cache variants (tools/gen_kv8.py)

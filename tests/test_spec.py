@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Speculative (prompt-lookup) single-stream decode must give exactly the plain greedy output: ids with --bench, and
 the streamed text (on_token, stop at EOS) without it, against QE_NOSPEC=1. The prompts make the model repeat itself,
-so 2-, 4- and 8-row verification steps run with both accepted and rejected drafts. Extra arguments go to qe (e.g. --kv8)."""
+so 2-, 4- and 8-row verification steps run with both accepted and rejected drafts, and tree leaves are taken. Extra arguments go to qe (e.g. --kv8)."""
 import os, subprocess, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROMPTS = ["Write the numbers from 1 to 80 separated by commas, nothing else.",
@@ -54,6 +54,17 @@ nums = [int(w) for w in st[0].replace(",", " ").split() if w.isdigit()] if st el
 ok = len(nums) == 2 and nums[0] >= 3 and nums[1] > 3 * nums[0]
 fails += not ok
 print(f"8-row steps: {'ok' if ok else 'FAIL'} ({st[0].strip() if st else 'no stats line'})")
+# tree speculation (f16 cache): a leaf row checks an alternative first draft token; on the counting prompt some are
+# taken (a taken leaf adds its own next token, and its scratch K/V becomes the position's; dropping that copy
+# (QE_TREE_NOCOPY=1) or reading the cache row instead of the scratch row breaks the ids comparisons above)
+if "--kv8" not in sys.argv[1:]:
+    o = subprocess.run([os.path.join(ROOT, "qe"), "-p", PROMPTS[0], "-n", "200", "--bench"] + sys.argv[1:], capture_output=True,
+                       text=True, cwd=ROOT, check=True, env=dict(os.environ, QE_SPECSTAT="1")).stderr
+    st = [l for l in o.splitlines() if "tree leaves" in l]
+    nums = [int(w) for w in st[0].replace(",", " ").replace(";", " ").split() if w.isdigit()] if st else []
+    ok = len(nums) >= 2 and nums[0] >= 10 and nums[1] >= 3
+    fails += not ok
+    print(f"tree leaves: {'ok' if ok else 'FAIL'} ({st[0].strip() if st else 'no stats line'})")
 # single stream reads token_embd rows from the file per position (host-fed embeddings): no 350 MB pinned copy
 import json
 j = json.loads(subprocess.run([os.path.join(ROOT, "qe"), "-p", PROMPTS[3], "-n", "16", "--bench", "--json"] + sys.argv[1:],
