@@ -719,11 +719,14 @@ static CUgraphExec graph_for(Engine *e, int B) {
 // Plain batched steps (rows of different sequences) past W2_POS: attn_decode_w2, two heads of a kv group per CTA so
 // L1 serves the second head's K/V reads (B = 16 at ctx ~600-900: 699 -> 740 tok/s, B = 32 at ~300-420: 1024 ->
 // 1054; neutral at ~150-280, -0.5% at short contexts).
+// Batched speculation switches earlier (R2B_POS): B = 4 at positions ~300-620 +1.7%, while from position 0 the
+// bench prompts' B = 4 / 8 lose 0.4-0.6%.
 #define R2_POS 512
+#define R2B_POS 256
 #define W2_POS 320
-static int r2_pos(const Engine *e) {   // (f16 or int8 cache: attn_prefill_r2w2 / _kv8)
+static int r2_pos(const Engine *e, int def) {   // (f16 or int8 cache: attn_prefill_r2w2 / _kv8)
     if (getenv("QE_NOR2")) return 1 << 30;
-    return getenv("QE_R2POS") ? atoi(getenv("QE_R2POS")) : R2_POS;
+    return getenv("QE_R2POS") ? atoi(getenv("QE_R2POS")) : def;
 }
 static int w2_pos(const Engine *e) {
     if (e->cu.kv8 || getenv("QE_NOW2")) return 1 << 30;
@@ -934,7 +937,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
         int lmax = getenv("QE_NOLONG") ? SPEC_ROWS - 1 : SPEC_LONG - 1;   // 8-row steps: long in-text matches
         // tree speculation: one leaf row checks an alternative first draft token (f16 KV: scratch row bmax * ctx)
         int tree = e->cu.leaf, srow = e->bmax * e->ctx;
-        int r2pos = r2_pos(e);
+        int r2pos = r2_pos(e, R2_POS);
         memcpy(h, prompt, sizeof(int) * np);
         CK(cuStreamSynchronize(cu->st));
         cu_d2h(&h[np], e->hist + 4 * np, 4); out[0] = h[np];
@@ -1031,7 +1034,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
 // last row. Drafts are cut largest first when over the budget. Measured (bench prompts, 256 tokens): B = 2 152 -> 165
 // tok/s, B = 4 274 -> 282; B = 8 was slower then (16 rows: 505 -> 442, drafts accepted ~25%) and is faster since
 // the n-gram table and the 16-row GEMM (gemm_gu, two row groups): 537 -> 569 (B = 6: 401 -> 426); B = 16 with 32
-// rows is not (931 -> 749). Once every running sequence is past R2_POS, the lstep graphs share K/V loads between
+// rows is not (931 -> 749). Once every running sequence is past R2B_POS, the lstep graphs share K/V loads between
 // rows of a sequence (ctx ~1,400: B = 2 decode 167 -> 195 tok/s, B = 4 263 -> 306). Rows are bit-identical to
 // single-row steps, so the output is
 // the plain greedy one. argmax_step writes row r's token to hist row r, not slot s, so the tokens are kept on the host.
@@ -1042,7 +1045,7 @@ static void bspec_run(Engine *e, int B, const int *const *prompts, const int *np
     if (cap < B) cap = B;
     int **h = malloc(sizeof(int *) * B), *len = malloc(sizeof(int) * B), *ng = calloc(B, sizeof(int)), *nd = malloc(sizeof(int) * B);
     int *dd = malloc(sizeof(int) * B * SPEC_ROWS), *st = malloc(16 * (size_t)rmax), *a = malloc(sizeof(int) * rmax);
-    ng_off = getenv("QE_NONGRAM") != NULL; ng_fb = 0; int r2pos = r2_pos(e);
+    ng_off = getenv("QE_NONGRAM") != NULL; ng_fb = 0; int r2pos = r2_pos(e, R2B_POS);
     for (int s = 0; s < B; s++) {
         h[s] = malloc(sizeof(int) * (size_t)(np[s] + n_gen + SPEC_ROWS)); memcpy(h[s], prompts[s], sizeof(int) * np[s]); len[s] = np[s];
     }
