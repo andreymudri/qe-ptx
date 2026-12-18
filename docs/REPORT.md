@@ -139,6 +139,11 @@ the time on the bench prompts (break-even ≈ 5–8%), bench prompt medians 97.8
 0.5092 tok/J. The selp costs batched decode 0.4% at B = 32, hence separate kernels (batched unchanged: 1202.0).
 Binary +8 KB. `QE_NOTREE=1` turns it off; `tests/test_spec.py` checks that leaves are taken, and dropping the copy or
 reading the cache row instead of the scratch row breaks its ids comparisons. Host drafting costs ~12 µs per step.
+Not kept: the table's second most frequent next token as a further leaf candidate (≥ 10% of the time, ≥ 3 times;
+5,895 + 5,802 + 2,078 contexts, +46 KB compressed; generator kept as `build/gen_ngram_second.py`). Simulated on a
+held-out split of the corpus +1.2% (1.4165 → 1.4332), but measured on new prompts it was flat: bench 99.33 → 99.79
+(+0.46%, all from the Portuguese prompt, the other two −0.2/−0.4%), the 12 held-out prompts 103.14 → 103.07. A
+second leaf (two alternatives) simulated +0.05%.
 
 N-gram draft table (2026-12-18). When the text has no 4..2-token match (101–145 of ~200 steps per bench prompt), the
 draft comes from a table embedded in the binary: the most frequent next token after 3 tokens, else 2, else 1, in qe's
