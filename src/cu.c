@@ -356,7 +356,9 @@ static void *up_worker(void *arg) {
     }
     while (done < u->G) up_publish(u, w, done++, s, sk);
     CK(cuStreamSynchronize(s)); CK(cuStreamSynchronize(sk));
-    for (int i = 0; i < UP_NBUF; i++) { CK(cuMemHostUnregister(buf[i])); CK(cuEventDestroy(ev[i])); CK(cuEventDestroy(kev[i])); if (scr[i]) CK(cuMemFree(scr[i])); }
+    for (int i = 0; i < UP_NBUF; i++) {   // the staging buffers go back to the system (RSS: 8 MB per worker)
+        CK(cuMemHostUnregister(buf[i])); munmap(buf[i], UP_CHUNK); CK(cuEventDestroy(ev[i])); CK(cuEventDestroy(kev[i])); if (scr[i]) CK(cuMemFree(scr[i]));
+    }
     CK(cuStreamDestroy(s)); CK(cuStreamDestroy(sk));
     return NULL;
 }
