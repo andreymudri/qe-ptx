@@ -111,6 +111,20 @@ B = 16 with 32-row speculative steps still loses at long context. With 16 prompt
 does not fit next to the weights), decode ran at 701.0 tok/s without speculation, 629.4 with it, and 571.2 with it
 but without row sharing.
 
+Plain batched decode (rows of different sequences, so nothing to share between rows) switches to step graphs with
+`attn_decode_w2` once every row is past position 320 (`W2_POS`). That kernel puts two heads of a kv group in one CTA,
+so L1 serves the second head's K/V. Decode-only rates, identical ids:
+
+| B | context | before | after |
+|---|---|---|---|
+| 16 | ~600–900 | 697.6 tok/s | 739.2 (+6%) |
+| 32 | ~300–420 | 1024.2 | 1053.9 (+2.9%) |
+| 32 | ~150–280 | 1137.7 | 1142.2 (neutral) |
+| 16 | short (bench prompts) | 933.4 | 928.1 (−0.5%) |
+
+This is why the switch waits for position 320. `test_spec` runs B = 2–8 and 16 with `QE_W2POS=0` against the step
+graphs; a 1% scale error in the w2 launch fails B ≥ 4.
+
 Short contexts lose, and the bench prompts never reach position 512. Always on, the mean dropped 99.51 → 98.32 with
 the threshold at 128 and → 99.24 at 256. The 512-thread CTA is slower than `attn_decode`'s while attention is small.
 Not kept:

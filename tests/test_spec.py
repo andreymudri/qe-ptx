@@ -46,12 +46,25 @@ for B in (2, 3, 4, 6, 8):
         ok = a == b and len(a) == B and all(len(l.split()) == 161 for l in a)
         fails += not ok
         print(f"--batch {B}{' rows ' + rows if rows else ''} ids: {'ok' if ok else 'FAIL'}")
+    a = run(dict(env, QE_NOSPEC="1", QE_W2POS="0"))   # plain batched steps in the two-heads-per-CTA graphs
+    ok = a == b and len(a) == B
+    fails += not ok
+    print(f"--batch {B} plain long-context steps ids: {'ok' if ok else 'FAIL'}")
     if B in (2, 3, 4):   # QE_R2POS=0: every step uses the long-context graphs (row pairs of one sequence share K/V
         # loads; a pair straddling two sequences runs two passes)
         a = run(dict(env, QE_R2POS="0"))
         ok = a == b and len(a) == B and all(len(l.split()) == 161 for l in a)
         fails += not ok
         print(f"--batch {B} long-context steps ids: {'ok' if ok else 'FAIL'}")
+# B = 16 (int8 GEMM rows, no speculation): the two-heads-per-CTA graphs from the first step (QE_W2POS=0) and the
+# step graphs give the same ids
+BP16 = [p + f" ({k})" for k in range(2) for p in BP]
+args = [os.path.join(ROOT, "qe"), "--batch", "16", "-n", "96", "--bench", "--ids"] + sum([["-p", p] for p in BP16], []) + sys.argv[1:]
+run = lambda env: [l for l in subprocess.run(args, capture_output=True, cwd=ROOT, check=True, env=env).stdout.decode("utf-8", "replace").splitlines() if l.startswith("ids[")]
+a, b = run(dict(os.environ, QE_W2POS="0")), run(dict(os.environ))
+ok = a == b and len(a) == 16 and all(len(l.split()) == 97 for l in a)
+fails += not ok
+print(f"--batch 16 plain long-context steps ids: {'ok' if ok else 'FAIL'}")
 # the embedded n-gram table loads and its drafts are taken and accepted on ordinary prose (not only on repeats); its
 # fallback section loads and drafts when nothing else does
 o = subprocess.run([os.path.join(ROOT, "qe"), "-p", PROMPTS[3], "-n", "200", "--bench"] + sys.argv[1:], capture_output=True,

@@ -371,7 +371,7 @@ static void hfed_off(Engine *e) {
     CK(cuStreamSynchronize(e->cu.st)); CK(cuMemFree(e->embd)); CK(cuMemFreeHost(e->estage)); e->estage = NULL;
     CK(cuMemHostGetDevicePointer(&e->embd, e->embd_host, 0));
     for (int i = 0; i < QE_NGRAPH; i++) if (e->step[i]) { CK(cuGraphExecDestroy(e->step[i])); e->step[i] = 0; }
-    for (int i = 0; i < QE_NGRAPH; i++) if (e->lstep[i]) { CK(cuGraphExecDestroy(e->lstep[i])); e->lstep[i] = 0; }
+    for (int m = 0; m < 2; m++) for (int i = 0; i < QE_NGRAPH; i++) if (e->lstep[m][i]) { CK(cuGraphExecDestroy(e->lstep[m][i])); e->lstep[m][i] = 0; }
     for (int i = 0; i < 10; i++) if (e->pre[i]) { CK(cuGraphExecDestroy(e->pre[i])); e->pre[i] = 0; }
     close(e->efd); e->hfed = 0;
 }
@@ -451,10 +451,10 @@ static void enqueue_layer(Engine *e, int B, CUdeviceptr state, int head, int l, 
     if (e->kv_wait) CK(cuStreamWaitEvent(cu->st, e->kv_wait, 0));   // prefill pair: the first chunk's is
     // prefill (no head): two heads of a kv group per CTA share K/V reads (bit-identical; 3,400-token prefill -15%).
     // Decode keeps one head per CTA: the 512-thread CTA's 40 KB of shared memory leaves fewer warps per SM (B = 32 -1%).
-    cu->attn_w2 = !head && !getenv("QE_NOW2");
+    cu->attn_w2 = (!head || e->lmode == 2) && !getenv("QE_NOW2");
     // prefill, and single-stream steps of 2-8 rows past R2_POS (lstep graphs): two rows per CTA share K/V loads
     // (tools/gen_attnr.py)
-    cu->attn_r2 = (!head || e->r2dec) && !getenv("QE_NOR2");
+    cu->attn_r2 = (!head || e->lmode == 1) && !getenv("QE_NOR2");
     if (!getenv("QE_NOFUSE")) {   // attention writes its output as q8 itself
         k_attn(cu, B, ctx, e->q, e->kc[l], e->vc[l], state, e->att, c->n_head, c->n_kv, 1.0f / sqrtf((float)HD), &e->hq);
         prof(e, "attn_q8");
@@ -716,25 +716,34 @@ static CUgraphExec graph_for(Engine *e, int B) {
 // rows per CTA sharing every K/V load, and without the tree leaf (its kernels and its pass of its own cost more than
 // it gains there). Bit-identical to the step graphs. Single stream at ctx 2,300: 81 -> 91 tok/s; short contexts
 // lose ~1%, the 512-thread CTAs being slower than attn_decode's while attention is small.
+// Plain batched steps (rows of different sequences) past W2_POS: attn_decode_w2, two heads of a kv group per CTA so
+// L1 serves the second head's K/V reads (B = 16 at ctx ~600-900: 699 -> 740 tok/s, B = 32 at ~300-420: 1024 ->
+// 1054; neutral at ~150-280, -0.5% at short contexts).
 #define R2_POS 512
+#define W2_POS 320
 static int r2_pos(const Engine *e) {
     if (e->cu.kv8 || getenv("QE_NOR2")) return 1 << 30;
     return getenv("QE_R2POS") ? atoi(getenv("QE_R2POS")) : R2_POS;
 }
-static CUgraphExec lgraph_for(Engine *e, int B) {
+static int w2_pos(const Engine *e) {
+    if (e->cu.kv8 || getenv("QE_NOW2")) return 1 << 30;
+    return getenv("QE_W2POS") ? atoi(getenv("QE_W2POS")) : W2_POS;
+}
+static CUgraphExec lgraph_for(Engine *e, int B, int mode) {   // mode 1: rows share K/V (r2), 2: two heads (w2)
     int i = 0; while (i < QE_NGRAPH && GRAPH_B[i] != B) i++;
     if (B == 1) return graph_for(e, 1);
-    if (!e->lstep[i]) {
-        int leaf = e->cu.leaf; e->cu.leaf = 0; e->r2dec = 1;
+    CUgraphExec *g = &e->lstep[mode - 1][i];
+    if (!*g) {
+        int leaf = e->cu.leaf; e->cu.leaf = 0; e->lmode = mode;
         CUgraph graph;
         CK(cuStreamBeginCapture(e->cu.st, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
         enqueue_step(e, B);
         CK(cuStreamEndCapture(e->cu.st, &graph));
-        CK(cuGraphInstantiate(&e->lstep[i], graph, 0));
+        CK(cuGraphInstantiate(g, graph, 0));
         CK(cuGraphDestroy(graph));
-        e->cu.leaf = leaf; e->r2dec = 0;
+        e->cu.leaf = leaf; e->lmode = 0;
     }
-    return e->lstep[i];
+    return *g;
 }
 
 // KV cache, RoPE table, prompt and history buffers for ctx positions per sequence. Sized per request by the CLI
@@ -752,7 +761,7 @@ int engine_ctx(Engine *e, int ctx) {
         for (int l = 0; l < c->n_layer; l++) { CK(cuMemFree(e->kc[l])); CK(cuMemFree(e->vc[l])); }
         CK(cuMemFree(e->rope)); CK(cuMemFree(e->prompt)); CK(cuMemFree(e->hist));
         for (int i = 0; i < QE_NGRAPH; i++) if (e->step[i]) { CK(cuGraphExecDestroy(e->step[i])); e->step[i] = 0; }
-    for (int i = 0; i < QE_NGRAPH; i++) if (e->lstep[i]) { CK(cuGraphExecDestroy(e->lstep[i])); e->lstep[i] = 0; }
+    for (int m = 0; m < 2; m++) for (int i = 0; i < QE_NGRAPH; i++) if (e->lstep[m][i]) { CK(cuGraphExecDestroy(e->lstep[m][i])); e->lstep[m][i] = 0; }
         for (int i = 0; i < 10; i++) if (e->pre[i]) { CK(cuGraphExecDestroy(e->pre[i])); e->pre[i] = 0; }
     } else {
         e->kc = calloc(c->n_layer, sizeof(CUdeviceptr)); e->vc = calloc(c->n_layer, sizeof(CUdeviceptr));
@@ -956,7 +965,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
             t_host += now() - tq0; t_steps++;
             l_steps += R == SPEC_LONG;
             CK(cuMemcpyHtoDAsync(e->state, st4, 16 * (size_t)R, cu->st));
-            CK(cuGraphLaunch(lng ? lgraph_for(e, R) : graph_for(e, R), cu->st));
+            CK(cuGraphLaunch(lng ? lgraph_for(e, R, 1) : graph_for(e, R), cu->st));
             for (int i = 0; i <= nd; i++)   // argmax_step: row i's next token at hist[i * ctx + P + i + 1]
                 CK(cuMemcpyDtoHAsync(&a[i], e->hist + 4 * ((size_t)i * e->ctx + P + i + 1), 4, cu->st));
             if (alt >= 0) CK(cuMemcpyDtoHAsync(&al, e->hist + 4 * ((size_t)lr * e->ctx + P + 2), 4, cu->st));
@@ -1061,7 +1070,7 @@ static void bspec_run(Engine *e, int B, const int *const *prompts, const int *np
             }
         for (; r < R; r++) memcpy(st + 4 * r, st + 4 * (r - 1), 16);   // padding: same slot, position and values
         CK(cuMemcpyHtoDAsync(e->state, st, 16 * (size_t)R, cu->st));
-        CK(cuGraphLaunch(lng ? lgraph_for(e, R) : graph_for(e, R), cu->st));
+        CK(cuGraphLaunch(lng ? lgraph_for(e, R, 1) : graph_for(e, R), cu->st));
         for (r = 0; r < tot; r++)
             CK(cuMemcpyDtoHAsync(&a[r], e->hist + 4 * ((size_t)r * ctx + st[4 * r + 1] + 1), 4, cu->st));
         CK(cuStreamSynchronize(cu->st));
@@ -1134,6 +1143,13 @@ void engine_generate_batch(Engine *e, int B, const int *const *prompts, const in
         for (int s = 0; s < Bg; s++) ps[4 * s + 1] = pos < e->ctx - 1 ? pos : e->ctx - 2;
         cu_h2d(e->state, ps, 16 * Bg); prof_step(e, Bg); cu_h2d(e->state, st, 16 * Bg); free(ps);
     }
+    // plain batched decode: the w2 graph from the step where every row is past W2_POS (row s is at st[4s+1] + i)
+    int w2from = steps;
+    if (!bspec && !stepwise && w2_pos(e) < 1 << 30) {
+        int mn = 1 << 30; for (int s = 0; s < Bg; s++) if (st[4 * s + 1] < mn) mn = st[4 * s + 1];
+        w2from = w2_pos(e) - mn > 0 ? w2_pos(e) - mn : 0;
+        if (w2from < steps) lgraph_for(e, Bg, 2);   // captured outside the timing
+    }
     CUevent ev0, ev1; CK(cuEventCreate(&ev0, 0)); CK(cuEventCreate(&ev1, 0));
     CK(cuEventRecord(ev0, e->cu.st));
     if (!stepwise) {
@@ -1155,7 +1171,7 @@ void engine_generate_batch(Engine *e, int B, const int *const *prompts, const in
         }
     }
     if (bspec) bspec_run(e, B, prompts, np, n_gen, out);
-    else for (int i = 0; i < steps; i++) CK(cuGraphLaunch(g, e->cu.st));
+    else for (int i = 0; i < steps; i++) CK(cuGraphLaunch(i < w2from ? g : lgraph_for(e, Bg, 2), e->cu.st));
     CK(cuEventRecord(ev1, e->cu.st));
     CK(cuEventSynchronize(ev1));
     float ms; CK(cuEventElapsedTime(&ms, ev0, ev1)); *t_total = ms * 1e-3;
