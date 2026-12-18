@@ -790,10 +790,13 @@ int engine_ctx(Engine *e, int ctx) {
         size_t fr, tot, row = e->cu.kv8 ? (size_t)(KVD + KVD / 16) : (size_t)2 * KVD, per = 2 * (size_t)c->n_layer * row * bmax;
         if (lng) per += 4 * arows * c->n_head;   // + the attention scores of every activation row
         // (attn_fa: a 528-byte partial per 256 positions, ~2.1 B per position)
+        per += (size_t)4 * HD + 8 * (size_t)spec_rmax(bmax) + (e->hfed ? bmax * e->erowb : 0);   // rope, prompt/hist, token_embd rows
         CK(cuMemGetInfo(&fr, &tot));
-        size_t need = per * ctx + ((size_t)64 << 20), have = fr;   // + rope, history and staging (< 64 MiB)
+        // + fixed buffers and graphs (< 64 MiB), + the 2 MiB rounding of each layer's K and V allocation
+        size_t need = per * ctx + ((size_t)64 << 20) + (size_t)c->n_layer * (4 << 20), have = fr;
         if (need > have) {
-            long fit = have > ((size_t)64 << 20) ? (long)((have - ((size_t)64 << 20)) / per) : 0;
+            size_t fixed = ((size_t)64 << 20) + (size_t)c->n_layer * (4 << 20);
+            long fit = have > fixed ? (long)((have - fixed) / per) : 0;
             fprintf(stderr, "ctx %d x %d sequence%s: the %s KV cache needs %zu MiB, %zu MiB of VRAM free: ctx <= %ld fits%s\n",
                     ctx, bmax, bmax > 1 ? "s" : "", e->cu.kv8 ? "int8" : "f16", need >> 20, have >> 20, fit,
                     e->cu.kv8 ? "" : " (--kv8 halves the cache)");

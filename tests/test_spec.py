@@ -76,8 +76,8 @@ a, b = big(["--ctx", "6000"]), big([])
 ok = a == b and len(a) == 2
 fails += not ok
 print(f"--batch 2 ids at ctx 6000: {'ok' if ok else 'FAIL'}")
-old = setenv(QE_ATTNLONG="1", QE_FA="0")   # forced at ctx 6000 (QE_ATTNLONG=1)
-a, b = big(["--ctx", "6000"]), big([])
+old = setenv(QE_FA="0")   # fp32 kernels: global scores at ctx 8192 against shared ones at the request's ctx
+a, b = big(["--ctx", "8192"]), big([])
 restore(old)
 ok = a == b
 fails += not ok

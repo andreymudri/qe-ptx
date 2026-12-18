@@ -321,6 +321,35 @@ int main(int argc, char **argv) {
                 printf("%-34s %s\n", "attn_fa row alone == in its quad", alone ? "ok" : "FAIL");
                 if (!alone) fails++;
                 free(o1h); free(b1); CK(cuMemFree(part)); CK(cuMemFree(o1));
+                // a quad over three cache slots (passes 0, 1, 2) and a fourth slot alone, with n on and just past
+                // chunk (64) and group (2,048) boundaries: n = 2048, 4096, 5991, 2049 | 64
+                const int pz[NR] = {2047, 4095, 5990, 2048, 63}, sz[NR] = {0, 1, 2, 2, 3};
+                size_t cb4 = (size_t)2 * 4 * CX * KVD;
+                CUdeviceptr k4 = cu_alloc(cb4), v4 = cu_alloc(cb4), s4 = cu_alloc(16 * NR), part4 = cu_alloc((size_t)528 * (NR + 4) * c->n_head * nch);
+                uint16_t *h4 = malloc(cb4);
+                for (size_t i = 0; i < cb4 / 2; i++) h4[i] = f32_to_fp16(rnd());
+                cu_h2d(k4, h4, cb4);
+                for (size_t i = 0; i < cb4 / 2; i++) h4[i] = f32_to_fp16(rnd());
+                cu_h2d(v4, h4, cb4); free(h4);
+                int s4h[4 * NR]; for (int r = 0; r < NR; r++) { s4h[4 * r] = 0; s4h[4 * r + 1] = pz[r]; s4h[4 * r + 2] = sz[r]; s4h[4 * r + 3] = 0; }
+                cu_h2d(s4, s4h, sizeof s4h);
+                k_attn(&cu, NR, CX, q5, k4, v4, s4, o5, c->n_head, c->n_kv, scale, &qa);   // fp32 (attn_decode_w1)
+                CK(cuStreamSynchronize(cu.st)); cu_d2h(oa, o5, 4 * nq);
+                cu.fa = 1; cu.asc = part4; k_attn(&cu, NR, CX, q5, k4, v4, s4, o5, c->n_head, c->n_kv, scale, &qb);
+                CK(cuStreamSynchronize(cu.st)); cu_d2h(ob, o5, 4 * nq);
+                er = 0; for (int r = 0; r < NR; r++) er = fmax(er, relerr(ob + (size_t)r * QD, oa + (size_t)r * QD, QD));
+                printf("%-34s rel.err %.2e (tol 1e-02) %s\n", "attn_fa 3-slot quad, boundaries", er, er < 1e-2 ? "ok" : "FAIL");
+                if (!(er < 1e-2)) fails++;
+                alone = 1; float *o4 = malloc(4 * (size_t)QD);
+                for (int r = 0; r < NR; r++) {
+                    k_attn(&cu, 1, CX, q5 + 4 * (size_t)r * QD, k4, v4, s4 + 16 * r, o5, c->n_head, c->n_kv, scale, &qa);
+                    CK(cuStreamSynchronize(cu.st)); cu_d2h(o4, o5, 4 * QD);
+                    alone &= !memcmp(o4, ob + (size_t)r * QD, 4 * QD);
+                }
+                cu.fa = 0; cu.asc = 0;
+                printf("%-34s %s\n", "attn_fa 3-slot row alone == quad", alone ? "ok" : "FAIL");
+                if (!alone) fails++;
+                free(o4); CK(cuMemFree(k4)); CK(cuMemFree(v4)); CK(cuMemFree(s4)); CK(cuMemFree(part4));
             }
             #undef KC
             #undef VC

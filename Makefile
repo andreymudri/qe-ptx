@@ -57,6 +57,7 @@ test: qe build/test_tokenizer build/test_kernels build/test_gemm ptxcheck
 	QE_FA=0 python3 -I tests/test_fused.py
 	python3 -I tests/test_engine.py
 	python3 -I tests/test_engine.py --kv8
+	QE_FA=0 python3 -I tests/test_engine.py
 	python3 -I tests/test_prefill.py
 	QE_FA=0 python3 -I tests/test_prefill.py
 	python3 -I tests/test_spec.py
