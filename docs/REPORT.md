@@ -294,7 +294,15 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   79.1 → 75.9 tok/s), but the next step does not. A CUDA-graph launch costs 0.92 µs and a software grid barrier
   1.06–1.15 µs (34–136 CTAs, measured), so a persistent megakernel saves nothing on synchronization. It could
   only prefetch the next matrix across the barrier, and that is bounded by the inline L2-prefetch test: ≤ 0.6 µs
-  per launch, ≤ 3% per token, for a rewrite of every kernel into one.
+  per launch, ≤ 3% per token, for a rewrite of every kernel into one. Two more placements were measured. A prefetch
+  kernel on a forked graph branch, during attention or RMSNorm, made o 29.6 → 27.3 µs and gate/up 142 → 139.5 µs, but
+  each fork/join cost more: −1.5% tok/s. Prefetching the next matrix's first blocks from every matvec's epilogue
+  (1–4 blocks per slice, each matrix of the chain) stayed within ±0.2%: at the 200 W cap, moving DRAM traffic
+  earlier buys no time.
+- An exact pruned output head was ruled out by measurement. Q6_K keeps the 2 high bits of each quant in their own
+  plane, so a first pass over 39% of the bytes could give every logit ± a rigorous bound, and only rows whose bound
+  reaches the best row would need the exact pass. On 189 real decode states, the bound (7.5 · Σ|d·sc·x|) has a
+  median of 68.7 logits, against a 35.2 top logit and an actual error of 1.35 rms. No row is ever excluded.
 - The tok/J rows of the main table are at stock clocks (200 W cap); see the energy section for locked clocks.
 - Batched GEMMs reach 8–20% of int8 peak. There is no profiler on this machine (ncu/nsys are absent), so the
   remaining limit was found by ablation only.
