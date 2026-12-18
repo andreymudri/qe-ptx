@@ -88,7 +88,7 @@ and the same top-2 logits. `tests/test_prefill.py` covers pairs, a lone full chu
 branches through the last token's logits: the ids of its repeated phrase did not change. Costs 20 MiB of VRAM, only
 for prompts with two or more full chunks after the pipelined first 256 rows. `QE_NOPAIR=1` turns it off. Groups of 3
 or 4 chunks (each chunk's K/V event recorded after its wait for the previous one) measured the same as pairs
-(4.31–4.38 s against 4.31–4.38 s) for 26 and 64 MiB more VRAM, and were not kept.
+(4.31–4.38 s, as pairs) for 26 and 64 MiB more VRAM, and were not kept.
 
 Splitting the scores over 2–8 CTAs per head (scores are independent per position; the last CTA to finish runs the
 unchanged softmax and V sum) was built and measured bit-identical, but gained at most 1.3% more, because the
