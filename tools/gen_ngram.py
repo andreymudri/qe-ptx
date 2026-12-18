@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
 """Build the n-gram draft table embedded in qe (single-stream speculative decoding, src/engine.c spec_draft) from a
 corpus of qe's own output (tools/ngram_corpus.py). For every context of 1 token (a) and of 2 tokens (a, b) seen at
-least NMIN times, the most frequent next token is kept if it followed that context at least TH of the time.
+least NMIN times, the most frequent next token is kept if it followed that context at least TH of the time; for 3 tokens
+(z, a, b), at least NMIN3 times and TH3 of the time.
 
-OUT (little-endian): u32 n1, u32 n2; n1 varint deltas of the sorted 1-token keys; n1 3-byte next tokens; n2 varint
-deltas of the sorted 2-token keys a * 151936 + b (u64); n2 3-byte next tokens. Ties keep the token seen first.
+OUT (little-endian): u32 n1, u32 n2, u32 n3; n1 varint deltas of the sorted 1-token keys; n1 3-byte next tokens; n2
+varint deltas of the sorted 2-token keys a * 151936 + b (u64); n2 3-byte next tokens; n3 varint deltas of the sorted
+3-token keys (z * 151936 + a) * 151936 + b (u64); n3 3-byte next tokens. Ties keep the token seen first.
 
 usage: gen_ngram.py OUT corpus.txt"""
 import struct, sys
 from collections import Counter, defaultdict
 NMIN, TH, V = 3, 0.25, 151936
+NMIN3, TH3 = 5, 0.35
 
 def varint(x):
     o = bytearray()
@@ -18,23 +21,25 @@ def varint(x):
         if not x: o.append(b); return bytes(o)
         o.append(b | 128)
 
-def table(seqs, order):
+def table(seqs, order, nmin=NMIN, th=TH):
     c = defaultdict(Counter)
     for g in seqs:
         for i in range(order, len(g)): c[tuple(g[i - order:i])][g[i]] += 1
     t = {}
     for k, v in c.items():
         tok, n = v.most_common(1)[0]; tot = sum(v.values())
-        if tot >= NMIN and n >= TH * tot: t[k] = tok
+        if tot >= nmin and n >= th * tot: t[k] = tok
     return t
 
 if __name__ == "__main__":
     seqs = [list(map(int, l.split())) for l in open(sys.argv[2]) if l.strip()]
-    T1, T2 = table(seqs, 1), table(seqs, 2)
-    out = struct.pack("<II", len(T1), len(T2)); p = 0
+    T1, T2, T3 = table(seqs, 1), table(seqs, 2), table(seqs, 3, NMIN3, TH3)
+    out = struct.pack("<III", len(T1), len(T2), len(T3)); p = 0
     for (a,) in sorted(T1): out += varint(a - p); p = a
     out += b"".join(struct.pack("<I", T1[k])[:3] for k in sorted(T1)); p = 0
     for a, b in sorted(T2): x = a * V + b; out += varint(x - p); p = x
-    out += b"".join(struct.pack("<I", T2[k])[:3] for k in sorted(T2))
+    out += b"".join(struct.pack("<I", T2[k])[:3] for k in sorted(T2)); p = 0
+    for z, a, b in sorted(T3): x = (z * V + a) * V + b; out += varint(x - p); p = x
+    out += b"".join(struct.pack("<I", T3[k])[:3] for k in sorted(T3))
     open(sys.argv[1], "wb").write(out)
-    print(f"{sys.argv[1]}: {len(T1)} + {len(T2)} contexts from {sum(map(len, seqs))} tokens, {len(out)} bytes", file=sys.stderr)
+    print(f"{sys.argv[1]}: {len(T1)} + {len(T2)} + {len(T3)} contexts from {sum(map(len, seqs))} tokens, {len(out)} bytes", file=sys.stderr)

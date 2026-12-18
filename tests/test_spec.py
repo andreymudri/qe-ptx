@@ -42,7 +42,7 @@ o = subprocess.run([os.path.join(ROOT, "qe"), "-p", PROMPTS[3], "-n", "200", "--
                    text=True, cwd=ROOT, check=True, env=dict(os.environ, QE_SPECSTAT="1")).stderr
 st = [l for l in o.splitlines() if "n-gram table" in l]
 nums = [int(w) for w in st[0].replace(",", " ").split() if w.isdigit()] if st else []
-ok = len(nums) == 4 and nums[0] > 1000 and nums[1] > 1000 and nums[2] >= 5 and nums[3] >= 3
+ok = len(nums) == 5 and nums[0] > 1000 and nums[1] > 1000 and nums[2] > 1000 and nums[3] >= 5 and nums[4] >= 3
 fails += not ok
 print(f"n-gram drafts: {'ok' if ok else 'FAIL'} ({st[0].strip() if st else 'no stats line'})")
 # single stream reads token_embd rows from the file per position (host-fed embeddings): no 350 MB pinned copy

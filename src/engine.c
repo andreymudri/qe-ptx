@@ -157,9 +157,9 @@ int engine_serve(Engine *e, const char *model) {
 // rows a step may run: speculative steps add draft rows (single stream: up to SPEC_ROWS; batches of <= 8: up to 4 per
 // sequence, at most 32), so logits, state and history are sized for that many rows
 static int spec_rmax(int bmax) { return bmax <= 8 ? 4 * bmax : bmax; }
-// n-gram draft table (tools/gen_ngram.py, embedded after the cubins): the most frequent next token after 1 or 2
+// n-gram draft table (tools/gen_ngram.py, embedded after the cubins): the most frequent next token after 1, 2 or 3
 // tokens in qe's own output on 2,921 prompts unrelated to the bench's. Sorted keys, binary search.
-static uint32_t ng_n1, ng_n2, *ng_k1, *ng_v1, *ng_v2; static uint64_t *ng_k2; static int ng_off, ng_last;
+static uint32_t ng_n1, ng_n2, ng_n3, *ng_k1, *ng_v1, *ng_v2, *ng_v3; static uint64_t *ng_k2, *ng_k3; static int ng_off, ng_last;
 static const uint8_t *ng_keys(const uint8_t *p, const uint8_t *e, uint32_t n, uint32_t *k32, uint64_t *k64) {
     uint64_t x = 0;   // n varint deltas of sorted keys
     for (uint32_t i = 0; i < n; i++) {
@@ -176,16 +176,25 @@ static const uint8_t *ng_vals(const uint8_t *p, const uint8_t *e, uint32_t n, ui
     return p;
 }
 static void ngram_load(const uint8_t *p, size_t n) {
-    const uint8_t *e = p + n; uint32_t n1, n2;
-    if (n < 8) return;
-    memcpy(&n1, p, 4); memcpy(&n2, p + 4, 4); p += 8;
+    const uint8_t *e = p + n; uint32_t n1, n2, n3;
+    if (n < 12) return;
+    memcpy(&n1, p, 4); memcpy(&n2, p + 4, 4); memcpy(&n3, p + 8, 4); p += 12;
     ng_k1 = malloc(4 * (size_t)n1 + 1); ng_v1 = malloc(4 * (size_t)n1 + 1); ng_k2 = malloc(8 * (size_t)n2 + 1); ng_v2 = malloc(4 * (size_t)n2 + 1);
+    ng_k3 = malloc(8 * (size_t)n3 + 1); ng_v3 = malloc(4 * (size_t)n3 + 1);
     p = ng_keys(p, e, n1, ng_k1, NULL); p = ng_vals(p, e, n1, ng_v1);
     if (p) p = ng_keys(p, e, n2, NULL, ng_k2);
-    if (ng_vals(p, e, n2, ng_v2)) ng_n1 = n1, ng_n2 = n2;   // else no table: drafts fall back to the text
+    p = ng_vals(p, e, n2, ng_v2);
+    if (p) p = ng_keys(p, e, n3, NULL, ng_k3);
+    if (ng_vals(p, e, n3, ng_v3)) ng_n1 = n1, ng_n2 = n2, ng_n3 = n3;   // else no table: drafts fall back to the text
 }
-static int ngram_next(int a, int b) {   // next token after (a, b), else after b, else -1
-    uint64_t k = (uint64_t)a * 151936 + (uint64_t)b; uint32_t lo = 0, hi = ng_n2;
+static int ngram_next(int z, int a, int b) {   // next token after (z, a, b) (z >= 0), else after (a, b), else after b, else -1
+    uint64_t k = (uint64_t)a * 151936 + (uint64_t)b; uint32_t lo = 0, hi = ng_n3;
+    if (z >= 0) {
+        uint64_t k3 = (uint64_t)z * 151936 * 151936 + k;
+        while (lo < hi) { uint32_t m = (lo + hi) / 2; if (ng_k3[m] < k3) lo = m + 1; else hi = m; }
+        if (lo < ng_n3 && ng_k3[lo] == k3) return (int)ng_v3[lo];
+    }
+    lo = 0; hi = ng_n2;
     while (lo < hi) { uint32_t m = (lo + hi) / 2; if (ng_k2[m] < k) lo = m + 1; else hi = m; }
     if (lo < ng_n2 && ng_k2[lo] == k) return (int)ng_v2[lo];
     lo = 0; hi = ng_n1;
@@ -204,8 +213,8 @@ static int spec_draft(const int *h, int n, int *d) {
         }
     ng_last = 0;
     if (!ng_off && n >= 2) {   // a chain of 3 drafts a 4-row step; 1 or 2 draft a 2-row step
-        int k = 0, a = h[n - 2], b = h[n - 1];
-        for (; k < SPEC_ROWS - 1; k++) { int t = ngram_next(a, b); if (t < 0) break; d[k] = t; a = b; b = t; }
+        int k = 0, z = n >= 3 ? h[n - 3] : -1, a = h[n - 2], b = h[n - 1];
+        for (; k < SPEC_ROWS - 1; k++) { int t = ngram_next(z, a, b); if (t < 0) break; d[k] = t; z = a; a = b; b = t; }
         if (k) return ng_last = 1, k == SPEC_ROWS - 1 ? k : 1;
     }
     for (int j = n - 2; j >= 0; j--) {
@@ -859,7 +868,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
             }
         }
         free(h);
-        if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] n-gram table: %u + %u contexts, %d drafted steps, %d tokens accepted\n", ng_n1, ng_n2, ng_steps, ng_acc);
+        if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] n-gram table: %u + %u + %u contexts, %d drafted steps, %d tokens accepted\n", ng_n1, ng_n2, ng_n3, ng_steps, ng_acc);
     } else if (on_token || stop_eos || e->hfed) {   // host-fed embeddings: the host stages every token's row
         CK(cuStreamSynchronize(cu->st));
         int t; cu_d2h(&t, e->hist + 4 * np, 4); out[0] = t;
