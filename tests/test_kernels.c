@@ -356,6 +356,11 @@ int main(int argc, char **argv) {
                 for (size_t i = 0; i < cb4 / 2; i++) h4[i] = f32_to_fp16(rnd());
                 cu_h2d(k4, h4, cb4);
                 for (size_t i = 0; i < cb4 / 2; i++) h4[i] = f32_to_fp16(rnd());
+                {   // past each slot's last position: NaN (no kernel may read it; 0 x NaN would poison a row)
+                    const int nmax[4] = {2048, 4096, 5991, 64};
+                    for (int sl = 0; sl < 4; sl++) for (size_t p = nmax[sl]; p < (size_t)CX; p++)
+                        for (int i = 0; i < KVD; i++) h4[((size_t)sl * CX + p) * KVD + i] = 0x7E00;
+                }
                 cu_h2d(v4, h4, cb4); free(h4);
                 int s4h[4 * NR]; for (int r = 0; r < NR; r++) { s4h[4 * r] = 0; s4h[4 * r + 1] = pz[r]; s4h[4 * r + 2] = sz[r]; s4h[4 * r + 3] = 0; }
                 cu_h2d(s4, s4h, sizeof s4h);
