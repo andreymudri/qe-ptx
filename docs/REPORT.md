@@ -615,7 +615,11 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   9,342-token prompt, prefill 31.3 → 24.5 s, decode 45.4 → 54.9 tok/s; at 6,565 tokens the shared kernels still
   win (prefill 11.7 vs 13.5 s), so they keep ctx ≤ 8,176. Capped at 128 registers (`.maxnreg`, 28–44 B of spills;
   154/168 before), two CTAs fit per SM: prefill 24.5 → 20.7 s at 9,342 tokens and 64.1 → 51.2 s at 15,346, decode
-  54.9 → 58.0 and 34.3 → 37.4 tok/s. Their two rows' scores interleave in one slice per row pair (one 64-bit base). A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
+  54.9 → 58.0 and 34.3 → 37.4 tok/s. Their two rows' scores interleave in one slice per row pair (one 64-bit base).
+  Ollama on the same 15,346-token prompt (its own server, flash attention, f16 KV, num_ctx 15,400): prefill 14.6 s
+  (1,052 tok/s, tensor-core attention), decode 21.3 tok/s; qe: 51.2 s and 37.4 tok/s, so 1.76× faster decode and
+  3.5× slower prefill at this length. qe's prefill attention is exact fp32 on CUDA cores (each row bit-equal to
+  its decode step): 6.9e13 FLOP for this prompt is ≥ 9.6 s at the 7.2 TFLOP/s fp32 peak. A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
   decodes at 36.8 tok/s; at 6,720 tokens decode goes 58.3 → 67.1 tok/s with the 1-head row-sharing kernel for
   speculative steps, ids identical. `engine_ctx` checks free VRAM first and prints the largest ctx that fits
   (and the `--kv8` hint). The default KV cache is f16 (like
