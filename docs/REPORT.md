@@ -418,7 +418,10 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   more than the saved traffic (149 vs 184 µs) because each activation fragment read from shared memory feeds two row
   groups; the plain Q4_K GEMM at B = 16 then got two 8-row groups per warp as well (128-row CTAs, as at B = 32):
   q 42.7 → 39.2, o 38.4 → 34.8, down 96.1 → 84.2 µs, the model 895.0 → 933.4 tok/s (5 interleaved runs). At B = 8
-  it was slower (q 31.4 → 37.1 µs) and stays at one group.
+  it was slower (q 31.4 → 37.1 µs) and stays at one group. The same two groups in the Q6_K GEMM at B = 32 (the second
+  group's planes at fixed offsets in the same 32-row unit, so no extra pointers) were bit-identical but slower:
+  168 registers and 1 CTA per SM: down 147.7 → 167.5 µs, output head 1573 → 1819 µs; capped at 128: 248 B of
+  spills, output head 3146 µs. Not used.
 - Batched prefill shares prompt prefixes: a sequence whose prompt starts like an earlier one copies that sequence's
   K/V for the common positions (one device copy per layer) instead of computing them, in dependency levels (copies,
   then the sequence's own positions; ties go to the shallowest source, since each level with rows costs a pass over
