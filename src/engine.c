@@ -297,12 +297,16 @@ static void prefill_piped(Engine *e, int nc, const int *st, const int *Bc, const
     e->pf_last = xs[nc - 1] + 4 * (size_t)(mc[nc - 1] - 1) * D;   // the last real row's residual stream
     engine_upload_join(e);
 }
-static void prefill(Engine *e, int ns, const int *const *p, const int *np) {
-    int st[PF_PIPE * PF_ROWS * 4], Bc[PF_PIPE], mc[PF_PIPE], nc = 0, m = 0, s = 0, j = 0;
+// positions j0[s]..np[s]-2 of sequence s (j0 NULL: from 0) into KV cache slot slot[s] (NULL: s)
+static void prefill(Engine *e, int ns, const int *const *p, const int *np, const int *j0, const int *slot) {
+    int st[PF_PIPE * PF_ROWS * 4], Bc[PF_PIPE], mc[PF_PIPE], nc = 0, m = 0, s = 0, j = j0 && ns ? j0[0] : 0;
     int *cur = st;
     for (;;) {
-        while (s < ns && j >= np[s] - 1) { s++; j = 0; }
-        if (s < ns && m < PF_ROWS) { cur[4 * m] = p[s][j]; cur[4 * m + 1] = j; cur[4 * m + 2] = s; cur[4 * m + 3] = 0; m++; j++; continue; }
+        while (s < ns && j >= np[s] - 1) { s++; j = j0 && s < ns ? j0[s] : 0; }
+        if (s < ns && m < PF_ROWS) {
+            cur[4 * m] = p[s][j]; cur[4 * m + 1] = j; cur[4 * m + 2] = slot ? slot[s] : s; cur[4 * m + 3] = 0; m++; j++;
+            continue;
+        }
         if (!m && !nc) break;
         int B = m ? prefill_rows(m) : 0;
         for (int i = m; i < B; i++) memcpy(cur + 4 * i, cur + 4 * (m - 1), 16);
@@ -479,12 +483,12 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
     CK(cuEventRecord(ev0, cu->st));
     if (fold) {
         int np1 = np + 1; const Qwen3Cfg *c = &e->w.c;
-        prefill(e, 1, &prompt, &np1);           // KV of positions 0..np-1; pf_last = the step's x
+        prefill(e, 1, &prompt, &np1, NULL, NULL);           // KV of positions 0..np-1; pf_last = the step's x
         k_rmsnorm_q8(cu, 1, e->pf_last, e->out_norm, c->dim, c->eps, e->hq);
         mm(e, 1, e->t_out, e->out, c->vocab, c->dim, e->logits, 0);
         k_argmax_step(cu, 1, e->ctx, e->logits, c->vocab, e->state, e->prompt, e->hist);
     } else {
-        prefill(e, 1, &prompt, &np);            // KV of positions 0..np-2
+        prefill(e, 1, &prompt, &np, NULL, NULL);            // KV of positions 0..np-2
         engine_upload_join(e);                  // np = 1: no prefill ran; the step below needs every weight
         CK(cuGraphLaunch(g, cu->st));           // last prompt token -> hist[np] = first generated token
     }
@@ -527,7 +531,7 @@ void engine_generate_batch(Engine *e, int B, const int *const *prompts, const in
     int maxnp = 0;
     for (int s = 0; s < B; s++) if (np[s] > maxnp) maxnp = np[s];
     if (maxnp + n_gen > e->ctx) { fprintf(stderr, "prompt+gen exceeds ctx %d\n", e->ctx); exit(1); }
-    int *st = calloc(4 * Bg, sizeof(int)), *pr = calloc((size_t)Bg * e->ctx, sizeof(int)), *pn = malloc(sizeof(int) * Bg), npre = 0;
+    int *st = calloc(4 * Bg, sizeof(int)), *pr = calloc((size_t)Bg * e->ctx, sizeof(int)), *pn = malloc(sizeof(int) * Bg);
     const int **pp = malloc(sizeof(int *) * Bg);
     // prompt positions 0..np-2 by prefill, then every row steps from its last prompt token. QE_STEPWISE (tests): no
     // prefill, every row starts at position 0 and takes its prompt one token per step (maxnp - 1 extra steps)
@@ -535,13 +539,35 @@ void engine_generate_batch(Engine *e, int B, const int *const *prompts, const in
     for (int s = 0; s < Bg; s++) {
         int src = s < B ? s : 0, j = stepwise ? 0 : np[src] - 1;
         memcpy(pr + (size_t)s * e->ctx, prompts[src], sizeof(int) * np[src]);
-        pp[s] = prompts[src]; pn[s] = np[src]; npre += j;
+        pp[s] = prompts[src]; pn[s] = np[src];
         st[4 * s] = prompts[src][j]; st[4 * s + 1] = j; st[4 * s + 2] = s; st[4 * s + 3] = np[src];
     }
     cu_h2d(e->prompt, pr, sizeof(int) * (size_t)Bg * e->ctx);
     cu_h2d(e->state, st, 16 * Bg);
+    // prefix sharing: a sequence whose prompt starts like an earlier one copies that sequence's K/V for the common
+    // positions instead of computing them (bit-identical: a prefill row does not depend on what it is packed with).
+    // Level = 1 + the source's level; per level, the copies (sources are complete) then the sequences' own positions.
+    // Ties go to the shallowest source: every level with rows costs a pass over the weights. QE_NOSHARE: off
+    int *j0 = calloc(Bg, sizeof(int)), *src = malloc(sizeof(int) * Bg), *lev = calloc(Bg, sizeof(int)), nlev = 1;
+    for (int s = 0; s < Bg; s++) {
+        src[s] = -1;
+        if (stepwise || getenv("QE_NOSHARE")) continue;
+        for (int r = 0; r < s; r++) {
+            int lim = (pn[r] < pn[s] ? pn[r] : pn[s]) - 1, l = 0;
+            while (l < lim && pp[r][l] == pp[s][l]) l++;
+            if (l > j0[s] || (l && l == j0[s] && lev[r] < lev[src[s]])) { j0[s] = l; src[s] = r; }
+        }
+        if (src[s] >= 0) { lev[s] = lev[src[s]] + 1; if (lev[s] + 1 > nlev) nlev = lev[s] + 1; }
+    }
+    const int **sp = malloc(sizeof(int *) * Bg);
+    int *sn = malloc(sizeof(int) * Bg), *ss = malloc(sizeof(int) * Bg), *sj = malloc(sizeof(int) * Bg);
     CUgraphExec g = graph_for(e, Bg);
-    prefill_capture(e, npre);
+    for (int v = 0; v < nlev; v++) {   // capture every level's prefill graphs outside the timing
+        int rows = 0;
+        for (int s = 0; s < Bg; s++) if (lev[s] == v) rows += pn[s] - 1 - j0[s];
+        prefill_capture(e, rows);
+    }
+
     if (getenv("QE_PROFILE")) {   // one step with every row at position QE_PROFILE_POS (default 128)
         int *ps = malloc(16 * Bg); memcpy(ps, st, 16 * Bg);
         int pos = getenv("QE_PROFILE_POS") ? atoi(getenv("QE_PROFILE_POS")) : 128;
@@ -550,7 +576,24 @@ void engine_generate_batch(Engine *e, int B, const int *const *prompts, const in
     }
     CUevent ev0, ev1; CK(cuEventCreate(&ev0, 0)); CK(cuEventCreate(&ev1, 0));
     CK(cuEventRecord(ev0, e->cu.st));
-    if (!stepwise) prefill(e, Bg, pp, pn);
+    if (!stepwise) {
+        const Qwen3Cfg *c = &e->w.c; const int KVD = c->n_kv * c->head_dim;
+        size_t rowb = e->cu.kv8 ? KVD + KVD / 16 : 2 * (size_t)KVD;   // one position of one layer's K (or V)
+        for (int v = 0; v < nlev; v++) {
+            int n = 0;
+            for (int s = 0; s < Bg; s++) {
+                if (lev[s] != v) continue;
+                sp[n] = pp[s]; sn[n] = pn[s]; ss[n] = s; sj[n++] = j0[s];
+                if (src[s] < 0) continue;
+                size_t d = (size_t)s * e->ctx * rowb, o = (size_t)src[s] * e->ctx * rowb, nb = (size_t)j0[s] * rowb;
+                for (int l = 0; l < c->n_layer; l++) {
+                    CK(cuMemcpyDtoDAsync(e->kc[l] + d, e->kc[l] + o, nb, e->cu.st));
+                    CK(cuMemcpyDtoDAsync(e->vc[l] + d, e->vc[l] + o, nb, e->cu.st));
+                }
+            }
+            prefill(e, n, sp, sn, sj, ss);
+        }
+    }
     for (int i = 0; i < steps; i++) CK(cuGraphLaunch(g, e->cu.st));
     CK(cuEventRecord(ev1, e->cu.st));
     CK(cuEventSynchronize(ev1));
@@ -559,5 +602,6 @@ void engine_generate_batch(Engine *e, int B, const int *const *prompts, const in
     cu_d2h(hist, e->hist, sizeof(int) * (size_t)Bg * e->ctx);
     for (int s = 0; s < B; s++) memcpy(out + (size_t)s * n_gen, hist + (size_t)s * e->ctx + np[s], sizeof(int) * n_gen);
     free(st); free(pr); free(hist); free(pp); free(pn);
+    free(j0); free(src); free(lev); free(sp); free(sn); free(ss); free(sj);
     cuEventDestroy(ev0); cuEventDestroy(ev1);
 }

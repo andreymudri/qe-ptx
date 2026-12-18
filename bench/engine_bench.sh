@@ -76,6 +76,12 @@ for n in [1, 2, 4, 8, 16, 32]:
     j.update({"n": n, "tokens": n * 256, "power_w": w, "power_samples": ns,
               "tok_per_j": n * 256 / (w * j["total_s"]) if w else None})
     res["batched"].append(j); print(j, file=sys.stderr)
+# the same B = 32 run without prefix sharing (every sequence prefills its whole prompt), for an apples-to-apples row
+os.environ["QE_NOSHARE"] = "1"
+out, t0, vram = run_qe(["./qe", "--batch", "32", "-n", "256", "--bench", "--json"] + sum([["-p", p] for p in prompts], []))
+del os.environ["QE_NOSHARE"]
+j = json.loads(out.strip().splitlines()[-1]); j["vram_process_mib"] = vram
+res["batched32_noshare"] = j; print(j, file=sys.stderr)
 pw.p.terminate()
 old = json.load(open("results/engine.json")) if os.path.exists("results/engine.json") else {}
 old.update(res)
