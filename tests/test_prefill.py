@@ -44,6 +44,17 @@ for k in (90, 420):   # int8 cache: prefill attention runs attn_prefill_r2w2_kv8
     ok = single == step and len(single) == 24
     fails += not ok
     print(f"{k:3d} words --kv8: prefill == stepwise over 24 tokens: {'ok' if ok else 'FAIL'}")
+# tensor-core attention (the f16 cache's default past ctx 8,176; forced at short ctx with QE_ATTNLONG=1): prefill quads of 4 rows, steps of one row,
+# batched steps (one pass per slot in a quad), and the nested-prefix batch below
+FA = dict(os.environ, QE_FA="1", QE_ATTNLONG="1")
+for k in (90, 420):
+    out, _ = run(["-p", text(k)], FA)
+    single = next(l for l in out.splitlines() if l.startswith("ids:")).split()[1:]
+    bout, _ = run(["--batch", "2", "-p", text(k), "-p", text(k)], dict(FA, QE_STEPWISE="1"))
+    step = next(l for l in bout.splitlines() if l.startswith("ids[0]")).split(":", 1)[1].split()
+    ok = single == step and len(single) == 24
+    fails += not ok
+    print(f"{k:3d} words, attn_fa: prefill == stepwise over 24 tokens: {'ok' if ok else 'FAIL'}")
 ps = ["-p", text(20), "-p", text(45), "-p", text(70), "-p", "zebras " + text(30)]
 def ids(out): return [l for l in out.splitlines() if l.startswith("ids[")]
 shared, _ = run(["--batch", "8"] + ps)
@@ -51,5 +62,10 @@ step, _ = run(["--batch", "8"] + ps, dict(os.environ, QE_STEPWISE="1"))
 ok = ids(shared) == ids(step) and len(ids(step)) == 8
 fails += not ok
 print(f"batch 8, nested prompt prefixes (shared K/V) == stepwise over 24 tokens: {'ok' if ok else 'FAIL'}")
+shared, _ = run(["--batch", "8"] + ps, FA)
+step, _ = run(["--batch", "8"] + ps, dict(FA, QE_STEPWISE="1"))
+ok = ids(shared) == ids(step) and len(ids(step)) == 8
+fails += not ok
+print(f"batch 8, nested prompt prefixes, attn_fa == stepwise over 24 tokens: {'ok' if ok else 'FAIL'}")
 print("prefill test:", "PASS" if not fails else "FAIL")
 sys.exit(fails != 0)

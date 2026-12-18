@@ -295,6 +295,32 @@ int main(int argc, char **argv) {
                 int sl = !memcmp(oa, ob, 4 * nq) && !memcmp(ba, bb, nq + 2 * nd); \
                 printf("%-34s %s\n", label, sl ? "ok" : "FAIL"); if (!sl) fails++; } while (0)
             if (big == 2) R2L("attn_prefill_r2_long == decode_w1");
+            if (big == 2) {   // attn_fa (tensor cores, f16 Q/P): close to the fp32 kernels (oa), and each row's output (f32
+                // and q8) bit-identical when the row runs alone: rows 0-3 are one quad in two slots (two passes), row 4
+                // is alone in the next quad
+                unsigned nch = (CX + 63) / 64;
+                CUdeviceptr part = cu_alloc((size_t)528 * (NR + 4) * c->n_head * nch), o1 = cu_alloc(4 * (size_t)QD);
+                Q8Buf q1 = cu_q8_alloc(QD);
+                cu.fa = 1; cu.asc = part; k_attn(&cu, NR, CX, q5, kc2, vc2, st5, o5, c->n_head, c->n_kv, scale, &qb);
+                CK(cuStreamSynchronize(cu.st)); cu_d2h(ob, o5, 4 * nq); cu_d2h(bb, qb.q, nq); cu_d2h(bb + nq, qb.d, nd); cu_d2h(bb + nq + nd, qb.s, nd);
+                double er = relerr(ob, oa, (int)nq);
+                printf("%-34s rel.err %.2e (tol 1e-02) %s\n", "attn_fa vs fp32, 6000", er, er < 1e-2 ? "ok" : "FAIL");
+                if (!(er < 1e-2)) fails++;
+                int alone = 1;
+                float *o1h = malloc(4 * (size_t)QD); uint8_t *b1 = malloc(QD + 2 * (QD / 32) * 4);
+                for (int r = 0; r < NR; r++) {
+                    k_attn(&cu, 1, CX, q5 + 4 * (size_t)r * QD, kc2, vc2, st5 + 16 * r, o1, c->n_head, c->n_kv, scale, &q1);
+                    CK(cuStreamSynchronize(cu.st)); cu_d2h(o1h, o1, 4 * QD);
+                    cu_d2h(b1, q1.q, QD); cu_d2h(b1 + QD, q1.d, QD / 32 * 4); cu_d2h(b1 + QD + QD / 32 * 4, q1.s, QD / 32 * 4);
+                    alone &= !memcmp(o1h, ob + (size_t)r * QD, 4 * QD) && !memcmp(b1, bb + (size_t)r * QD, QD)
+                          && !memcmp(b1 + QD, bb + nq + (size_t)r * QD / 32 * 4, QD / 32 * 4)
+                          && !memcmp(b1 + QD + QD / 32 * 4, bb + nq + nd + (size_t)r * QD / 32 * 4, QD / 32 * 4);
+                }
+                cu.fa = 0; cu.asc = 0;
+                printf("%-34s %s\n", "attn_fa row alone == in its quad", alone ? "ok" : "FAIL");
+                if (!alone) fails++;
+                free(o1h); free(b1); CK(cuMemFree(part)); CK(cuMemFree(o1));
+            }
             #undef KC
             #undef VC
             free(k2); free(v2); free(qh);

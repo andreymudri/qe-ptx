@@ -42,20 +42,36 @@ for i, p in enumerate(PROMPTS[:2]):
     # past ctx 8,176 the scores go to global memory (the *_long kernels, prefill pairs off), as at ctx 8192
     # (prompt 1: its speculative steps take the two-row kernel from the first step, QE_R2POS=0)
     if i == 1: os.environ["QE_R2POS"] = "0"
+    os.environ["QE_FA"] = "0"   # (the tensor-core kernels of the f16 cache are checked below)
     a = next(l for l in qe(p, 200, False, True, ["--ctx", "8192"]).splitlines() if l.startswith("ids:"))
-    os.environ.pop("QE_R2POS", None)
+    os.environ.pop("QE_R2POS", None); del os.environ["QE_FA"]
     ok = a == b
     fails += not ok
     print(f"prompt {i} ids, scores in global memory: {'ok' if ok else 'FAIL'}")
+# tensor-core attention (the f16 cache's default past ctx 8,176; forced at short ctx by QE_ATTNLONG=1; --kv8 runs the above):
+# speculative steps (2-8 rows in quads) == one row per step, and each sequence of a batch == its single-stream run
+os.environ.update(QE_FA="1", QE_ATTNLONG="1")
+fa1 = []
+for i, p in enumerate(PROMPTS[:2]):
+    a, b = (next(l for l in qe(p, 160, ns, True).splitlines() if l.startswith("ids:")) for ns in (False, True))
+    ok = a == b and len(a) > 100
+    fails += not ok; fa1.append(a.split(":", 1)[1].split())
+    print(f"prompt {i} ids, attn_fa, speculative == plain: {'ok' if ok else 'FAIL'}")
+args = [os.path.join(ROOT, "qe"), "--batch", "2", "-n", "160", "--bench", "--ids"] + sum([["-p", p] for p in PROMPTS[:2]], []) + sys.argv[1:]
+fb = [l.split(":", 1)[1].split() for l in subprocess.run(args, capture_output=True, cwd=ROOT, check=True).stdout.decode("utf-8", "replace").splitlines() if l.startswith("ids[")]
+for k in ("QE_FA", "QE_ATTNLONG"): del os.environ[k]
+ok = fb == fa1 and len(fb) == 2
+fails += not ok
+print(f"--batch 2, attn_fa, == single-stream: {'ok' if ok else 'FAIL'}")
 args = [os.path.join(ROOT, "qe"), "--batch", "2", "-n", "160", "--bench", "--ids"] + sum([["-p", p] for p in PROMPTS[:2]], []) + sys.argv[1:]
 big = lambda x: [l for l in subprocess.run(args + x, capture_output=True, cwd=ROOT, check=True).stdout.decode("utf-8", "replace").splitlines() if l.startswith("ids[")]
 a, b = big(["--ctx", "6000"]), big([])
 ok = a == b and len(a) == 2
 fails += not ok
 print(f"--batch 2 ids at ctx 6000: {'ok' if ok else 'FAIL'}")
-os.environ["QE_ATTNLONG"] = "1"   # forced at ctx 6000 (QE_ATTNLONG=1)
+os.environ.update(QE_ATTNLONG="1", QE_FA="0")   # forced at ctx 6000 (QE_ATTNLONG=1)
 a = big(["--ctx", "6000"])
-del os.environ["QE_ATTNLONG"]
+del os.environ["QE_ATTNLONG"]; del os.environ["QE_FA"]
 ok = a == b
 fails += not ok
 print(f"--batch 2 ids, scores in global memory: {'ok' if ok else 'FAIL'}")
