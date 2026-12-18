@@ -327,6 +327,12 @@ Model assumptions, stated as hypotheses of each theorem:
 4. **Startup.** The first token needs one full pass of weights delivered from host memory. That is
    at most 100 GB/s on any path; the real DDR4 limit is ≤ 51.2 GB/s and PCIe is 16 GB/s. A server that
    keeps weights resident doesn't have a "cold start"; that is a different metric.
+5. **VRAM.** Measured with an allocation tracer (`cuMemAlloc`/`cuMemFree` interposed, single-stream, 256 tokens,
+   2026-12-18): of the 4,600 MiB per-process figure, 4,455 MiB is the weight arena (every tensor but token_embd,
+   which stays in the file), 39 MiB the f16 KV cache for the request's 280 positions, ~15 MiB the logits, hist and
+   staging buffers, and ~91 MiB the driver's own context (stack, printf and heap limits already set to 0). The
+   weights are 97% of it and cannot shrink without changing the model, so VRAM stays within a few percent of any
+   engine that holds the same weights on the GPU.
 
 Quantization or distillation to a smaller model changes the model, so it is out of scope.
 Changing the model would move W and P; the proofs are about this model's weights.
