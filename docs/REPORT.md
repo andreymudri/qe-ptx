@@ -406,6 +406,12 @@ Not kept: a draft head restricted to the first 16k / 32k / 64k token ids, a fift
 It was slower on every bench prompt (best 134.1 / 142.7 / 103.4 tok/s), because the lost drafts cost more than the
 saved head time.
 
+Also not kept: loading the draft on a host thread while the 8B prefills and decodes. This used a thread-local
+transfer stream, its graphs were captured on the loader thread, and rounds used the n-gram drafter until the draft
+was ready. Time to first token went from 0.63 to 0.535 s, matching plain. But the load and the draft's window prefill
+then run inside the decode, on the same GPU, so the whole run took the same time or longer: long2k 3.22 vs 3.19 s,
+bench prompt 0 2.18 vs 2.04 s.
+
 On the long prompts the loss is the exploration rounds plus the draft's prefill. With the draft loaded but never
 used (`QE_DMAX=0`), decode equals base (93.3 / 84.4).
 
