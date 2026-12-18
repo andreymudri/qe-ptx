@@ -171,20 +171,24 @@ def epilogue(L, NT, swap=False, RG=1):
     L += ["\tret;", "}", ""]
 
 
-def q4k_scales(L, H, k_out):
-    """6-bit scale/min pair of sub-blocks 2j, 2j+1 from header words H[1..3] -> %sc0/%m0, %sc1/%m1"""
-    j = k_out
-    for k, is_ in enumerate((2 * j, 2 * j + 1)):
-        if is_ < 4:
-            L += [f"\tbfe.u32 %sc{k}, {H[1]}, {8*is_}, 6;", f"\tbfe.u32 %m{k}, {H[2]}, {8*is_}, 6;"]
-        else:
-            o = 8 * (is_ - 4)
-            L += [f"\tbfe.u32 %by0, {H[3]}, {o}, 8;", f"\tbfe.u32 %by1, {H[1]}, {o+6}, 2;", f"\tbfe.u32 %by2, {H[2]}, {o+6}, 2;",
-                  f"\tand.b32 %sc{k}, %by0, 15;", "\tshl.b32 %by1, %by1, 4;", f"\tor.b32 %sc{k}, %sc{k}, %by1;",
-                  f"\tshr.u32 %m{k}, %by0, 4;", "\tshl.b32 %by2, %by2, 4;", f"\tor.b32 %m{k}, %m{k}, %by2;"]
+def q4k_scales_u8(L, H, j, f):
+    """f[0..3] = float(sc[2j]), float(sc[2j+1]), float(m[2j]), float(m[2j+1]) (exact, the same values as q4k_scales +
+    cvt). The four 6-bit scales (or mins) of sub-blocks 0..3, or 4..7, are assembled as one word of clean bytes, and
+    shr + cvt.rn.f32.u8 compiles to a single byte-selecting I2F.U8: no bit-field extract per scale. The B = 32 loop
+    went 1,201 -> 1,030 SASS instructions per block (spills 16 -> 4 bytes); ffn_up/gate 118 -> 110 us."""
+    if j < 2:
+        L += [f"\tand.b32 %sc0, {H[1]}, 0x3F3F3F3F;", f"\tand.b32 %m0, {H[2]}, 0x3F3F3F3F;"]
+    else:   # sub-block 4+i: low 4 bits from byte i of H[3] (sc) / its high nibble (m), high 2 bits from bits 6-7 of byte i
+        L += [f"\tand.b32 %sc0, {H[3]}, 0x0F0F0F0F;", f"\tshr.u32 %by1, {H[1]}, 2;", "\tand.b32 %by1, %by1, 0x30303030;",
+              "\tor.b32 %sc0, %sc0, %by1;",
+              f"\tshr.u32 %m0, {H[3]}, 4;", "\tand.b32 %m0, %m0, 0x0F0F0F0F;", f"\tshr.u32 %by2, {H[2]}, 2;",
+              "\tand.b32 %by2, %by2, 0x30303030;", "\tor.b32 %m0, %m0, %by2;"]
+    for i, (w, b) in enumerate((("%sc0", 2 * j % 4), ("%sc0", 2 * j % 4 + 1), ("%m0", 2 * j % 4), ("%m0", 2 * j % 4 + 1))):
+        if b: L += [f"\tshr.u32 %by0, {w}, {8*b};", f"\tcvt.rn.f32.u8 {f[i]}, %by0;"]
+        else: L += [f"\tcvt.rn.f32.u8 {f[i]}, {w};"]
 
 
-Q4K_RG = {4: int(os.environ.get("QE_Q4K_RG", "2"))}   # NT -> 8-row groups per warp in gemm_q4k (CTA = 64 * RG rows)
+Q4K_RG = {4:int(os.environ.get("QE_Q4K_RG", "2"))}   # NT -> 8-row groups per warp in gemm_q4k (CTA = 64 * RG rows)
 
 
 def gen_q4k(NT, RG=None):
@@ -238,12 +242,10 @@ def gen_q4k(NT, RG=None):
         for r in range(RG):
             for e in range(2):   # %fr{4k..4k+3} = d*sc0, d*sc1, -dmin*m0, -dmin*m1 of row 8r + 2q + e
                 k = 2 * r + e
-                q4k_scales(L, [f"%Hd{4*k+i}" for i in range(4)], j)
                 f = [f"%fr{4*k+i}" for i in range(4)]
-                L += [f"\tcvt.rn.f32.u32 {f[0]}, %sc0;", f"\tmul.f32 {f[0]}, {f[0]}, %de{k};",
-                      f"\tcvt.rn.f32.u32 {f[1]}, %sc1;", f"\tmul.f32 {f[1]}, {f[1]}, %de{k};",
-                      f"\tcvt.rn.f32.u32 {f[2]}, %m0;", f"\tmul.f32 {f[2]}, {f[2]}, %dm{k};",
-                      f"\tcvt.rn.f32.u32 {f[3]}, %m1;", f"\tmul.f32 {f[3]}, {f[3]}, %dm{k};"]
+                q4k_scales_u8(L, [f"%Hd{4*k+i}" for i in range(4)], j, f)
+                L += [f"\tmul.f32 {f[0]}, {f[0]}, %de{k};", f"\tmul.f32 {f[1]}, {f[1]}, %de{k};",
+                      f"\tmul.f32 {f[2]}, {f[2]}, %dm{k};", f"\tmul.f32 {f[3]}, {f[3]}, %dm{k};"]
         A = lambda r, i: f"%A{4*r+i}"
         for r in range(RG):
             L += [f"\tand.b32 {A(r,0)}, {W(r,4+2*j)}, 0x0F0F0F0F;", f"\tand.b32 {A(r,1)}, {W(r,5+2*j)}, 0x0F0F0F0F;",

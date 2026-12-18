@@ -8,10 +8,10 @@ Date: 2026-12-17. Raw data: `results/*.json`.
 
 1000× over Ollama is **not physically reachable on this GPU for any throughput or energy metric**.
 `proofs/Roofline.lean` proves this from constants measured on this machine (table below). The only
-metric that reaches 1000× is binary size: `qe` is 256,928 B (kernels and an n-gram draft table embedded LZMA-compressed), against
-703,507,162 B for Ollama's binary and libraries (2,738×). The engine beats Ollama single-stream by 1.48× (1.26× at
+metric that reaches 1000× is binary size: `qe` is 252,832 B (kernels and an n-gram draft table embedded LZMA-compressed), against
+703,507,162 B for Ollama's binary and libraries (2,783×). The engine beats Ollama single-stream by 1.49× (1.26× at
 one pass per token, without its exact speculative decoding),
-batched by 2.71× (best vs best; 2.44× without prompt-prefix sharing), starts 8.2× faster (0.53 s spawn → first token), uses less VRAM
+batched by 2.79× (best vs best; 2.51× without prompt-prefix sharing), starts 8.2× faster (0.53 s spawn → first token), uses less VRAM
 (4,598 vs 4,744 MiB) and 4.3× less host memory single-stream (240 MB vs 1.02 GB RSS), reaching 83% of the one-pass-per-token bandwidth ceiling single-stream. Batched output is token-identical
 to single-stream output at every batch size (32 prompts × 64 tokens, B = 2..64).
 
@@ -21,28 +21,28 @@ Ceilings are the Lean theorems in `proofs/Roofline.lean`. "Needed" is 1000 × Ol
 
 | Metric | Ollama | qe | qe / Ollama | Proven ceiling | Ceiling / Ollama | 1000× reachable? | Theorem |
 |---|---|---|---|---|---|---|---|
-| Single-stream tok/s (one pass per token) | 63.93 | **80.35** | 1.26× | 96.26 | 1.51× | **No** (needs 63,930) | `single_ceiling`, `single_not_1000x` |
-| Single-stream tok/s, any schedule (speculative decoding) | 63.93 | **94.93** (prompt lookup + n-gram table, exact) | 1.48× | 9,661 | 151× | **No** | `compute_ceiling`, `single_not_1000x_any_schedule` |
-| Batched aggregate tok/s (best N) | 427.4 (N=16) | **1159.0** (N=32) | 2.71× | 9,661 | 22.6× | **No** (needs 427,400) | `batched_not_1000x` |
-| Single-stream tok/J | 0.321 | **0.404** | 1.26× | 4.315 (one pass per token) | 13.4× | **No** (needs 320.8) | `single_energy_not_1000x` |
-| Single-stream tok/J, any schedule | 0.321 | **0.479** (prompt lookup + n-gram table) | 1.49× | 161 | 502× | **No** | `single_energy_not_1000x_any_schedule` |
-| Batched tok/J (best N) | 2.246 (N=16) | **5.911** (N=32) | 2.63× | 161 | 72× | **No** (needs 2,246) | `batched_energy_not_1000x` |
-| Start → first token (spawn, warm page cache) | 4.358 s | **0.533 s** | 8.2× faster | ≥ 46.6 ms | 94× | **No** (needs 4.4 ms) | `startup_floor`, `startup_not_1000x` |
+| Single-stream tok/s (one pass per token) | 63.93 | **80.30** | 1.26× | 96.26 | 1.51× | **No** (needs 63,930) | `single_ceiling`, `single_not_1000x` |
+| Single-stream tok/s, any schedule (speculative decoding) | 63.93 | **95.18** (prompt lookup + n-gram table, exact) | 1.49× | 9,661 | 151× | **No** | `compute_ceiling`, `single_not_1000x_any_schedule` |
+| Batched aggregate tok/s (best N) | 427.4 (N=16) | **1192.6** (N=32) | 2.79× | 9,661 | 22.6× | **No** (needs 427,400) | `batched_not_1000x` |
+| Single-stream tok/J | 0.321 | **0.406** | 1.26× | 4.315 (one pass per token) | 13.4× | **No** (needs 320.8) | `single_energy_not_1000x` |
+| Single-stream tok/J, any schedule | 0.321 | **0.480** (prompt lookup + n-gram table) | 1.49× | 161 | 502× | **No** | `single_energy_not_1000x_any_schedule` |
+| Batched tok/J (best N) | 2.246 (N=16) | **6.049** (N=32) | 2.69× | 161 | 72× | **No** (needs 2,246) | `batched_energy_not_1000x` |
+| Start → first token (spawn, warm page cache) | 4.358 s | **0.531 s** | 8.2× faster | ≥ 46.6 ms | 94× | **No** (needs 4.4 ms) | `startup_floor`, `startup_not_1000x` |
 | VRAM (per process) | 4,744 MiB (ctx 512/slot) | **4,598 MiB** (ctx sized per request) | 0.97× | 1000× less forces ≤ 3.44 tok/s | n/a | **No** at ≥ 1/10 of Ollama's speed | `vram_1000x_ceiling`, `vram_not_1000x` |
 | Host RSS | 1.02 GB | **240 MB** single-stream (token_embd rows read from the file per position; batched runs keep the 350 MB table pinned: 596–608 MB) | 4.3× smaller | no proof (mostly the CUDA driver context) | n/a | not decided | n/a |
-| Binary + libraries | 703.5 MB | **256.9 KB** | **2,738× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
+| Binary + libraries | 703.5 MB | **252.8 KB** | **2,783× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
 
 Batched sweep (aggregate tok/s and tok/J, same 3 prompts cycled, 256 tokens each; run-to-run spread ~1.5%; N = 1 is
 the single-stream path with speculative decoding, prompt 0 only, prefill included):
 
 | N | Ollama tok/s | qe tok/s | ratio | Ollama tok/J | qe tok/J |
 |---|---|---|---|---|---|
-| 1 | 63.4 | 93.7 | 1.48 | 0.318 | 0.472 |
-| 2 | 108.2 | 166.7 | 1.54 | 0.545 | 0.870 |
-| 4 | 140.3 | 294.4 | 2.10 | 0.707 | 1.500 |
-| 8 | 164.9 | 507.8 | 3.08 | 0.838 | 2.611 |
-| 16 | 427.4 | 793.9 | 1.86 | 2.246 | 4.015 |
-| 32 | 254.9 | 1159.0 | 4.55 | 2.026 | 5.911 |
+| 1 | 63.4 | 94.0 | 1.48 | 0.318 | 0.474 |
+| 2 | 108.2 | 167.9 | 1.55 | 0.545 | 0.860 |
+| 4 | 140.3 | 297.5 | 2.12 | 0.707 | 1.515 |
+| 8 | 164.9 | 514.1 | 3.12 | 0.838 | 2.604 |
+| 16 | 427.4 | 805.4 | 1.88 | 2.246 | 4.059 |
+| 32 | 254.9 | 1192.6 | 4.68 | 2.026 | 6.049 |
 
 Long context (single stream, `--raw` prompt of repeated words, 128 generated tokens; f16 KV): attention reads
 147 KB of K/V per position per token, and the one-CTA-per-head attention kernel was latency-bound, not
@@ -133,7 +133,7 @@ recipes, comparisons, letters, more code) gave +0.6% (93.53 → 94.09, 7 interle
 1.293 → 1.313 tokens per step-cost) and batched B = 4 287.7 → 294.4 tok/s for +20 KB; NMIN 8 or 10, or TH 0.4, to keep
 the size lost most of the gain in simulation. Removing the 15 prompts near the bench's topics (8 on caching, 7 on CSV files)
 changed the simulated bench gain by −0.2% only (1.1321 → 1.1302 on the previous corpus). `tests/test_spec.py` also checks that the table loads and that its drafts are taken and
-accepted on prose (an off-by-one table value, or accepting table drafts unchecked, fails it). Cost: binary 187 → 257 KB.
+accepted on prose (an off-by-one table value, or accepting table drafts unchecked, fails it). Cost: binary 187 → 257 KB (253 KB with the kernels below).
 
 Batched speculative decoding (graph batches ≤ 4, default; `QE_NOSPEC=1` off). Each sequence drafts as above, and one
 step runs every sequence's rows (slot s, positions len-1..len-1+d), at most 4 rows per sequence for B ≤ 2 and 2 for
@@ -328,6 +328,14 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   per block. The results are bit-identical (`test_gemm` memcmp), ffn_up/gate/down_q4k at B = 32 are 2–5% faster,
   and the model is 1165 → 1184 tok/s at B = 32 (+1.6%, 4 interleaved runs), 792 → 796 at B = 16. In the Q6_K GEMM
   the same change made the output head 4% slower (1568 → 1638 µs) and is not used.
+  The 6-bit sub-block scales and mins were unpacked one bit-field extract each (SHF + SGXT, or 9 ops for sub-blocks
+  4..7) before their I2F. Masking them as one word of four clean bytes (`and 0x3F3F3F3F`, or 3–4 ops for sub-blocks
+  4..7) lets ptxas fold the shift into the conversion: `shr` + `cvt.rn.f32.u8` is one byte-selecting `I2F.U8`. Same
+  values, so the same bits (`test_gemm`). The B = 32 loop went 1,201 → 1,030 SASS instructions per block (spills
+  16 → 4 bytes), ffn_up/gate 118 → 110 µs, down 121 → 116 µs; the model 1176.5 → 1205.6 tok/s at B = 32 (+2.5%),
+  790 → 801 at B = 16, 507 → 513 at B = 8 (5 interleaved runs each). The ordered matvecs (2/4-row speculative steps)
+  got the same unpacking: B = 4 down 84.6 → 82.2 µs, single-stream speculative +0.2%. Q6_K's int8 scales already
+  compiled to `I2F.S8` with a byte select.
   The gate/up GEMMs launch 96 CTAs of 128 rows (RG = 2) onto 68 resident slots, so the last wave is part-empty. Smaller CTAs
   don't help: RG = 1 (64 rows, 192 CTAs) is 25–28% slower on every Q4_K shape (ffn_up 116 → 147 µs, attn_q 50 → 59 µs),
   because each activation fragment read from shared memory then feeds one 8-row group instead of two. Bigger CTAs don't fit:

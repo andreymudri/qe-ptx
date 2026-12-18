@@ -23,17 +23,19 @@ OUT = os.environ.get("OUT") or os.path.join(os.path.dirname(os.path.dirname(os.p
 KMAX = 16   # blocks per split-K slice (cu.c split_for keeps kc <= 16)
 
 
-def q4k_scales(L, H, j):
-    """6-bit scale/min of sub-blocks 2j, 2j+1 from header words H[1..3] -> %sc0/%m0, %sc1/%m1 (as gen_mma.q4k_scales)"""
-    for k, is_ in enumerate((2 * j, 2 * j + 1)):
-        if is_ < 4:
-            L += [f"\tbfe.u32 %sc{k}, {H[1]}, {8*is_}, 6;", f"\tbfe.u32 %m{k}, {H[2]}, {8*is_}, 6;"]
-        else:
-            o = 8 * (is_ - 4)
-            L += [f"\tbfe.u32 %by0, {H[3]}, {o}, 8;", f"\tbfe.u32 %by1, {H[1]}, {o+6}, 2;", f"\tbfe.u32 %by2, {H[2]}, {o+6}, 2;",
-                  f"\tand.b32 %sc{k}, %by0, 15;", "\tshl.b32 %by1, %by1, 4;", f"\tor.b32 %sc{k}, %sc{k}, %by1;",
-                  f"\tshr.u32 %m{k}, %by0, 4;", "\tshl.b32 %by2, %by2, 4;", f"\tor.b32 %m{k}, %m{k}, %by2;"]
-
+def q4k_scales_u8(L, H, j, f):
+    """f[0..3] = float(sc[2j]), float(sc[2j+1]), float(m[2j]), float(m[2j+1]), exactly (as gen_mma.q4k_scales_u8): the
+    scales of sub-blocks 0..3 or 4..7 as one word of clean bytes, each converted by one byte-selecting I2F.U8"""
+    if j < 2:
+        L += [f"\tand.b32 %sc0, {H[1]}, 0x3F3F3F3F;", f"\tand.b32 %m0, {H[2]}, 0x3F3F3F3F;"]
+    else:
+        L += [f"\tand.b32 %sc0, {H[3]}, 0x0F0F0F0F;", f"\tshr.u32 %by1, {H[1]}, 2;", "\tand.b32 %by1, %by1, 0x30303030;",
+              "\tor.b32 %sc0, %sc0, %by1;",
+              f"\tshr.u32 %m0, {H[3]}, 4;", "\tand.b32 %m0, %m0, 0x0F0F0F0F;", f"\tshr.u32 %by2, {H[2]}, 2;",
+              "\tand.b32 %by2, %by2, 0x30303030;", "\tor.b32 %m0, %m0, %by2;"]
+    for i, (w, b) in enumerate((("%sc0", 2 * j % 4), ("%sc0", 2 * j % 4 + 1), ("%m0", 2 * j % 4), ("%m0", 2 * j % 4 + 1))):
+        if b: L += [f"\tshr.u32 %by0, {w}, {8*b};", f"\tcvt.rn.f32.u8 {f[i]}, %by0;"]
+        else: L += [f"\tcvt.rn.f32.u8 {f[i]}, {w};"]
 
 MSEG = 3   # segments of the multi-matrix variant
 
@@ -286,9 +288,8 @@ def gen_q4k(T):
     L += ["\tadd.u64 %pw, %pw, 4608;", "\tadd.u32 %t0, %k, 1;", "\tsetp.lt.u32 %p2, %t0, %nk;"] + load(N)
     L += ["\tmov.b32 {%hl, %hh}, %H0;", "\tcvt.f32.f16 %d, %hl;", "\tcvt.f32.f16 %dm, %hh;", "\tneg.f32 %dm, %dm;"]
     for j in range(4):
-        q4k_scales(L, C[:4], j)
-        L += ["\tcvt.rn.f32.u32 %f0, %sc0;", "\tmul.f32 %f0, %f0, %d;", "\tcvt.rn.f32.u32 %f1, %sc1;", "\tmul.f32 %f1, %f1, %d;",
-              "\tcvt.rn.f32.u32 %f2, %m0;", "\tmul.f32 %f2, %f2, %dm;", "\tcvt.rn.f32.u32 %f3, %m1;", "\tmul.f32 %f3, %f3, %dm;"]
+        q4k_scales_u8(L, C[:4], j, ["%f0", "%f1", "%f2", "%f3"])
+        L += ["\tmul.f32 %f0, %f0, %d;", "\tmul.f32 %f1, %f1, %d;", "\tmul.f32 %f2, %f2, %dm;", "\tmul.f32 %f3, %f3, %dm;"]
         for i in range(8):   # low nibbles: sub-block 2j (x 64j..64j+31), high: 2j+1 (x 64j+32..)
             L += [f"\tand.b32 %QL{i}, %Q{8*j+i}, 0x0F0F0F0F;", f"\tshr.u32 %QH{i}, %Q{8*j+i}, 4;", f"\tand.b32 %QH{i}, %QH{i}, 0x0F0F0F0F;"]
         for t in range(T):
