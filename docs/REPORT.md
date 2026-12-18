@@ -190,6 +190,14 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   divergence on prompt 1 is a near-tie: "Here's" beats "Sure!" by 0.015 logits (old build: "Sure!" by 0.012),
   so `tests/test_engine.py --kv8` accepts an earlier divergence only where qe's two best logits are its pick and
   llama.cpp's, less than 0.05 apart, prints the margin, and allows this for at most one of the three prompts.
+- Single stream runs at 82% of its 96.26 tok/s bound, and the gap is fixed cost per launch. Matvec time against bytes in
+  isolation (`test_gemm`) fits a slope of 422–427 GB/s, the DRAM limit, plus an intercept of ~4 µs per launch. In a
+  decode step (`QE_PROFILE`, 12.5 ms) the losses per layer are q/k/v 9.8 µs, o 6.3, gate/up 5.8, down 6.5, plus
+  attention 7.1 and norm 6.1 µs with DRAM idle: 1.5 ms per token. Fewer launches pay (separate q/k/v launches:
+  79.1 → 75.9 tok/s), but the next step does not. A CUDA-graph launch costs 0.92 µs and a software grid barrier
+  1.06–1.15 µs (34–136 CTAs, measured), so a persistent megakernel saves nothing on synchronization. It could
+  only prefetch the next matrix across the barrier, and that is bounded by the inline L2-prefetch test: ≤ 0.6 µs
+  per launch, ≤ 3% per token, for a rewrite of every kernel into one.
 - The tok/J rows of the main table are at stock clocks (200 W cap); see the energy section for locked clocks.
 - Batched GEMMs reach 8–20% of int8 peak. There is no profiler on this machine (ncu/nsys are absent), so the
   remaining limit was found by ablation only.
