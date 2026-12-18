@@ -477,6 +477,11 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   plane, so a first pass over 39% of the bytes could give every logit ± a rigorous bound, and only rows whose bound
   reaches the best row would need the exact pass. On 189 real decode states, the bound (7.5 · Σ|d·sc·x|) has a
   median of 68.7 logits, against a 35.2 top logit and an actual error of 1.35 rms. No row is ever excluded.
+  A low-rank bound fails too (2026-12-18, `build/head_study2.py`): with V_k the top k eigenvectors of WᵀW (W the
+  dequantized head), each logit is (W V_k)(V_kᵀ x) ± ‖row residual‖ · ‖x − V_k V_kᵀ x‖. On 546 real decode states
+  (q8 x and the engine's logits dumped per step; float W·x matches them to 5e-5), ‖x‖ has a median of 140 and stays
+  spread over all directions (‖P⊥x‖ / ‖x‖ = 0.97 at k = 64, 0.875 at k = 1024), so the bound is ~156 logits at k = 1024
+  against a top − 100th gap of 23.8. No row is ever excluded at any k.
 - The tok/J rows of the main table are at stock clocks (200 W cap); see the energy section for locked clocks.
 - Batched GEMMs reach 8–20% of int8 peak. There is no profiler on this machine (ncu/nsys are absent), so the
   remaining limit was found by ablation only.
