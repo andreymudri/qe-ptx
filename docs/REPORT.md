@@ -423,6 +423,19 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   3,202 tokens 3.73 → 3.26 s (−13%), 1,183 tokens 1.02 → 0.96 s (−6%), the same ids; short prompts and B = 32
   unchanged (1220.5 vs 1216.6 tok/s, 5 interleaved runs). The bound measured first (attention launched for half the
   rows, wrong output): 2.86 s. `QE_NOR2=1` turns it off. Binary +8 KB.
+  Other shapes were built from one generator with rows RW, heads W and positions per pass U as parameters. Every
+  shape passed the same byte-for-byte test. Prefill times for 3,202 tokens, best of 2 runs:
+
+  | RW | W | U | regs / spill | prefill |
+  |---|---|---|---|---|
+  | 2 | 2 | 8 | 128 / 24 B | 3.31 s |
+  | 4 | 1 | 8 | 250 / 0 | 3.38 s |
+  | 3 | 1 | 8 | 185 / 0 | 3.60 s |
+  | 4 | 1 | 4 | 167 / 0 | 3.66 s |
+  | 4 | 2 | 4 | 128 / 92 B | 3.76 s |
+
+  Even its 2 × 2 shape ran 3.35 vs 3.25 s for the fixed kernel (3 runs each, the same session). The general row
+  indexing costs registers. The kernel was kept as committed.
 - B = 16 is 2.15× Ollama (Ollama's best point). The int8 tensor-core GEMM runs at B = 8, 16, 32 and 64 (other
   B use the matvec in groups of 4, 2 and 1 tokens). It reaches 8–20% of int8 peak: per 32-weight sub-block every
   output needs a float scale step (exact numerics), and its shared-memory scale loads and register pressure, not
