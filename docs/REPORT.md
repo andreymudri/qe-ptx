@@ -473,6 +473,12 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   Folding it into the o matvec, whose last CTA (an arrival counter over the launch) replays `rmsnorm_q8` bit for bit
   with its 128 threads, gave identical ids and logits but ran 1.1% slower (80.72 → 79.82): that replay is on the
   critical path, where in the q/k/v launch it hides under the weight stream.
+- Self-speculation by early exit (no second model; none smaller is on this machine) was ruled out by measurement
+  (2026-12-18, a temporary hook running the first L layers + final norm + head before each full step at the same
+  position, teacher-forced, `QE_NOSPEC`). Agreement with the full model's greedy token: L = 20 2/18, 30 25/71,
+  34 10/18, 35 58/71 (82%). Layers < L give the same K/V as the full step, so a draft costs only ≈ 0.9 · L/36 + 0.1
+  (the head) of a step, but a 1-token draft verified in a 2-row step (1.057) pays only if the agreement exceeds
+  that cost + 0.057: 0.86 at L = 30, 1.03 at L = 35. The intermediate layers are not trained as exits.
 - An exact pruned output head was ruled out by measurement. Q6_K keeps the 2 high bits of each quant in their own
   plane, so a first pass over 39% of the bytes could give every logit ± a rigorous bound, and only rows whose bound
   reaches the best row would need the exact pass. On 189 real decode states, the bound (7.5 · Σ|d·sc·x|) has a
