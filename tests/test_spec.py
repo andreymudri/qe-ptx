@@ -8,9 +8,9 @@ PROMPTS = ["Write the numbers from 1 to 80 separated by commas, nothing else.",
            "Repeat this sentence five times: the quick brown fox jumps over the lazy dog.",
            "Write a Python function that prints a 5x5 multiplication table, then the same function in C.",
            "Explain what a CPU cache is in two sentences."]
-def qe(prompt, n, nospec, bench):
+def qe(prompt, n, nospec, bench, extra=()):
     env = dict(os.environ, QE_NOSPEC="1") if nospec else {k: v for k, v in os.environ.items() if k != "QE_NOSPEC"}
-    args = [os.path.join(ROOT, "qe"), "-p", prompt, "-n", str(n)] + (["--bench", "--ids"] if bench else []) + sys.argv[1:]
+    args = [os.path.join(ROOT, "qe"), "-p", prompt, "-n", str(n)] + (["--bench", "--ids"] if bench else []) + list(extra) + sys.argv[1:]
     return subprocess.run(args, capture_output=True, text=True, cwd=ROOT, check=True, env=env).stdout
 fails = 0
 for i, p in enumerate(PROMPTS):
@@ -21,14 +21,16 @@ for i, p in enumerate(PROMPTS):
         ok = a == b and len(a) > 100
         fails += not ok
         print(f"prompt {i} {'ids' if bench else 'text'}: {'ok' if ok else 'FAIL'}")
-for i, p in enumerate(PROMPTS[:3]):   # QE_R2POS=0: every 2-8 row step uses the long-context graphs (two rows per CTA)
-    os.environ["QE_R2POS"] = "0"
-    a = next(l for l in qe(p, 200, False, True).splitlines() if l.startswith("ids:"))
+for i, p in enumerate(PROMPTS[:3]):   # the long-context graphs (two rows per CTA) from the first step (QE_R2POS=0), or from
+    # position 100 (switching mid-generation, out of the tree-leaf graphs); --ctx 2048 sizes the kernels' shared memory
+    # past its 8 KB floor (scores of 2,048 positions per row), as at the long contexts these graphs are meant for
+    os.environ["QE_R2POS"] = "100" if i == 1 else "0"
+    a = next(l for l in qe(p, 200, False, True, ["--ctx", "2048"]).splitlines() if l.startswith("ids:"))
     del os.environ["QE_R2POS"]
     b = next(l for l in qe(p, 200, True, True).splitlines() if l.startswith("ids:"))
     ok = a == b and len(a) > 100
     fails += not ok
-    print(f"prompt {i} ids, long-context steps: {'ok' if ok else 'FAIL'}")
+    print(f"prompt {i} ids, long-context steps{' from position 100' if i == 1 else ''}, ctx 2048: {'ok' if ok else 'FAIL'}")
 for n in (1, 2):   # no speculative step at n = 1; one at n = 2
     a, b = (next(l for l in qe(PROMPTS[0], n, ns, True).splitlines() if l.startswith("ids:")) for ns in (False, True))
     ok = a == b and len(a.split()) == n + 1
@@ -46,25 +48,28 @@ for B in (2, 3, 4, 6, 8):
         ok = a == b and len(a) == B and all(len(l.split()) == 161 for l in a)
         fails += not ok
         print(f"--batch {B}{' rows ' + rows if rows else ''} ids: {'ok' if ok else 'FAIL'}")
-    a = run(dict(env, QE_NOSPEC="1", QE_W2POS="0"))   # plain batched steps in the two-heads-per-CTA graphs
-    ok = a == b and len(a) == B
-    fails += not ok
-    print(f"--batch {B} plain long-context steps ids: {'ok' if ok else 'FAIL'}")
+    if "--kv8" not in sys.argv[1:]:   # (an int8 cache has no two-heads graphs: W2_POS does not apply)
+        a = run(dict(env, QE_NOSPEC="1", QE_W2POS="0"))   # plain batched steps in the two-heads-per-CTA graphs
+        ok = a == b and len(a) == B
+        fails += not ok
+        print(f"--batch {B} plain long-context steps ids: {'ok' if ok else 'FAIL'}")
     if B in (2, 3, 4):   # QE_R2POS=0: every step uses the long-context graphs (row pairs of one sequence share K/V
         # loads; a pair straddling two sequences runs two passes)
+        args += ["--ctx", "2048"]   # shared memory past its floor, as above
         a = run(dict(env, QE_R2POS="0"))
         ok = a == b and len(a) == B and all(len(l.split()) == 161 for l in a)
         fails += not ok
         print(f"--batch {B} long-context steps ids: {'ok' if ok else 'FAIL'}")
-# B = 16 (int8 GEMM rows, no speculation): the two-heads-per-CTA graphs from the first step (QE_W2POS=0) and the
-# step graphs give the same ids
-BP16 = [p + f" ({k})" for k in range(2) for p in BP]
-args = [os.path.join(ROOT, "qe"), "--batch", "16", "-n", "96", "--bench", "--ids"] + sum([["-p", p] for p in BP16], []) + sys.argv[1:]
-run = lambda env: [l for l in subprocess.run(args, capture_output=True, cwd=ROOT, check=True, env=env).stdout.decode("utf-8", "replace").splitlines() if l.startswith("ids[")]
-a, b = run(dict(os.environ, QE_W2POS="0")), run(dict(os.environ))
-ok = a == b and len(a) == 16 and all(len(l.split()) == 97 for l in a)
-fails += not ok
-print(f"--batch 16 plain long-context steps ids: {'ok' if ok else 'FAIL'}")
+# B = 16 (int8 GEMM rows, no speculation): the two-heads-per-CTA graphs from position 60 (switching mid-generation),
+# with ctx 1024 (its shared memory grows with ctx), give the step graphs' ids (f16 cache only: W2_POS does not apply to an int8 cache)
+if "--kv8" not in sys.argv[1:]:
+    BP16 = [p + f" ({k})" for k in range(2) for p in BP]
+    args = [os.path.join(ROOT, "qe"), "--batch", "16", "-n", "96", "--bench", "--ids"] + sum([["-p", p] for p in BP16], []) + sys.argv[1:]
+    run = lambda env, x=(): [l for l in subprocess.run(args + list(x), capture_output=True, cwd=ROOT, check=True, env=env).stdout.decode("utf-8", "replace").splitlines() if l.startswith("ids[")]
+    a, b = run(dict(os.environ, QE_W2POS="60"), ["--ctx", "1024"]), run(dict(os.environ))   # (16 x 2048 positions of KV do not fit)
+    ok = a == b and len(a) == 16 and all(len(l.split()) == 97 for l in a)
+    fails += not ok
+    print(f"--batch 16 plain long-context steps from position 60, ctx 1024, ids: {'ok' if ok else 'FAIL'}")
 # the embedded n-gram table loads and its drafts are taken and accepted on ordinary prose (not only on repeats); its
 # fallback section loads and drafts when nothing else does
 o = subprocess.run([os.path.join(ROOT, "qe"), "-p", PROMPTS[3], "-n", "200", "--bench"] + sys.argv[1:], capture_output=True,
