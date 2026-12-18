@@ -14,8 +14,11 @@ build/%.cubin: src/%.ptx
 build/kernels.lz: build/kernels.cubin build/kernels_mma.cubin build/kernels_mv.cubin tools/pack_cubin.py
 	python3 -I tools/pack_cubin.py $@ build/kernels.cubin build/kernels_mma.cubin build/kernels_mv.cubin
 
+# host code is size-optimized: it only parses, tokenizes and enqueues (startup and tok/s within noise of -O2, 20 KB smaller)
+QEFLAGS ?= -Os -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables
+QELDFLAGS ?= -Wl,--gc-sections -Wl,-z,noseparate-code -Wl,--build-id=none
 qe: $(SRC) src/*.h build/kernels.lz
-	$(CC) $(CFLAGS) -I$(CUDA)/include $(SRC) -o $@ -lcuda -lm -lpthread
+	$(CC) $(CFLAGS) $(QEFLAGS) -I$(CUDA)/include $(SRC) -o $@ $(QELDFLAGS) -lcuda -lm -lpthread
 	strip $@
 
 build/test_tokenizer: tests/test_tokenizer.c src/gguf.c src/tokenizer.c
