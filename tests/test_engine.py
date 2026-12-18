@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """T6 acceptance: ./qe greedy output equals llama.cpp's greedy ids on the first 32 tokens of the 3 prompts
 (and reports how far beyond 32 they keep agreeing, up to 64). Extra arguments go to qe (e.g. --kv8).
-With --kv8 (lossy int8 KV cache, attention rel. error ~1e-2) an earlier divergence passes only at a near-tie: qe's
+With --kv8 or --kv4 (lossy KV caches: int8; int8 K and 4-bit V; attention rel. error ~1e-2) an earlier divergence passes only at a near-tie: qe's
 two best logits at that token are its pick and llama.cpp's, less than TIE apart; the margin is printed either way.
 At most one prompt may pass that way (a tie ends the comparison for that prompt, so it is not checked further)."""
 import json, os, subprocess, sys
@@ -16,7 +16,7 @@ for i, r in enumerate(refs):
     ids = [int(x) for x in next(l for l in qe(r["prompt"], 64).splitlines() if l.startswith("ids:")).split()[1:]]
     agree = next((k for k, (a, b) in enumerate(zip(ids, r["greedy_ids"])) if a != b), min(len(ids), len(r["greedy_ids"])))
     ok, note = agree >= 32, ""
-    if not ok and "--kv8" in sys.argv[1:]:
+    if not ok and ("--kv8" in sys.argv[1:] or "--kv4" in sys.argv[1:]):
         top = next(l for l in qe(r["prompt"], agree + 1, dict(os.environ, QE_TOP2="1")).splitlines() if l.startswith("top2:")).split()[1:]
         i1, l1, i2, l2 = int(top[0]), float(top[1]), int(top[2]), float(top[3])
         ok = i1 == ids[agree] and i2 == r["greedy_ids"][agree] and l1 - l2 < TIE

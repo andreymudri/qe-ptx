@@ -59,6 +59,7 @@ test: qe build/test_tokenizer build/test_kernels build/test_gemm ptxcheck
 	QE_FA=0 python3 -I tests/test_fused.py
 	python3 -I tests/test_engine.py
 	python3 -I tests/test_engine.py --kv8
+	python3 -I tests/test_engine.py --kv4
 	QE_FA=0 python3 -I tests/test_engine.py
 	python3 -I tests/test_prefill.py
 	QE_FA=0 python3 -I tests/test_prefill.py
@@ -67,6 +68,7 @@ test: qe build/test_tokenizer build/test_kernels build/test_gemm ptxcheck
 	QE_FA=0 python3 -I tests/test_spec.py
 	python3 -I tests/test_spec.py --kv8
 	QE_FA=0 python3 -I tests/test_spec.py --kv8
+	python3 -I tests/test_spec.py --kv4
 	python3 -I tests/test_resident.py
 	QE_DRAFT_MODEL=$(DRAFT) python3 -I tests/test_draft.py
 

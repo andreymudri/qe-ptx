@@ -1,5 +1,5 @@
 // qe: qwen3 inference with hand-written PTX kernels.
-//   qe [-m model.gguf] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8] [--exact]
+//   qe [-m model.gguf] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8 | --kv4] [--exact]
 //      [--eco[=MHz]] [--serve | --attach]
 // Batched decode is token-identical to single-stream: every matmul sums in the same fp32 order at every B
 // (--exact is accepted and ignored, for scripts written when it was not).
@@ -84,13 +84,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--ids")) ids = 1;
         else if (!strcmp(argv[i], "--json")) json = 1;
         else if (!strcmp(argv[i], "--kv8")) kv8 = 1;
+        else if (!strcmp(argv[i], "--kv4")) kv8 = 2;
         else if (!strcmp(argv[i], "--exact")) exact = 1;
         else if (!strcmp(argv[i], "--eco")) eco = 1200;
         else if (!strcmp(argv[i], "--serve")) serve = 1;
         else if (!strcmp(argv[i], "--attach")) qe_resident = 2;
         else if (!strncmp(argv[i], "--eco=", 6) && atoi(argv[i] + 6) >= 300) eco = atoi(argv[i] + 6);
         else {
-            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8] [--exact] [--eco[=MHz]] [--serve | --attach] [--draft model]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8 | --kv4] [--exact] [--eco[=MHz]] [--serve | --attach] [--draft model]\n", argv[0]);
             return 2;
         }
     }

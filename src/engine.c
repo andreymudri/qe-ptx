@@ -796,6 +796,7 @@ int engine_ctx(Engine *e, int ctx) {
     // kernels past 8,176 (9,342-token prompt: prefill 31.3 -> 24.8 s, decode 45.4 -> 54.5 tok/s; at 6,565 tokens the
     // shared ones win, 11.7 vs 13.5 s).
     const int fa = !(getenv("QE_FA") && !atoi(getenv("QE_FA"))) && c->n_head == 4 * c->n_kv;   // attn_fa: 4 query heads per kv head
+    if (e->cu.kv8 == 2 && !fa) { fprintf(stderr, "--kv4 needs the tensor-core attention (QE_FA=0, or a model without 4 query heads per kv head)\n"); return -1; }
     const int lng = fa || ctx > QE_CTX_SHARED || getenv("QE_ATTNLONG");
     const size_t arows = (bmax < PF_ROWS ? PF_ROWS : bmax) + 1;   // + 1: attn_prefill_r2_long's slices are row pairs
     if (e->ctx) {   // grow: free the old buffers and every captured graph (they hold the old pointers)
@@ -812,7 +813,8 @@ int engine_ctx(Engine *e, int ctx) {
         e->kc = calloc(c->n_layer, sizeof(CUdeviceptr)); e->vc = calloc(c->n_layer, sizeof(CUdeviceptr));
     }
     {   // the KV cache must fit in what is free (after freeing the old one): say how far it can go
-        size_t fr, tot, row = e->cu.kv8 ? (size_t)(KVD + KVD / 16) : (size_t)2 * KVD, per = 2 * (size_t)c->n_layer * row * bmax;
+        // K + V bytes per position and layer: f16; int8 + an f16 scale per 32 (--kv8); int8 K, 4-bit V (--kv4)
+        size_t fr, tot, row = e->cu.kv8 == 2 ? (size_t)(KVD + KVD / 16) + (KVD / 2 + KVD / 16) : e->cu.kv8 ? (size_t)2 * (KVD + KVD / 16) : (size_t)4 * KVD, per = (size_t)c->n_layer * row * bmax;
         if (lng) per += 4 * arows * c->n_head;   // + the attention scores of every activation row
         // (attn_fa: a 528-byte partial per 256 positions, ~2.1 B per position)
         per += (size_t)4 * HD + 8 * (size_t)spec_rmax(bmax);   // rope, prompt/hist (token_embd staging: in the reserve)
@@ -825,8 +827,8 @@ int engine_ctx(Engine *e, int ctx) {
             size_t fixed = rsv;
             long fit = have > fixed ? (long)((have - fixed) / per) : 0;
             fprintf(stderr, "ctx %d x %d sequence%s: the %s KV cache needs %zu MiB, %zu MiB of VRAM free: ctx <= %ld fits%s\n",
-                    ctx, bmax, bmax > 1 ? "s" : "", e->cu.kv8 ? "int8" : "f16", need >> 20, have >> 20, fit,
-                    e->cu.kv8 ? "" : " (--kv8 halves the cache)");
+                    ctx, bmax, bmax > 1 ? "s" : "", e->cu.kv8 == 2 ? "int8 K / 4-bit V" : e->cu.kv8 ? "int8" : "f16", need >> 20, have >> 20, fit,
+                    e->cu.kv8 == 2 ? "" : e->cu.kv8 ? " (--kv4: 4-bit V, 24% less)" : " (--kv8 halves the cache, --kv4 to 41%)");
             engine_upload_join(e);
             return -1;
         }
@@ -838,10 +840,12 @@ int engine_ctx(Engine *e, int ctx) {
     {   // no zeroing: attention reads only written slots. One allocation: 72 per-layer ones each rounded up to 2 MiB
         // wasted up to 144 MiB (--kv8 ctx 32,500 -> 32,900 took 152 MiB more VRAM, not 30), the check reserved that
         // int8 + f16 per 32, or f16 with one more row: the scratch K/V of a tree-speculation leaf (row bmax * ctx)
+        // (--kv4: V in 4 bits + an f16 scale per 32)
         size_t kvb = e->cu.kv8 ? (size_t)bmax * ctx * (KVD + KVD / 16) : (size_t)2 * (bmax * ctx + 1) * KVD;
-        kvb = (kvb + 255) & ~(size_t)255;
-        CK(cuMemAlloc(&e->kvmem, 2 * kvb * c->n_layer));
-        for (int l = 0; l < c->n_layer; l++) e->kc[l] = e->kvmem + 2 * l * kvb, e->vc[l] = e->kvmem + (2 * l + 1) * kvb;
+        size_t vb = e->cu.kv8 == 2 ? (size_t)bmax * ctx * (KVD / 2 + KVD / 16) : kvb;
+        kvb = (kvb + 255) & ~(size_t)255; vb = (vb + 255) & ~(size_t)255;
+        CK(cuMemAlloc(&e->kvmem, (kvb + vb) * c->n_layer));
+        for (int l = 0; l < c->n_layer; l++) e->kc[l] = e->kvmem + l * (kvb + vb), e->vc[l] = e->kc[l] + kvb;
     }
     // exact RoPE table, double precision on the host
     float *rope = malloc(sizeof(float) * 2 * ctx * (HD / 2));
@@ -1279,7 +1283,8 @@ void engine_generate_batch(Engine *e, int B, const int *const *prompts, const in
     CK(cuEventRecord(ev0, e->cu.st));
     if (!stepwise) {
         const Qwen3Cfg *c = &e->w.c; const int KVD = c->n_kv * c->head_dim;
-        size_t rowb = e->cu.kv8 ? KVD + KVD / 16 : 2 * (size_t)KVD;   // one position of one layer's K (or V)
+        size_t rowb = e->cu.kv8 ? KVD + KVD / 16 : 2 * (size_t)KVD;   // one position of one layer's K
+        size_t rowv = e->cu.kv8 == 2 ? KVD / 2 + KVD / 16 : rowb;   // and V
         for (int v = 0; v < nlev; v++) {
             int n = 0;
             for (int s = 0; s < Bg; s++) {
@@ -1287,9 +1292,10 @@ void engine_generate_batch(Engine *e, int B, const int *const *prompts, const in
                 sp[n] = pp[s]; sn[n] = pn[s]; ss[n] = s; sj[n++] = j0[s];
                 if (src[s] < 0) continue;
                 size_t d = (size_t)s * e->ctx * rowb, o = (size_t)src[s] * e->ctx * rowb, nb = (size_t)j0[s] * rowb;
+                size_t dv = (size_t)s * e->ctx * rowv, ov = (size_t)src[s] * e->ctx * rowv, nv = (size_t)j0[s] * rowv;
                 for (int l = 0; l < c->n_layer; l++) {
                     CK(cuMemcpyDtoDAsync(e->kc[l] + d, e->kc[l] + o, nb, e->cu.st));
-                    CK(cuMemcpyDtoDAsync(e->vc[l] + d, e->vc[l] + o, nb, e->cu.st));
+                    CK(cuMemcpyDtoDAsync(e->vc[l] + dv, e->vc[l] + ov, nv, e->cu.st));
                 }
             }
             prefill(e, n, sp, sn, sj, ss);

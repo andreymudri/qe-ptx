@@ -431,6 +431,52 @@ Cost of the draft:
 The acceptance check in `tests/test_draft.py` needs at least 20% of drafts accepted when drafting every round. With
 the gate/up race put back, the output stays exact but acceptance falls to 9.9%, and the check fails.
 
+## Full trained context: `--kv4` (int8 K, 4-bit V, 2026-12-18)
+
+The f16 cache holds ~18,600 positions next to the 8B's weights on this card, and `--kv8` holds ~34,000. The model's
+trained context is 40,960. `--kv4` keeps K as `--kv8` stores it (int8 plus an f16 scale per 32 dims) and stores V in
+4 bits (a nibble q + 8, q = rint(v / s) clamped to ±7, s = f16(amax / 7) per 32 dims). That is 1,664 bytes per
+position and layer, against 2,176 for `--kv8` (−24%) and 4,096 for f16 (−59%). `qe --kv4 --ctx 40960` loads with
+7,328 MiB of VRAM in use (396 MiB of it the desktop's).
+
+Why K stays 8-bit: next-token KL divergence against the f16 cache, at 24 cut points of a 6,565-token text (raw
+prompt, logits of the last position):
+
+| Cache | KL mean | KL max | Top-1 = f16 |
+|---|---|---|---|
+| `--kv8` | 0.0016 | 0.0049 | 23/24 |
+| `--kv4` (int8 K, 4-bit V) | 0.0062 | 0.0147 | 23/24 |
+| 4-bit K and V (first version) | 0.120 | 0.759 | 21/24 |
+| 4-bit K only (V f16) | 0.114 | 1.123 | 20/24 |
+| 4-bit V only (K f16) | 0.0083 | 0.047 | 24/24 |
+| 4-bit K after a 128-dim Hadamard rotation of q and k | 0.025 | 0.104 | 23/24 |
+| same, 16-dim scale blocks | 0.027 | 0.090 | 23/24 |
+
+The 4-bit-K rows were measured with a fake-quantizing writer (f16 cache holding q · s). Its 4-bit K + V numbers
+matched the real 4-bit kernels' greedy divergences exactly. Qwen3's K has outlier channels. A rotation (exact for
+q·k) spreads them out, but 15 levels per 32 dims still cost 15× `--kv8`'s divergence. The 4-bit K version failed
+the llama.cpp greedy check (`tests/test_engine.py`: first divergence at tokens 8, 0 and 25). `--kv4` passes it with
+the same 47 / 37 / 64 as `--kv8`.
+
+Kernels: `qk_norm_rope_kv4` (tools/gen_kv4.py, from `qk_norm_rope_kv8`: the K stores unchanged, V packed with a
+lane shuffle, each cache with its own row size) and `attn_fa_kv4` / `attn_fa_w_kv4` (tools/gen_fa.py: `--kv8`'s
+K path, and V unpacked with `prmt` + `lop3` to f16 1024 + nibble, then `sub` 1032 and `mul.rn` by the scale). Both
+attention kernels equal `attn_fa` bit for bit when it runs on an f16 cache holding the dequantized values
+(test_kernels, 6,000 positions, two slots). The fp32 kernels (`QE_FA=0`) have no 4-bit V path, so `--kv4` refuses
+that mode.
+
+| Prompt | `--kv8` | `--kv4` |
+|---|---|---|
+| 2,411 tokens: prefill, decode | 1.681 s, 95.5 tok/s | 1.673 s, 94.7 tok/s |
+| 6,565 tokens | 4.790 s, 86.4 tok/s | 4.789 s, 86.6 tok/s |
+| 15,346 tokens | 13.215 s, 73.9 tok/s | 13.219 s, 71.3 tok/s |
+| 128-token story, no speculation | 80.2 tok/s | 80.2 tok/s |
+| 30,288 tokens, `--ctx 40960` | does not fit | 33.1 s, 50.5 tok/s, secret word right |
+| 40,517 tokens, `--ctx 40960` | does not fit | 50.7 s (799 tok/s), 65.1 tok/s; secret word ~38k tokens back and line 3,700's number both right |
+
+Decode differences come from different generated tokens (speculation acceptance). The 15k run stopped at EOS after
+47 tokens.
+
 ## Energy: clocks and power limits (`bench/power_sweep.sh`, `results/power.json`)
 
 At stock settings the card runs at its 200 W cap even for single-stream decode. Locking the SM clock
@@ -707,7 +753,7 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   scores in global memory (one ctx-float slice per row and head, 4 B per position against 512 B of K/V, L1/L2
   resident), bit-identical to the shared-memory kernels (test_kernels; test_spec forces them with `QE_ATTNLONG=1`),
   so ctx goes to the model's trained 40,960 (`QE_CTX_MAX`) as far as VRAM allows: f16 to ~19,000 positions,
-  `--kv8` to ~32,500 (with 396 MiB of VRAM held by the desktop). A 32,060-token prompt with `--kv8` prefills in 338 s (95 tok/s; every row reads all of K/V)
+  `--kv8` to ~32,500 (with 396 MiB of VRAM held by the desktop), `--kv4` to all 40,960 (section above). A 32,060-token prompt with `--kv8` prefills in 338 s (95 tok/s; every row reads all of K/V)
   and decodes at 19.3 tok/s, answer correct. `attn_prefill_r2_long` / `_kv8` (tools/gen_attnr.py, LONG) are the
   two-rows-per-CTA kernels with the same global scores (`red | part` in 8,320 B of shared memory), bit-identical
   too: on a 15,346-token prompt prefill 78.3 → 64.1 s and decode (speculative steps) 26.5 → 34.3 tok/s. They beat

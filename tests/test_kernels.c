@@ -212,6 +212,38 @@ int main(int argc, char **argv) {
         cu_d2h(ag, att, 4 * QD);
         check("attn_decode_kv8 (6 positions)", ag, ar, QD, 2e-2);
         cu.kv8 = 0;
+        // --kv4: K as --kv8, V in 4 bits: rows of KVD/2 nibble bytes + KVD/16 f16 scales. Block g (32 dims) has bytes
+        // 16g..16g+15 (dim 32g+2i low nibble, 32g+2i+1 high, nibble = q + 8) and its scale at KVD/2 + 2g. Written to
+        // cache slot 1 (each cache has its own row size): K row == qk_norm_rope_kv8's, V q*scale within half a step
+        {
+            const size_t RB4 = KVD / 2 + KVD / 16;
+            CUdeviceptr kc4 = cu_alloc(RB * 2 * CTX), vc4 = cu_alloc(RB4 * 2 * CTX);
+            uint8_t *r4 = malloc(RB4), *k8a = malloc(RB), *k8b = malloc(RB);
+            int st1[4] = {1234, 5, 1, 0}; cu_h2d(state, st1, 16);
+            cu.kv8 = 2;
+            k_qk_norm_rope(&cu, 1, CTX, qd2, kd, vd, qn, kn, roped, state, kc4, vc4, c->eps, c->n_head, c->n_kv);
+            CK(cuStreamSynchronize(cu.st));
+            cu.kv8 = 0; cu_h2d(state, st, 16);
+            cu_d2h(k8a, kc8 + (CUdeviceptr)(5 * RB), RB); cu_d2h(k8b, kc4 + (CUdeviceptr)((CTX + 5) * RB), RB);
+            int kok = !memcmp(k8a, k8b, RB);
+            printf("%-34s %s\n", "qk_norm_rope_kv4 k == kv8, slot 1", kok ? "ok" : "FAIL");
+            if (!kok) fails++;
+            double worst = 0; int badnib = 0;
+            cu_d2h(r4, vc4 + (CUdeviceptr)((CTX + 5) * RB4), RB4);
+            for (int g = 0; g < KVD / 32; g++) {
+                uint16_t dh; memcpy(&dh, r4 + KVD / 2 + 2 * g, 2); float d = fp16_to_f32(dh), amax = 0;
+                for (int i = 0; i < 32; i++) amax = fmaxf(amax, fabsf(v[g * 32 + i]));
+                for (int i = 0; i < 32; i++) {
+                    int nib = (r4[16 * g + i / 2] >> (4 * (i & 1))) & 15; badnib |= nib == 0;
+                    double err = fabs((nib - 8) * d - v[g * 32 + i]) / (0.5 * d + 1e-3 * amax + 1e-30);
+                    if (err > worst) worst = err;
+                }
+            }
+            int ok = worst <= 1.0 && !badnib;
+            printf("%-34s worst error %.3f of a half step %s\n", "qk_norm_rope_kv4 v -> 4-bit, slot 1", worst, ok ? "ok" : "FAIL");
+            if (!ok) fails++;
+            free(r4); free(k8a); free(k8b); CK(cuMemFree(kc4)); CK(cuMemFree(vc4));
+        }
         free(row); free(qraw);
     }
 
@@ -440,6 +472,59 @@ int main(int argc, char **argv) {
                 #undef VC
                 cu.kv8 = 0;
                 free(k8); free(v8);
+            }
+            if (big == 2) {   // attn_fa_kv4 (int8 K, 4-bit V, dequantised to f16 in the kernel) == attn_fa on an f16 cache
+                // holding the same dequantised values, bit for bit (same f16 MMA inputs); attn_fa_w_kv4 == attn_fa_kv4;
+                // row alone == quad
+                size_t rk = KVD + KVD / 16, rb = KVD / 2 + KVD / 16, cbk = rk * 2 * CX, cb = rb * 2 * CX, ch = (size_t)2 * 2 * CX * KVD;
+                uint8_t *k4b = malloc(cbk), *v4b = malloc(cb); uint16_t *kh4 = malloc(ch), *vh4 = malloc(ch);
+                for (size_t r = 0; r < 2 * (size_t)CX; r++) for (int g = 0; g < KVD / 32; g++) {
+                    uint16_t sh = f32_to_fp16(0.01f + 0.02f * fabsf(rnd())); float sc = fp16_to_f32(sh);
+                    memcpy(k4b + r * rk + KVD + 2 * g, &sh, 2);
+                    for (int i = 0; i < 32; i++) {
+                        int qv = (int)(rnd() * 127); k4b[r * rk + 32 * g + i] = (uint8_t)(int8_t)qv;
+                        _Float16 t = (_Float16)(qv * sc); memcpy(&kh4[r * KVD + 32 * g + i], &t, 2);   // RNE, as mul.rn.f16x2
+                    }
+                }
+                for (size_t r = 0; r < 2 * (size_t)CX; r++) for (int g = 0; g < KVD / 32; g++) {
+                    uint16_t sh = f32_to_fp16(0.1f + 0.4f * fabsf(rnd())); float sc = fp16_to_f32(sh);
+                    memcpy(v4b + r * rb + KVD / 2 + 2 * g, &sh, 2);
+                    for (int i = 0; i < 16; i++) {
+                        int lo = 1 + (int)((rnd() + 1) * 7) % 15, hi = 1 + (int)((rnd() + 1) * 7 + 3) % 15;
+                        v4b[r * rb + 16 * g + i] = (uint8_t)(lo | hi << 4);
+                        { _Float16 t = (_Float16)((lo - 8) * sc); memcpy(&vh4[r * KVD + 32 * g + 2 * i], &t, 2); }
+                        { _Float16 t = (_Float16)((hi - 8) * sc); memcpy(&vh4[r * KVD + 32 * g + 2 * i + 1], &t, 2); }
+                    }
+                }
+                CUdeviceptr kc4 = cu_alloc(cbk), vc4 = cu_alloc(cb), kf = cu_alloc(ch), vf = cu_alloc(ch);
+                cu_h2d(kc4, k4b, cbk); cu_h2d(vc4, v4b, cb); cu_h2d(kf, kh4, ch); cu_h2d(vf, vh4, ch);
+                unsigned nch4 = (CX + 63) / 64;
+                CUdeviceptr part4 = cu_alloc((size_t)528 * (NR + 4) * c->n_head * nch4);
+                k_attn(&cu, NR, CX, q5, kf, vf, st5, o5, c->n_head, c->n_kv, scale, &qa);   // fp32 reference (f16 cache)
+                CK(cuStreamSynchronize(cu.st)); cu_d2h(oa, o5, 4 * nq);
+                cu.fa = 1; cu.asc = part4;
+                k_attn(&cu, NR, CX, q5, kf, vf, st5, o5, c->n_head, c->n_kv, scale, &qa);   // attn_fa, f16 cache
+                float *of4 = malloc(4 * nq); CK(cuStreamSynchronize(cu.st)); cu_d2h(of4, o5, 4 * nq);
+                cu.kv8 = 2; k_attn(&cu, NR, CX, q5, kc4, vc4, st5, o5, c->n_head, c->n_kv, scale, &qb);
+                CK(cuStreamSynchronize(cu.st)); cu_d2h(ob, o5, 4 * nq);
+                double e4 = 0; for (int r = 0; r < NR; r++) e4 = fmax(e4, relerr(ob + (size_t)r * QD, oa + (size_t)r * QD, QD));
+                printf("%-34s rel.err %.2e (tol 1e-02) %s\n", "attn_fa_kv4 vs fp32, worst row", e4, e4 < 1e-2 ? "ok" : "FAIL");
+                if (!(e4 < 1e-2)) fails++;
+                int same4 = !memcmp(ob, of4, 4 * nq); { double md = 0; size_t nd4 = 0; for (size_t i = 0; i < nq; i++) if (ob[i] != of4[i]) { nd4++; md = fmax(md, fabs(ob[i] - of4[i])); } if (!same4) printf("  differ %zu of %zu, max %.3e, rel %.2e\n", nd4, nq, md, relerr(ob, of4, nq)); } free(of4);
+                printf("%-34s %s\n", "attn_fa_kv4 == attn_fa on f16 deq", same4 ? "ok" : "FAIL");
+                if (!same4) fails++;
+                FAWCHK("attn_fa_w_kv4 == attn_fa_kv4", kc4, vc4, st5, NR);
+                int al4 = 1; float *o4h = malloc(4 * (size_t)QD);
+                for (int r = 0; r < NR; r++) {
+                    k_attn(&cu, 1, CX, q5 + 4 * (size_t)r * QD, kc4, vc4, st5 + 16 * r, o5, c->n_head, c->n_kv, scale, &qa);
+                    CK(cuStreamSynchronize(cu.st)); cu_d2h(o4h, o5, 4 * QD);
+                    al4 &= !memcmp(o4h, ob + (size_t)r * QD, 4 * QD);
+                }
+                cu.fa = 0; cu.asc = 0; cu.kv8 = 0;
+                printf("%-34s %s\n", "attn_fa_kv4 row alone == quad", al4 ? "ok" : "FAIL");
+                if (!al4) fails++;
+                free(o4h); free(k4b); free(v4b); free(kh4); free(vh4);
+                CK(cuMemFree(kc4)); CK(cuMemFree(vc4)); CK(cuMemFree(kf)); CK(cuMemFree(vf)); CK(cuMemFree(part4));
             }
             free(oa); free(ob); free(ba); free(bb);
             if (asc) CK(cuMemFree(asc));

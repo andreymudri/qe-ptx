@@ -57,7 +57,7 @@ void cu_modules(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv
     F(embed_q4k); F(embed_q6k); F(rmsnorm_q8); F(q8_act); F(qk_norm_rope); F(attn_decode); F(argmax_step); F(qk_norm_rope_kv8); F(attn_decode_kv8); F(attn_rope); F(attn_decode_w2); F(attn_prefill_r2w2); F(attn_prefill_r2w2_kv8);
     F(attn_decode_w1); F(attn_decode_kv8_w1); F(attn_decode_leaf_w1); F(attn_prefill_r2); F(attn_prefill_r2_kv8);
     F(attn_decode_long); F(attn_decode_kv8_long); F(attn_decode_leaf_long); F(attn_prefill_r2_long); F(attn_prefill_r2_long_kv8);
-    F(attn_fa); F(attn_fa_kv8); F(attn_fa_w); F(attn_fa_w_kv8); F(attn_fa_comb);
+    F(attn_fa); F(attn_fa_kv8); F(attn_fa_w); F(attn_fa_w_kv8); F(attn_fa_comb); F(qk_norm_rope_kv4); F(attn_fa_kv4); F(attn_fa_w_kv4);
     CK(cuFuncSetAttribute(cu->attn_prefill_r2, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536));
     CK(cuFuncSetAttribute(cu->attn_prefill_r2_kv8, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536));
     CK(cuFuncSetAttribute(cu->attn_decode_w2, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536));
@@ -154,7 +154,8 @@ void k_q8_act(Cu *cu, int B, int op, CUdeviceptr x, CUdeviceptr y, int n, Q8Buf 
 void k_qk_norm_rope(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr k, CUdeviceptr v, CUdeviceptr qn, CUdeviceptr kn,
                     CUdeviceptr rope, CUdeviceptr state, CUdeviceptr kc, CUdeviceptr vc, float eps, int nh, int nkv) {
     unsigned a = nh, b = nkv, c = ctx;
-    if (cu->kv8) L(qk_norm_rope_kv8, nh + nkv, B, 32, &q, &k, &v, &qn, &kn, &rope, &state, &kc, &vc, &eps, &a, &b, &c);
+    if (cu->kv8 == 2) L(qk_norm_rope_kv4, nh + nkv, B, 32, &q, &k, &v, &qn, &kn, &rope, &state, &kc, &vc, &eps, &a, &b, &c);
+    else if (cu->kv8) L(qk_norm_rope_kv8, nh + nkv, B, 32, &q, &k, &v, &qn, &kn, &rope, &state, &kc, &vc, &eps, &a, &b, &c);
     else if (cu->leaf) L(qk_norm_rope_leaf, nh + nkv, B, 32, &q, &k, &v, &qn, &kn, &rope, &state, &kc, &vc, &eps, &a, &b, &c);
     else L(qk_norm_rope, nh + nkv, B, 32, &q, &k, &v, &qn, &kn, &rope, &state, &kc, &vc, &eps, &a, &b, &c);
 }
@@ -163,14 +164,15 @@ void k_attn(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr kc, CUdeviceptr v
     unsigned a = nkv, g = nh / nkv, c = ctx, c4 = (c + 3) & ~3u;
     CUdeviceptr zq = 0, xq = oq ? oq->q : zq, xd = oq ? oq->d : zq, xs = oq ? oq->s : zq;
     // past ctx 8,176 (engine.h QE_CTX_SHARED; or QE_ATTNLONG=1): the scores in global memory, same arithmetic
+    if (cu->kv8 == 2 && !cu->fa) { fprintf(stderr, "k_attn: the --kv4 cache (4-bit V) needs the tensor-core attention\n"); exit(1); }
     if (cu->fa) {   // chunk partials, then their combine (and the q8 output) in chunk order
         if (nh != 4 * (int)nkv) { fprintf(stderr, "attn_fa: needs 4 query heads per kv head\n"); exit(1); }
         unsigned rows = B, nch = (c + 2047) / 2048;   // groups of 32 64-position chunks, one partial each
         void *args[] = {&q, &kc, &vc, &state, &cu->asc, &a, &scale, &c, &rows, &nch};
         if (cu->faw)
-            CK(cuLaunchKernel(cu->kv8 ? cu->attn_fa_w_kv8 : cu->attn_fa_w, nch, (B + 31) / 32, nkv, 256, 1, 1, 0, cu->st, args, NULL));
+            CK(cuLaunchKernel(cu->kv8 == 2 ? cu->attn_fa_w_kv4 : cu->kv8 ? cu->attn_fa_w_kv8 : cu->attn_fa_w, nch, (B + 31) / 32, nkv, 256, 1, 1, 0, cu->st, args, NULL));
         else
-            CK(cuLaunchKernel(cu->kv8 ? cu->attn_fa_kv8 : cu->attn_fa, nch, (B + 3) / 4, nkv, 256, 1, 1, 0, cu->st, args, NULL));
+            CK(cuLaunchKernel(cu->kv8 == 2 ? cu->attn_fa_kv4 : cu->kv8 ? cu->attn_fa_kv8 : cu->attn_fa, nch, (B + 3) / 4, nkv, 256, 1, 1, 0, cu->st, args, NULL));
         void *cargs[] = {&cu->asc, &state, &out, &nch, &xq, &xd, &xs};
         CK(cuLaunchKernel(cu->attn_fa_comb, nh, B, 1, 128, 1, 1, 0, cu->st, cargs, NULL));
         return;

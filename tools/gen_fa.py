@@ -51,31 +51,45 @@ def deq(words, sc, dst):
     return out
 
 
-def fa(KV8=False):
+def deq4(word, sc, dst):
+    """4-bit cache: 8 nibbles (one word; byte i = dims 2i (low), 2i + 1 (high)) times the block's f16 scale -> 4 f16
+    pairs in dst. Byte i's two nibbles under 0x64 bytes are the f16 pair 1024 + nibble (exact); sub.f16x2 1032 leaves
+    nibble - 8 = q exactly, and mul.rn.f16x2 by the scale rounds the exact product to f16 once (as deq)."""
+    out = ["\tmov.b32 %dq2, {" + sc + ", " + sc + "};", f"\tand.b32 %dq0, {word}, 0x0F0F0F0F;", f"\tshr.b32 %dq1, {word}, 4;",
+           "\tand.b32 %dq1, %dq1, 0x0F0F0F0F;", "\tmov.b32 %dq3, 0x64086408;", "\tmov.b32 %dq4, 0x00FF00FF;", "\tmov.b32 %dq5, 0x64006400;"]
+    for t in range(4):
+        d = dst[t]
+        out += [f"\tprmt.b32 {d}, %dq0, %dq1, {hex(t | t << 4 | (4 + t) << 8 | (4 + t) << 12)};",
+                f"\tlop3.b32 {d}, {d}, %dq4, %dq5, 0xEA;", f"\tsub.rn.f16x2 {d}, {d}, %dq3;", f"\tmul.rn.f16x2 {d}, {d}, %dq2;"]
+    return out
+
+
+def fa(KV8=False, KV4=False):   # KV4: int8 K (as KV8), 4-bit V (tools/gen_kv4.py)
+    K8 = KV8 or KV4
     L = []
     e = L.extend
 
     def kload():   # raw K of chunk position %r63 (+ this lane's 8w + g); zero past npass (%r50)
         out = [*[f"\tmov.u32 %k{i}, 0;" for i in range(16)],
                "\tadd.u32 %r63, %r43, %r63;", "\tsetp.lt.u32 %p7, %r63, %r50;", "\tmul.wide.u32 %rd16, %r63, %r15;", "\tadd.u64 %rd16, %rd12, %rd16;",
-               f"\tmul.wide.u32 %rd17, %r9, {8 if KV8 else 16};", "\tadd.u64 %rd17, %rd16, %rd17;"]
+               f"\tmul.wide.u32 %rd17, %r9, {8 if K8 else 16};", "\tadd.u64 %rd17, %rd16, %rd17;"]
         for j in range(4):
-            if KV8:   # dims 32j + 8q .. + 7: 8 int8 (words k 4j, 4j + 1) and the scale of block j (hk j)
+            if K8:   # dims 32j + 8q .. + 7: 8 int8 (words k 4j, 4j + 1) and the scale of block j (hk j)
                 out += [f"\tmov.b16 %hk{j}, 0;", f"\t@%p7 ld.global.v2.u32 {{%k{4 * j}, %k{4 * j + 1}}}, [%rd17+{32 * j}];",
                         "\tcvt.u64.u32 %rd15, %r67;", "\tadd.u64 %rd15, %rd16, %rd15;", f"\t@%p7 ld.global.b16 %hk{j}, [%rd15+{2 * j}];"]
             else:
                 out += [f"\t@%p7 ld.global.v4.u32 {{%k{4 * j}, %k{4 * j + 1}, %k{4 * j + 2}, %k{4 * j + 3}}}, [%rd17+{64 * j}];"]
         return out
-    e([f".visible .entry attn_fa{'_kv8' if KV8 else ''}(",
+    e([f".visible .entry attn_fa{'_kv4' if KV4 else '_kv8' if KV8 else ''}(",
        "\t.param .u64 p_q, .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_state, .param .u64 p_part,",
        "\t.param .u32 p_nkv, .param .f32 p_scale, .param .u32 p_ctx, .param .u32 p_rows, .param .u32 p_nch)",
-       *([".maxnreg 128"] if KV8 else []),   # (132 registers otherwise: one CTA per SM)
+       *([".maxnreg 128"] if K8 else []),   # (132 registers otherwise: one CTA per SM)
        "{",
        "\t.reg .pred %p<40>, %pv<4>, %pa, %pb, %prun;",
        "\t.reg .b32 %r<90>, %n<4>, %sl<4>, %ld<4>, %qa<16>, %qb<16>, %k<16>, %vv<16>, %la<4>, %lb<4>;",
        "\t.reg .f32 %f<64>, %s<4>, %o<8>, %fm<2>, %fx<2>, %fs<2>;",
        "\t.reg .b64 %rd<24>;",
-       "\t.reg .b16 %h<4>, %hs, %hk<4>;", "\t.reg .b32 %kw<2>, %dq<4>;",
+       "\t.reg .b16 %h<4>, %hs, %hk<4>;", f"\t.reg .b32 %kw<2>, %dq<{6 if KV4 else 4}>{', %vst' if KV4 else ''};",
        f"\t.shared .align 16 .b8 fa_p[{16 * PS}];",
        f"\t.shared .align 16 .b8 fa_v[{C * VS}];",
        "\t.shared .align 16 .f32 fa_red[256];",
@@ -89,9 +103,10 @@ def fa(KV8=False):
        "\tmov.u32 %r12, %ctaid.z;                 // kv head",
        f"\tshl.b32 %r13, %r10, {(C * G).bit_length() - 1};                 // p0 of the group",
        "\tshl.b32 %r14, %r1, 2;                   // n_head",
-       "\tmul.lo.u32 %r15, %r1, 136;              // position stride (bytes) = nkv * 136 (int8 + f16 scale per 32)" if KV8 else
+       "\tmul.lo.u32 %r15, %r1, 136;              // position stride (bytes) = nkv * 136 (int8 + f16 scale per 32)" if K8 else
        "\tshl.b32 %r15, %r1, 8;                   // position stride (bytes) = nkv * 256",
-       "\tshl.b32 %r16, %r11, 2;                  // first row"])
+       "\tshl.b32 %r16, %r11, 2;                  // first row",
+       *(["\tmul.lo.u32 %vst, %r1, 72;               // V position stride = nkv * 72 (nibbles + f16 scale per 32)"] if KV4 else [])])
     # rows: n (0 if missing), slot
     for i in range(4):
         e([f"\tadd.u32 %r17, %r16, {i};", f"\tsetp.lt.u32 %pv{i}, %r17, %r3;",
@@ -136,7 +151,8 @@ def fa(KV8=False):
        # V staging: thread t copies 16-byte chunk (t & 15) of positions (t >> 4) + 16u
        "\tshr.u32 %r40, %r5, 4;", "\tand.b32 %r41, %r5, 15;", "\tshl.b32 %r41, %r41, 4;",
        f"\tmad.lo.u32 %r42, %r40, {VS}, %r31;", "\tadd.u32 %r42, %r42, %r41;      // V store address (u = 0)",
-       *(["\tshr.u32 %r41, %r41, 1;                 // int8 cache: the chunk's 8 bytes"] if KV8 else []),
+       *(["\tshr.u32 %r41, %r41, 2;                 // 4-bit cache: the chunk's 4 bytes"] if KV4 else
+         ["\tshr.u32 %r41, %r41, 1;                 // int8 cache: the chunk's 8 bytes"] if KV8 else []),
        # K: lane position (+ p0) 8w + g, bytes 16q + 64j of the head's 256; S columns of this lane (+ p0) 8w + 2q, +1
        "\tshl.b32 %r43, %r6, 3;", "\tadd.u32 %r43, %r43, %r8;",
        "\tshl.b32 %r44, %r6, 3;", "\tshl.b32 %r45, %r9, 1;", "\tadd.u32 %r44, %r44, %r45;",
@@ -146,7 +162,11 @@ def fa(KV8=False):
        "\tshl.b32 %r56, %r8, 2;", "\tadd.u32 %r56, %r56, %r32;            // red[.][g]",
        "\tsetp.eq.u32 %p9, %r9, 0;", "\tshl.b32 %r55, %r6, 4;", "\tadd.u32 %r55, %r55, %r8;", "\tshl.b32 %r55, %r55, 2;", "\tadd.u32 %r55, %r55, %r32;  // red[w][g]",
        ])
-    if KV8:   # scales of the kv head, relative to its values: nkv*128 + 8 kvh - 128 kvh; V chunk's scale: + 2 (chunk >> 2)
+    if KV4:   # K scales (r67) as KV8; V's: nkv*64 + 8 kvh - 64 kvh, the chunk's: + 2 (chunk >> 2)
+        e(["\tshl.b32 %r67, %r1, 7;", "\tshl.b32 %r69, %r12, 3;", "\tadd.u32 %r67, %r67, %r69;", "\tshl.b32 %r69, %r12, 7;", "\tsub.u32 %r67, %r67, %r69;",
+           "\tshl.b32 %r68, %r1, 6;", "\tshl.b32 %r69, %r12, 3;", "\tadd.u32 %r68, %r68, %r69;", "\tshl.b32 %r69, %r12, 6;", "\tsub.u32 %r69, %r68, %r69;",
+           "\tshr.u32 %r68, %r41, 4;", "\tshl.b32 %r68, %r68, 1;", "\tadd.u32 %r68, %r68, %r69;"])
+    elif KV8:   # scales of the kv head, relative to its values: nkv*128 + 8 kvh - 128 kvh; V chunk's scale: + 2 (chunk >> 2)
         e(["\tshl.b32 %r67, %r1, 7;", "\tshl.b32 %r69, %r12, 3;", "\tadd.u32 %r67, %r67, %r69;", "\tshl.b32 %r69, %r12, 7;", "\tsub.u32 %r67, %r67, %r69;",
            "\tshr.u32 %r68, %r41, 5;", "\tshl.b32 %r68, %r68, 1;", "\tadd.u32 %r68, %r68, %r67;"])
     for s in range(4):
@@ -155,20 +175,26 @@ def fa(KV8=False):
         e(["\tmov.u32 %r50, 0;"] + sum([[f"\tsetp.eq.u32 %p3, %ld{i}, {s};", f"\t@%p3 max.u32 %r50, %r50, %n{i};"] for i in range(4)], []) +
           [f"\tsetp.gt.u32 %prun, %r50, %r13;", f"\t@!%prun bra FA_SKIP{s};"])
         if s: e(["\tbar.sync 0;                              // the previous pass's shared reads are done"])
-        e([f"\tmul.lo.u32 %r51, %sl{s}, %r2;", "\tmul.wide.u32 %rd10, %r51, %r15;", f"\tmul.wide.u32 %rd11, %r12, {128 if KV8 else 256};", "\tadd.u64 %rd10, %rd10, %rd11;",
-           "\tadd.u64 %rd12, %rd2, %rd10;            // K base of the slot and kv head", "\tadd.u64 %rd13, %rd3, %rd10;            // V base",
+        e([f"\tmul.lo.u32 %r51, %sl{s}, %r2;", "\tmul.wide.u32 %rd10, %r51, %r15;", f"\tmul.wide.u32 %rd11, %r12, {128 if K8 else 256};", "\tadd.u64 %rd10, %rd10, %rd11;",
+           "\tadd.u64 %rd12, %rd2, %rd10;            // K base of the slot and kv head",
+           *(["\tmul.wide.u32 %rd10, %r51, %vst;", "\tmul.wide.u32 %rd11, %r12, 64;", "\tadd.u64 %rd10, %rd10, %rd11;"] if KV4 else []),
+           "\tadd.u64 %rd13, %rd3, %rd10;            // V base",
            f"\tsetp.eq.u32 %p4, %r20, {s};", "\tselp.b32 %r52, %r19, 0, %p4;            // nA this pass",
            f"\tsetp.eq.u32 %p5, %r22, {s};", "\tselp.b32 %r53, %r21, 0, %p5;            // nB this pass",
            # running max (-inf: none yet), sum, O
            f"\tmov.f32 %fm0, {NINF};", f"\tmov.f32 %fm1, {NINF};", "\tmov.f32 %fs0, 0f00000000;", "\tmov.f32 %fs1, 0f00000000;",
            *[f"\tmov.f32 %o{i}, 0f00000000;" for i in range(8)],
-           "\tmov.u32 %r62, %r13;                     // p0 of the chunk", "\tmov.u32 %r63, %r13;"] + (kload() if KV8 else []) + [f"FA_CH{s}:"])
+           "\tmov.u32 %r62, %r13;                     // p0 of the chunk", "\tmov.u32 %r63, %r13;"] + (kload() if K8 else []) + [f"FA_CH{s}:"])
         # V loads (to registers; stored after S)
         for u in range(4):
             e([*[f"\tmov.u32 %vv{4 * u + i}, 0;" for i in range(4)],
                f"\tadd.u32 %r54, %r40, {16 * u};", "\tadd.u32 %r54, %r54, %r62;", "\tsetp.lt.u32 %p6, %r54, %r50;",
-               "\tmul.wide.u32 %rd14, %r54, %r15;", "\tadd.u64 %rd14, %rd13, %rd14;"])
-            if KV8:   # (the dequantised f16 values, as the f16 cache would hold them)
+               f"\tmul.wide.u32 %rd14, %r54, {'%vst' if KV4 else '%r15'};", "\tadd.u64 %rd14, %rd13, %rd14;"])
+            if KV4:
+                e(["\tmov.u32 %kw0, 0;", "\tmov.b16 %hs, 0;", "\tcvt.u64.u32 %rd15, %r41;", "\tadd.u64 %rd15, %rd14, %rd15;",
+                   "\t@%p6 ld.global.u32 %kw0, [%rd15];", "\tcvt.u64.u32 %rd15, %r68;", "\tadd.u64 %rd15, %rd14, %rd15;",
+                   "\t@%p6 ld.global.b16 %hs, [%rd15];", *deq4("%kw0", "%hs", [f"%vv{4 * u + t}" for t in range(4)])])
+            elif KV8:   # (the dequantised f16 values, as the f16 cache would hold them)
                 e(["\tmov.u32 %kw0, 0;", "\tmov.u32 %kw1, 0;", "\tmov.b16 %hs, 0;", "\tcvt.u64.u32 %rd15, %r41;", "\tadd.u64 %rd15, %rd14, %rd15;",
                    "\t@%p6 ld.global.v2.u32 {%kw0, %kw1}, [%rd15];", "\tcvt.u64.u32 %rd15, %r68;", "\tadd.u64 %rd15, %rd14, %rd15;",
                    "\t@%p6 ld.global.b16 %hs, [%rd15];", *deq(("%kw0", "%kw1"), "%hs", [f"%vv{4 * u + t}" for t in range(4)])])
@@ -178,16 +204,16 @@ def fa(KV8=False):
         # K fragments. int8: loaded raw during the previous chunk, right after its S (the registers are free then), so
         # the load latency hides behind that chunk's softmax and PV, and dequantised here (one row at position 15,000:
         # 160 -> 145 us). f16: loaded here (the same early load measured 2-7% slower)
-        if not KV8:
+        if not K8:
             e(["\tmov.u32 %r63, %r62;"] + kload())
-        if KV8:
+        if K8:
             for j in range(4):
                 e([f"\tmov.b32 %kw0, %k{4 * j};", f"\tmov.b32 %kw1, %k{4 * j + 1};",
                    *deq(("%kw0", "%kw1"), f"%hk{j}", [f"%k{4 * j + t}" for t in range(4)])])
         e([f"\tmov.f32 %s{i}, 0f00000000;" for i in range(4)])
         for ks in range(16):
             e([f"\t{MMA} {{%s0, %s1, %s2, %s3}}, {{%qa{ks}, %qb{ks}}}, {{%k{ks}}}, {{%s0, %s1, %s2, %s3}};"])
-        if KV8:
+        if K8:
             e([f"\tadd.u32 %r63, %r62, {C};"] + kload())
         # scale, mask (s0, s1: row A cols c, c + 1; s2, s3: row B)
         e(["\tadd.u32 %r64, %r44, %r62;", "\tadd.u32 %r65, %r64, 1;"])
@@ -257,14 +283,15 @@ def fa(KV8=False):
 KS = 320    # K shared row stride (bytes): conflict-free 16-byte fragment loads
 
 
-def faw(KV8=False):
+def faw(KV8=False, KV4=False):
     """attn_fa_w: attn_fa with one row quad per warp (32 rows per CTA, 8 warps): each warp computes S over all 64
     positions of a chunk, so the softmax reductions stay in the warp, and the CTA only syncs around its shared K/V
     chunk (staged from registers prefetched during the previous chunk). Each row is bit-identical to attn_fa: the same
     S k-chain per element, the max (exact in any order), each 8-position sum with attn_fa's in-warp shuffles and the 8
     sums added in position order, P rounded alike and fed from the S registers (the m16n8 C layout is the k8 A layout),
     and every O element's PV k-steps in position order."""
-    nm = f"attn_fa_w{'_kv8' if KV8 else ''}"
+    nm = f"attn_fa_w{'_kv4' if KV4 else '_kv8' if KV8 else ''}"
+    K8 = KV8 or KV4   # KV4: int8 K (as KV8), 4-bit V
     L = []
     e = L.extend
     R = 32
@@ -277,7 +304,7 @@ def faw(KV8=False):
        "\t.reg .b32 %xk<16>, %xv<16>;",
        "\t.reg .f32 %f<64>, %s<32>, %o<64>, %fm<2>, %fs<2>;",
        "\t.reg .b64 %rd<24>;",
-       "\t.reg .b16 %h<4>, %hs, %hk, %hv;", "\t.reg .b32 %kw<2>, %dq<4>;",
+       "\t.reg .b16 %h<4>, %hs, %hk, %hv;", f"\t.reg .b32 %kw<2>, %dq<{6 if KV4 else 4}>{', %vst, %vo, %vso' if KV4 else ''};",
        f"\t.shared .align 16 .b8 fw_k[{C * KS}];",
        f"\t.shared .align 16 .b8 fw_v[{C * VS}];",
        f"\t.shared .align 4 .u32 fw_n[{R}];", f"\t.shared .align 4 .u32 fw_sl[{R}];", f"\t.shared .align 4 .u32 fw_ld[{R}];",
@@ -291,7 +318,7 @@ def faw(KV8=False):
        "\tmov.u32 %r12, %ctaid.z;                 // kv head",
        f"\tshl.b32 %r13, %r10, {(C * G).bit_length() - 1};                 // p0 of the group",
        "\tshl.b32 %r14, %r1, 2;                   // n_head",
-       "\tmul.lo.u32 %r15, %r1, 136;              // position stride (bytes)" if KV8 else
+       "\tmul.lo.u32 %r15, %r1, 136;              // position stride (bytes)" if K8 else
        "\tshl.b32 %r15, %r1, 8;                   // position stride (bytes) = nkv * 256",
        "\tshl.b32 %r16, %r11, 5;                  // first row",
        f"\tsetp.lt.u32 %p1, %r5, {R};", "\t@!%p1 bra FW_ROWS;",
@@ -339,22 +366,30 @@ def faw(KV8=False):
        "\tshr.u32 %r50, %r5, 2;", "\tand.b32 %r51, %r5, 3;",
        f"\tmad.lo.u32 %r52, %r50, {KS}, %r40;", "\tshl.b32 %r53, %r51, 6;", "\tadd.u32 %r52, %r52, %r53;   // K store address",
        f"\tmad.lo.u32 %r54, %r50, {VS}, %r41;", "\tadd.u32 %r54, %r54, %r53;   // V store address",
-       f"\tshl.b32 %r55, %r51, {5 if KV8 else 6};      // global byte offset in the head's row",
+       f"\tshl.b32 %r55, %r51, {5 if K8 else 6};      // global byte offset in the head's row",
+       *(["\tmul.lo.u32 %vst, %r1, 72;               // V position stride", "\tshl.b32 %vo, %r51, 4;   // V byte offset in the head's row",
+          "\tshl.b32 %vso, %r1, 6;", "\tshl.b32 %r57, %r12, 3;", "\tadd.u32 %vso, %vso, %r57;", "\tshl.b32 %r57, %r12, 6;", "\tsub.u32 %vso, %vso, %r57;",
+          "\tshl.b32 %r57, %r51, 1;", "\tadd.u32 %vso, %vso, %r57;   // V scale offset, relative to the head's values"] if KV4 else []),
        *(["\tshl.b32 %r56, %r1, 7;", "\tshl.b32 %r57, %r12, 3;", "\tadd.u32 %r56, %r56, %r57;", "\tshl.b32 %r57, %r12, 7;", "\tsub.u32 %r56, %r56, %r57;",
-          "\tshl.b32 %r57, %r51, 1;", "\tadd.u32 %r56, %r56, %r57;   // scale offset, relative to the head's values"] if KV8 else []),
+          "\tshl.b32 %r57, %r51, 1;", "\tadd.u32 %r56, %r56, %r57;   // scale offset, relative to the head's values"] if K8 else []),
        "\tsetp.eq.u32 %p9, %r9, 0;"])
 
     def load(pr):   # raw K/V of position pr + (t >> 2) for this thread (zero past npass %r85)
         out = ["\tadd.u32 %r72, %r50, " + pr + ";", "\tsetp.lt.u32 %p6, %r72, %r85;", "\tmul.wide.u32 %rd14, %r72, %r15;",
                "\tcvt.u64.u32 %rd15, %r55;", "\tadd.u64 %rd14, %rd14, %rd15;", "\tadd.u64 %rd16, %rd12, %rd14;", "\tadd.u64 %rd17, %rd13, %rd14;"]
+        if KV4:   # V: its own stride and offset
+            out += ["\tmul.wide.u32 %rd17, %r72, %vst;", "\tcvt.u64.u32 %rd15, %vo;", "\tadd.u64 %rd17, %rd17, %rd15;", "\tadd.u64 %rd17, %rd13, %rd17;",
+                    "\tmul.wide.u32 %rd21, %r72, %vst;", "\tcvt.u64.u32 %rd15, %vso;", "\tadd.u64 %rd21, %rd21, %rd15;", "\tadd.u64 %rd21, %rd13, %rd21;"]
         out += [f"\tmov.u32 %xk{i}, 0;" for i in range(16)] + [f"\tmov.u32 %xv{i}, 0;" for i in range(16)]
-        if KV8:
+        if K8:
             out += ["\tmov.b16 %hk, 0;", "\tmov.b16 %hv, 0;",
-                    "\t@%p6 ld.global.v4.u32 {%xk0, %xk1, %xk2, %xk3}, [%rd16];", "\t@%p6 ld.global.v4.u32 {%xk4, %xk5, %xk6, %xk7}, [%rd16+16];",
-                    "\t@%p6 ld.global.v4.u32 {%xv0, %xv1, %xv2, %xv3}, [%rd17];", "\t@%p6 ld.global.v4.u32 {%xv4, %xv5, %xv6, %xv7}, [%rd17+16];",
+                    "\t@%p6 ld.global.v4.u32 {%xk0, %xk1, %xk2, %xk3}, [%rd16];",
+                    "\t@%p6 ld.global.v4.u32 {%xk4, %xk5, %xk6, %xk7}, [%rd16+16];",
+                    "\t@%p6 ld.global.v4.u32 {%xv0, %xv1, %xv2, %xv3}, [%rd17];",
+                    *([] if KV4 else ["\t@%p6 ld.global.v4.u32 {%xv4, %xv5, %xv6, %xv7}, [%rd17+16];"]),
                     "\tmul.wide.u32 %rd18, %r72, %r15;", "\tcvt.u64.u32 %rd15, %r56;", "\tadd.u64 %rd18, %rd18, %rd15;",
                     "\tadd.u64 %rd19, %rd12, %rd18;", "\tadd.u64 %rd20, %rd13, %rd18;",
-                    "\t@%p6 ld.global.b16 %hk, [%rd19];", "\t@%p6 ld.global.b16 %hv, [%rd20];"]
+                    "\t@%p6 ld.global.b16 %hk, [%rd19];", f"\t@%p6 ld.global.b16 %hv, [{'%rd21' if KV4 else '%rd20'}];"]
         else:
             out += [f"\t@%p6 ld.global.v4.u32 {{%xk{4 * i}, %xk{4 * i + 1}, %xk{4 * i + 2}, %xk{4 * i + 3}}}, [%rd16+{16 * i}];" for i in range(4)]
             out += [f"\t@%p6 ld.global.v4.u32 {{%xv{4 * i}, %xv{4 * i + 1}, %xv{4 * i + 2}, %xv{4 * i + 3}}}, [%rd17+{16 * i}];" for i in range(4)]
@@ -362,8 +397,11 @@ def faw(KV8=False):
 
     def store():   # registers -> shared (int8: dequantised in place first)
         out = []
-        if KV8:
-            for X, hh in (("xk", "%hk"), ("xv", "%hv")):
+        if KV4:   # V: word b (8 nibbles) -> 4 f16 pairs (4b .. 4b + 3); high words first
+            for b in (3, 2, 1, 0):
+                out += ["\tmov.b16 %hs, %hv;", f"\tmov.b32 %kw0, %xv{b};"] + deq4("%kw0", "%hs", [f"%xv{4 * b + t}" for t in range(4)])
+        if K8:
+            for X, hh in ((("xk", "%hk"),) if KV4 else (("xk", "%hk"), ("xv", "%hv"))):
                 for b in (3, 2, 1, 0):   # 8 bytes (words 2b, 2b + 1) -> 4 f16 pairs (4b .. 4b + 3); high blocks first
                     out += ["\tmov.b16 %hs, " + hh + ";", f"\tmov.b32 %kw0, %{X}{2 * b};", f"\tmov.b32 %kw1, %{X}{2 * b + 1};"]
                     out += deq(("%kw0", "%kw1"), "%hs", [f"%{X}{4 * b + t}" for t in range(4)])
@@ -385,8 +423,10 @@ def faw(KV8=False):
        "\tld.shared.u32 %r89, [%r88];", "\tsetp.eq.u32 %p2, %r89, %r84;", "\tld.shared.u32 %nA, [%r87];", "\tselp.b32 %nA, %nA, 0, %p2;",
        "\tld.shared.u32 %r89, [%r88+8];", "\tsetp.eq.u32 %p2, %r89, %r84;", "\tld.shared.u32 %nB, [%r87+8];", "\tselp.b32 %nB, %nB, 0, %p2;",
        "\tsetp.gt.u32 %prun, %r85, %r13;", "\t@!%prun bra FW_NEXT;",
-       "\tmul.lo.u32 %r70, %r84, %r2;", "\tmul.wide.u32 %rd10, %r70, %r15;", f"\tmul.wide.u32 %rd11, %r12, {128 if KV8 else 256};", "\tadd.u64 %rd10, %rd10, %rd11;",
-       "\tadd.u64 %rd12, %rd2, %rd10;            // K base", "\tadd.u64 %rd13, %rd3, %rd10;            // V base",
+       "\tmul.lo.u32 %r70, %r84, %r2;", "\tmul.wide.u32 %rd10, %r70, %r15;", f"\tmul.wide.u32 %rd11, %r12, {128 if K8 else 256};", "\tadd.u64 %rd10, %rd10, %rd11;",
+       "\tadd.u64 %rd12, %rd2, %rd10;            // K base",
+       *(["\tmul.wide.u32 %rd10, %r70, %vst;", "\tmul.wide.u32 %rd11, %r12, 64;", "\tadd.u64 %rd10, %rd10, %rd11;"] if KV4 else []),
+       "\tadd.u64 %rd13, %rd3, %rd10;            // V base",
        f"\tmov.f32 %fm0, {NINF};", f"\tmov.f32 %fm1, {NINF};", "\tmov.f32 %fs0, 0f00000000;", "\tmov.f32 %fs1, 0f00000000;",
        *[f"\tmov.f32 %o{i}, 0f00000000;" for i in range(64)],
        "\tmov.u32 %r71, %r13;                     // p0 of the chunk"] + load("%r71") + ["FW_CH:",
@@ -510,4 +550,4 @@ def comb():
 src = open(P).read()
 if BEGIN in src:
     src = src[:src.index(BEGIN)] + src[src.index(END) + len(END):]
-open(P, "w").write(src + BEGIN + "\n".join(fa() + fa(True) + faw() + faw(True) + comb()) + END)
+open(P, "w").write(src + BEGIN + "\n".join(fa() + fa(True) + fa(True, True) + faw() + faw(True) + faw(True, True) + comb()) + END)

@@ -36,14 +36,17 @@ for k, pe in [(k, None) for k in (1, 2, 3, 5, 7, 12, 20, 32, 33, 40, 63, 64, 65,
         ok = ok and top(ev) == top(dict(ev, QE_NOPAIR="1"))
     fails += not ok
     print(f"{k:3d} words -> {np_:3d} prompt tokens{' (' + pe + ')' if pe else ''}: prefill == stepwise over 24 tokens: {'ok' if ok else 'FAIL'}")
-for k in (90, 420):   # int8 cache: attn_fa_kv8 (QE_FA=0: prefill attn_prefill_r2w2_kv8, steps attn_decode_kv8)
-    out, _ = run(["--kv8", "-p", text(k)])
+# int8 cache: attn_fa_kv8 (QE_FA=0: prefill attn_prefill_r2w2_kv8, steps attn_decode_kv8); --kv4 (int8 K, 4-bit V:
+# attn_fa_kv4 only, so not under QE_FA=0). (The batch runs stepwise, without prefix sharing: the nested-prefix
+# batch below tests --kv4's K/V prefix copies)
+for kv, k in [(kv, k) for kv in ("--kv8", "--kv4") for k in (90, 420) if kv == "--kv8" or os.environ.get("QE_FA") != "0"]:
+    out, _ = run([kv, "-p", text(k)])
     single = next(l for l in out.splitlines() if l.startswith("ids:")).split()[1:]
-    bout, _ = run(["--kv8", "--batch", "2", "-p", text(k), "-p", text(k)], dict(os.environ, QE_STEPWISE="1"))
-    step = next(l for l in bout.splitlines() if l.startswith("ids[0]")).split(":", 1)[1].split()
-    ok = single == step and len(single) == 24
+    bout, _ = run([kv, "--batch", "2", "-p", text(k), "-p", text(k)], dict(os.environ, QE_STEPWISE="1"))
+    steps = [next(l for l in bout.splitlines() if l.startswith(f"ids[{i}]")).split(":", 1)[1].split() for i in (0, 1)]
+    ok = single == steps[0] == steps[1] and len(single) == 24
     fails += not ok
-    print(f"{k:3d} words --kv8: prefill == stepwise over 24 tokens: {'ok' if ok else 'FAIL'}")
+    print(f"{k:3d} words {kv}: prefill == stepwise over 24 tokens: {'ok' if ok else 'FAIL'}")
 # tensor-core attention (the f16 cache's default; forced here, also under QE_FA=0): prefill quads of 4 rows, steps of one row,
 # batched steps (one pass per slot in a quad), and the nested-prefix batch below
 FA = dict(os.environ, QE_FA="1", QE_ATTNLONG="1")
@@ -67,6 +70,12 @@ step, _ = run(["--batch", "8"] + ps, dict(FA, QE_STEPWISE="1"))
 ok = ids(shared) == ids(step) and len(ids(step)) == 8
 fails += not ok
 print(f"batch 8, nested prompt prefixes, attn_fa == stepwise over 24 tokens: {'ok' if ok else 'FAIL'}")
+if os.environ.get("QE_FA") != "0":   # --kv4: K and V rows of different sizes, each copied with its own
+    shared, _ = run(["--kv4", "--batch", "8"] + ps)
+    step, _ = run(["--kv4", "--batch", "8"] + ps, dict(os.environ, QE_STEPWISE="1"))
+    ok = ids(shared) == ids(step) and len(ids(step)) == 8
+    fails += not ok
+    print(f"batch 8, nested prompt prefixes, --kv4 == stepwise over 24 tokens: {'ok' if ok else 'FAIL'}")
 # past the token_embd staging ring (1,024 device rows per slot, engine.c embd_row): the last prompt token's row must be
 # staged after the prefill, single stream and batched (staged before, it was overwritten: first id wrong)
 k = 1200

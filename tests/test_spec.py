@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Speculative (prompt-lookup) single-stream decode must give exactly the plain greedy output: ids with --bench, and
 the streamed text (on_token, stop at EOS) without it, against QE_NOSPEC=1. The prompts make the model repeat itself,
-so 2-, 4- and 8-row verification steps run with both accepted and rejected drafts, and tree leaves are taken. Extra arguments go to qe (e.g. --kv8)."""
+so 2-, 4- and 8-row verification steps run with both accepted and rejected drafts, and tree leaves are taken. Extra arguments go to qe (e.g. --kv8, --kv4)."""
 import os, subprocess, sys
+QUANT = "--kv8" in sys.argv[1:] or "--kv4" in sys.argv[1:]   # int8 / int8-K 4-bit-V cache
+KV4 = "--kv4" in sys.argv[1:]   # (tensor-core attention only: no QE_FA=0 checks)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 PROMPTS = ["Write the numbers from 1 to 80 separated by commas, nothing else.",
            "Repeat this sentence five times: the quick brown fox jumps over the lazy dog.",
@@ -49,6 +51,7 @@ for i, p in enumerate(PROMPTS[:2]):
     print(f"prompt {i} ids at ctx 6000: {'ok' if ok else 'FAIL'}")
     # past ctx 8,176 the scores go to global memory (the *_long kernels, prefill pairs off), as at ctx 8192
     # (prompt 1: its speculative steps take the two-row kernel from the first step, QE_R2POS=0)
+    if KV4: continue
     old = setenv(QE_FA="0", **({"QE_R2POS": "0"} if i == 1 else {}))   # (the f16 cache's tensor-core kernels: below)
     a, b = (next(l for l in qe(p, 200, False, True, x).splitlines() if l.startswith("ids:")) for x in (["--ctx", "8192"], []))
     restore(old)
@@ -76,12 +79,13 @@ a, b = big(["--ctx", "6000"]), big([])
 ok = a == b and len(a) == 2
 fails += not ok
 print(f"--batch 2 ids at ctx 6000: {'ok' if ok else 'FAIL'}")
-old = setenv(QE_FA="0")   # fp32 kernels: global scores at ctx 8192 against shared ones at the request's ctx
-a, b = big(["--ctx", "8192"]), big([])
-restore(old)
-ok = a == b
-fails += not ok
-print(f"--batch 2 ids, scores in global memory: {'ok' if ok else 'FAIL'}")
+if not KV4:
+    old = setenv(QE_FA="0")   # fp32 kernels: global scores at ctx 8192 against shared ones at the request's ctx
+    a, b = big(["--ctx", "8192"]), big([])
+    restore(old)
+    ok = a == b
+    fails += not ok
+    print(f"--batch 2 ids, scores in global memory: {'ok' if ok else 'FAIL'}")
 for n in (1, 2):   # no speculative step at n = 1; one at n = 2
     a, b = (next(l for l in qe(PROMPTS[0], n, ns, True).splitlines() if l.startswith("ids:")) for ns in (False, True))
     ok = a == b and len(a.split()) == n + 1
@@ -99,7 +103,7 @@ for B in (2, 3, 4, 6, 8):
         ok = a == b and len(a) == B and all(len(l.split()) == 161 for l in a)
         fails += not ok
         print(f"--batch {B}{' rows ' + rows if rows else ''} ids: {'ok' if ok else 'FAIL'}")
-    if "--kv8" not in sys.argv[1:]:   # (an int8 cache has no two-heads graphs: W2_POS does not apply)
+    if not QUANT:   # (an int8 cache has no two-heads graphs: W2_POS does not apply)
         a = run(dict(env, QE_NOSPEC="1", QE_W2POS="0"))   # plain batched steps in the two-heads-per-CTA graphs
         ok = a == b and len(a) == B
         fails += not ok
@@ -114,7 +118,7 @@ for B in (2, 3, 4, 6, 8):
             print(f"--batch {B}{' rows ' + rows if rows else ''} long-context steps ids: {'ok' if ok else 'FAIL'}")
 # B = 16 (int8 GEMM rows, no speculation): the two-heads-per-CTA graphs from position 60 (switching mid-generation),
 # with ctx 1024 (its shared memory grows with ctx), give the step graphs' ids (f16 cache only: W2_POS does not apply to an int8 cache)
-if "--kv8" not in sys.argv[1:]:
+if not QUANT:
     BP16 = [p + f" ({k})" for k in range(2) for p in BP]
     args = [os.path.join(ROOT, "qe"), "--batch", "16", "-n", "96", "--bench", "--ids"] + sum([["-p", p] for p in BP16], []) + sys.argv[1:]
     run = lambda env, x=(): [l for l in subprocess.run(args + list(x), capture_output=True, cwd=ROOT, check=True, env=env).stdout.decode("utf-8", "replace").splitlines() if l.startswith("ids[")]
@@ -143,7 +147,7 @@ print(f"8-row steps: {'ok' if ok else 'FAIL'} ({st[0].strip() if st else 'no sta
 # taken (a taken leaf adds its own next token, and its scratch K/V becomes the position's; dropping that copy
 # (QE_TREE_NOCOPY=1) or reading the cache row instead of the scratch row breaks the ids comparisons above). The fp32
 # attention kernels only (QE_FA=0): the tensor-core ones have no tree
-if "--kv8" not in sys.argv[1:] and os.environ.get("QE_FA") == "0":
+if not QUANT and os.environ.get("QE_FA") == "0":
     o = subprocess.run([os.path.join(ROOT, "qe"), "-p", PROMPTS[0], "-n", "200", "--bench"] + sys.argv[1:], capture_output=True,
                        text=True, cwd=ROOT, check=True, env=dict(os.environ, QE_SPECSTAT="1")).stderr
     st = [l for l in o.splitlines() if "tree leaves" in l]
