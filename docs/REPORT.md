@@ -21,13 +21,13 @@ Ceilings are the Lean theorems in `proofs/Roofline.lean`. "Needed" is 1000 × Ol
 
 | Metric | Ollama | qe | qe / Ollama | Proven ceiling | Ceiling / Ollama | 1000× reachable? | Theorem |
 |---|---|---|---|---|---|---|---|
-| Single-stream tok/s (one pass per token) | 63.93 | **80.43** | 1.26× | 96.26 | 1.51× | **No** (needs 63,930) | `single_ceiling`, `single_not_1000x` |
-| Single-stream tok/s, any schedule (speculative decoding) | 63.93 | **98.52** (prompt lookup + n-gram table + tree leaf, exact) | 1.54× | 9,661 | 151× | **No** | `compute_ceiling`, `single_not_1000x_any_schedule` |
-| Batched aggregate tok/s (best N) | 427.4 (N=16) | **1200.7** (N=32) | 2.81× | 9,661 | 22.6× | **No** (needs 427,400) | `batched_not_1000x` |
+| Single-stream tok/s (one pass per token) | 63.93 | **80.46** | 1.26× | 96.26 | 1.51× | **No** (needs 63,930) | `single_ceiling`, `single_not_1000x` |
+| Single-stream tok/s, any schedule (speculative decoding) | 63.93 | **98.75** (prompt lookup + n-gram table + tree leaf, exact) | 1.54× | 9,661 | 151× | **No** | `compute_ceiling`, `single_not_1000x_any_schedule` |
+| Batched aggregate tok/s (best N) | 427.4 (N=16) | **1199.1** (N=32) | 2.81× | 9,661 | 22.6× | **No** (needs 427,400) | `batched_not_1000x` |
 | Single-stream tok/J | 0.321 | **0.404** | 1.26× | 4.315 (one pass per token) | 13.4× | **No** (needs 320.8) | `single_energy_not_1000x` |
-| Single-stream tok/J, any schedule | 0.321 | **0.505** (prompt lookup + n-gram table + tree leaf) | 1.57× | 161 | 502× | **No** | `single_energy_not_1000x_any_schedule` |
-| Batched tok/J (best N) | 2.246 (N=16) | **6.097** (N=32) | 2.71× | 161 | 72× | **No** (needs 2,246) | `batched_energy_not_1000x` |
-| Start → first token (spawn, warm page cache) | 4.358 s | **0.530 s** | 8.2× faster | ≥ 46.6 ms | 94× | **No** (needs 4.4 ms) | `startup_floor`, `startup_not_1000x` |
+| Single-stream tok/J, any schedule | 0.321 | **0.503** (prompt lookup + n-gram table + tree leaf) | 1.57× | 161 | 502× | **No** | `single_energy_not_1000x_any_schedule` |
+| Batched tok/J (best N) | 2.246 (N=16) | **6.075** (N=32) | 2.70× | 161 | 72× | **No** (needs 2,246) | `batched_energy_not_1000x` |
+| Start → first token (spawn, warm page cache) | 4.358 s | **0.535 s** | 8.1× faster | ≥ 46.6 ms | 94× | **No** (needs 4.4 ms) | `startup_floor`, `startup_not_1000x` |
 | VRAM (per process) | 4,744 MiB (ctx 512/slot) | **4,598 MiB** (ctx sized per request) | 0.97× | 1000× less forces ≤ 3.44 tok/s | n/a | **No** at ≥ 1/10 of Ollama's speed | `vram_1000x_ceiling`, `vram_not_1000x` |
 | Host RSS | 1.02 GB | **223 MB** single-stream (the upload staging buffers are unmapped after load, 248 → 232 MB; tokenizer pieces in one blob and its hash tables at ~0.58 load, 232 → 223 MB; a bare CUDA context alone is 193 MB; token_embd rows read from the file per position; also batches ≤ 8: 589 → 249 MB at B = 4, 602 → 272 MB at B = 8; larger batches keep the 350 MB table pinned: 596–608 MB) | 4.6× smaller | no proof (mostly the CUDA driver context) | n/a | not decided | n/a |
 | Binary + libraries | 703.5 MB | **498.6 KB** | **1,411× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
@@ -37,12 +37,12 @@ the single-stream path with speculative decoding, prompt 0 only, prefill include
 
 | N | Ollama tok/s | qe tok/s | ratio | Ollama tok/J | qe tok/J |
 |---|---|---|---|---|---|
-| 1 | 63.4 | 95.6 | 1.51 | 0.318 | 0.489 |
-| 2 | 108.2 | 174.9 | 1.62 | 0.545 | 0.896 |
-| 4 | 140.3 | 327.2 | 2.33 | 0.707 | 1.652 |
-| 8 | 164.9 | 559.7 | 3.39 | 0.838 | 2.844 |
-| 16 | 427.4 | 924.4 | 2.16 | 2.246 | 4.675 |
-| 32 | 254.9 | 1200.7 | 4.71 | 2.026 | 6.097 |
+| 1 | 63.4 | 95.6 | 1.51 | 0.318 | 0.491 |
+| 2 | 108.2 | 175.2 | 1.62 | 0.545 | 0.892 |
+| 4 | 140.3 | 327.5 | 2.33 | 0.707 | 1.656 |
+| 8 | 164.9 | 560.3 | 3.40 | 0.838 | 2.834 |
+| 16 | 427.4 | 922.9 | 2.16 | 2.246 | 4.677 |
+| 32 | 254.9 | 1199.1 | 4.70 | 2.026 | 6.075 |
 
 Long context (single stream, `--raw` prompt of repeated words, 128 generated tokens; f16 KV): attention reads
 147 KB of K/V per position per token, and the one-CTA-per-head attention kernel was latency-bound, not
