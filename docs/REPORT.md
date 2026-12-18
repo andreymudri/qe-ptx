@@ -462,6 +462,12 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   13–15% faster than three serial GEMMs in `test_gemm`, but the engine already runs k and v on side branches beside q:
   B = 8 537.0 → 539.6, B = 16 927.3 → 929.9, B = 32 1194.0 → 1191.2 (5 interleaved runs), within noise. Not used.
   Nor a larger split for the 4096 × 4096 matrices at B = 16 (split 4: q 38.9 → 40.5 µs, o 34.6 → 36.8 µs).
+  `gemm_gu` at B = 32 (36% of a step) is not short of warps: its loop is 1,013 SASS instructions per block, 576 of
+  them FP32 (the float operations the exact matvec order fixes), so the FMA pipe alone needs ~1,150 cycles per
+  warp-block, about as long as the 56.6 MB of gate/up take from memory. 4-warp CTAs (32 rows, 166 registers, 3 CTAs
+  = 12 warps per SM, bit-identical) measured 256.6 / 261.2 vs 254.8 / 254.6 µs (QE_PROFILE) and 1200.5 vs 1221.3
+  tok/s end to end (5 interleaved runs). Moving half of the int32 → f32 conversions from the biased FADD to
+  `cvt.rn.f32.s32` (exact; the XU pipe carries only the 64 scale I2Fs) was slower too: 253.4 / 256.6 vs 245.2 / 248.2 µs.
 - Batched prefill shares prompt prefixes: a sequence whose prompt starts like an earlier one copies that sequence's
   K/V for the common positions (one device copy per layer) instead of computing them, in dependency levels (copies,
   then the sequence's own positions; ties go to the shallowest source, since each level with rows costs a pass over
