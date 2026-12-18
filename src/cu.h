@@ -14,6 +14,7 @@ typedef struct {
     CUfunction embed_q4k, rmsnorm_q8, q8_act, qk_norm_rope, attn_decode, argmax_step;
     CUfunction attn_prefill_r2w2, attn_prefill_r2w2_kv8; // two rows x two heads per CTA, shared K/V loads (tools/gen_attnr.py)
     CUfunction attn_decode_w2;   // two heads of a kv group per CTA (tools/gen_attnw.py)
+    CUfunction attn_decode_w1, attn_decode_kv8_w1, attn_decode_leaf_w1, attn_prefill_r2, attn_prefill_r2_kv8;   // dynamic shared scores: ctx > 4096
     int attn_r2;                 // k_attn uses it (prefill), before attn_w2
     int attn_w2;                 // k_attn uses it (prefill)
     CUfunction qk_norm_rope_leaf, attn_decode_leaf;   // tree-speculation leaf rows (tools/gen_leaf.py)

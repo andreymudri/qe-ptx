@@ -10,6 +10,8 @@ typedef struct {
 } DevLayer;
 
 #define QE_NGRAPH 7   // batch sizes 1, 2, 4, 8, 16, 32, 64
+// positions per sequence: attention keeps a head's scores in shared memory (4160 + 4 ctx' <= 65,536 bytes)
+#define QE_CTX_MAX 15344
 
 typedef struct {
     Cu cu;
@@ -58,7 +60,7 @@ int engine_load(Engine *e, const char *model_path, int ctx, int bmax);
 int engine_ctx(Engine *e, int ctx);
 // engine_load returns while the weights still upload (unless QE_NOPIPE, --serve or --attach); the first single-stream
 // prefill runs each layer as its weights land. Generation entry points call this; load_s is set when it completes.
-void engine_upload_join(Engine *e);   // allocate / grow to ctx slots (<= 4096)
+void engine_upload_join(Engine *e);   // allocate / grow to ctx slots (<= QE_CTX_MAX)
 // Single sequence. Stops early at EOS if stop_eos. Returns number generated.
 // on_token (may be NULL) is called per generated token; it forces a per-token sync.
 int engine_generate(Engine *e, const int *prompt, int n_prompt, int n_gen, int stop_eos, int *out,

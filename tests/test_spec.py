@@ -31,6 +31,20 @@ for i, p in enumerate(PROMPTS[:3]):   # the long-context graphs (two rows per CT
     ok = a == b and len(a) > 100
     fails += not ok
     print(f"prompt {i} ids, long-context steps{' from position 100' if i == 1 else ''}, ctx 2048: {'ok' if ok else 'FAIL'}")
+# past ctx 4,096 the attention kernels keep their scores in dynamic shared memory sized for ctx (the *_w1 variants of
+# tools/gen_attnw.py, the tree leaf's included; attn_prefill_r2 for steps): same ids as at the request's own ctx
+for i, p in enumerate(PROMPTS[:2]):
+    a = next(l for l in qe(p, 200, False, True, ["--ctx", "8192"]).splitlines() if l.startswith("ids:"))
+    b = next(l for l in qe(p, 200, False, True).splitlines() if l.startswith("ids:"))
+    ok = a == b and len(a) > 100
+    fails += not ok
+    print(f"prompt {i} ids at ctx 8192: {'ok' if ok else 'FAIL'}")
+args = [os.path.join(ROOT, "qe"), "--batch", "2", "-n", "160", "--bench", "--ids"] + sum([["-p", p] for p in PROMPTS[:2]], []) + sys.argv[1:]
+big = lambda x: [l for l in subprocess.run(args + x, capture_output=True, cwd=ROOT, check=True).stdout.decode("utf-8", "replace").splitlines() if l.startswith("ids[")]
+a, b = big(["--ctx", "6000"]), big([])
+ok = a == b and len(a) == 2
+fails += not ok
+print(f"--batch 2 ids at ctx 6000: {'ok' if ok else 'FAIL'}")
 for n in (1, 2):   # no speculative step at n = 1; one at n = 2
     a, b = (next(l for l in qe(PROMPTS[0], n, ns, True).splitlines() if l.startswith("ids:")) for ns in (False, True))
     ok = a == b and len(a.split()) == n + 1

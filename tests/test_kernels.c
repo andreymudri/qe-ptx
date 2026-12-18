@@ -246,13 +246,14 @@ int main(int argc, char **argv) {
             if (!same) fails++;
             free(a2);
         }
-        for (int big = 0; big < 2; big++) {   // ctx 512, then 2048 (shared memory past its 8 KB floor, positions to 2,040)
-        const int CX = big ? 2048 : CTX;
+        for (int big = 0; big < 3; big++) {   // ctx 512, 2048 (shared memory past its 8 KB floor, positions to 2,040), then
+        // 6000 (past 4,096: attn_prefill_r2 / _kv8, one head per CTA, against attn_decode_w1 / attn_decode_kv8_w1)
+        const int CX = big == 2 ? 6000 : big ? 2048 : CTX;
         {   // attn_prefill_r2w2 (two rows x two heads per CTA, used by prefill) must equal attn_decode bit for bit, q8
             // output included: rows 0,1 share a slot (one pass, shared loads), rows 2,3 are in two slots (two passes),
             // row 4 is alone (odd row count); positions from 3 to 333 (short and multi-pass loops)
             enum { NR = 5 };
-            const int pos[NR] = {big ? 1900 : 300, big ? 1901 : 301, big ? 2040 : 332, big ? 1500 : 200, 3}, slot[NR] = {0, 0, 0, 1, 1};
+            const int pos[NR] = {big == 2 ? 5900 : big ? 1900 : 300, big == 2 ? 5901 : big ? 1901 : 301, big == 2 ? 5990 : big ? 2040 : 332, big == 2 ? 4500 : big ? 1500 : 200, 3}, slot[NR] = {0, 0, 0, 1, 1};
             CUdeviceptr kc2 = cu_alloc((size_t)2 * 2 * CX * KVD), vc2 = cu_alloc((size_t)2 * 2 * CX * KVD);
             uint16_t *k2 = malloc((size_t)2 * 2 * CX * KVD), *v2 = malloc((size_t)2 * 2 * CX * KVD);
             for (size_t i = 0; i < (size_t)2 * CX * KVD; i++) { k2[i] = f32_to_fp16(rnd()); v2[i] = f32_to_fp16(rnd()); }
@@ -273,7 +274,7 @@ int main(int argc, char **argv) {
                 cu_d2h(b, qo->q, nq); cu_d2h(b + nq, qo->d, nd); cu_d2h(b + nq + nd, qo->s, nd);
             }
             int same = !memcmp(oa, ob, 4 * nq) && !memcmp(ba, bb, nq + 2 * nd);
-            printf("%-34s %s\n", big ? "attn_prefill_r2w2 == decode, ctx 2048" : "attn_prefill_r2w2 == attn_decode", same ? "ok" : "FAIL");
+            printf("%-34s %s\n", big == 2 ? "attn_prefill_r2 == decode_w1, 6000" : big ? "attn_prefill_r2w2 == decode, ctx 2048" : "attn_prefill_r2w2 == attn_decode", same ? "ok" : "FAIL");
             if (!same) fails++;
             free(k2); free(v2); free(qh);
             {   // attn_prefill_r2w2_kv8 == attn_decode_kv8 bit for bit (int8 rows of KVD values + KVD/32 f16 scales),
@@ -298,7 +299,7 @@ int main(int argc, char **argv) {
                 }
                 cu.kv8 = 0;
                 int same8 = !memcmp(oa, ob, 4 * nq) && !memcmp(ba, bb, nq + 2 * nd);
-                printf("%-34s %s\n", big ? "attn_prefill_r2w2_kv8 == kv8, 2048" : "attn_prefill_r2w2_kv8 == kv8", same8 ? "ok" : "FAIL");
+                printf("%-34s %s\n", big == 2 ? "attn_prefill_r2_kv8 == kv8_w1, 6000" : big ? "attn_prefill_r2w2_kv8 == kv8, 2048" : "attn_prefill_r2w2_kv8 == kv8", same8 ? "ok" : "FAIL");
                 if (!same8) fails++;
                 free(k8); free(v8);
             }

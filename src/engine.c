@@ -440,7 +440,7 @@ static void enqueue_layer(Engine *e, int B, CUdeviceptr state, int head, int l, 
         prof(e, "mm_v");
         }
     }
-    if (head && B == 1 && !cu->kv8 && !getenv("QE_NOFUSE") && !getenv("QE_NOFUSE2")) {   // rope + attention, one launch
+    if (head && B == 1 && !cu->kv8 && ctx <= 4096 && !getenv("QE_NOFUSE") && !getenv("QE_NOFUSE2")) {   // rope + attention, one launch
         k_attn_rope(cu, B, ctx, e->q, e->k, e->v, L->q_norm, L->k_norm, e->rope, state, e->kc[l], e->vc[l], c->eps,
                     c->n_head, c->n_kv, 1.0f / sqrtf((float)HD), &e->hq, e->att);
         prof(e, "attn_rope");
@@ -752,8 +752,8 @@ static CUgraphExec lgraph_for(Engine *e, int B, int mode) {   // mode 1: rows sh
 // KV cache, RoPE table, prompt and history buffers for ctx positions per sequence. Sized per request by the CLI
 // (prompt + tokens to generate), so a short chat does not reserve 4096 slots of KV. Re-sizing drops the graphs.
 int engine_ctx(Engine *e, int ctx) {
-    if (ctx > 4096) {
-        fprintf(stderr, "ctx > 4096 not supported by attn_decode (shared-memory scores)\n");
+    if (ctx > QE_CTX_MAX) {
+        fprintf(stderr, "ctx %d > %d not supported (attention keeps a head's scores in 64 KB of shared memory)\n", ctx, QE_CTX_MAX);
         engine_upload_join(e);   // pipelined load: the caller exits on this error
         return -1;
     }
@@ -768,6 +768,19 @@ int engine_ctx(Engine *e, int ctx) {
         for (int i = 0; i < 10; i++) if (e->pre[i]) { CK(cuGraphExecDestroy(e->pre[i])); e->pre[i] = 0; }
     } else {
         e->kc = calloc(c->n_layer, sizeof(CUdeviceptr)); e->vc = calloc(c->n_layer, sizeof(CUdeviceptr));
+    }
+    {   // the KV cache must fit in what is free (after freeing the old one): say how far it can go
+        size_t fr, tot, row = e->cu.kv8 ? (size_t)(KVD + KVD / 16) : (size_t)2 * KVD, per = 2 * (size_t)c->n_layer * row * bmax;
+        CK(cuMemGetInfo(&fr, &tot));
+        size_t need = per * ctx + ((size_t)64 << 20), have = fr;   // + rope, history and staging (< 64 MiB)
+        if (need > have) {
+            long fit = have > ((size_t)64 << 20) ? (long)((have - ((size_t)64 << 20)) / per) : 0;
+            fprintf(stderr, "ctx %d x %d sequence%s: the %s KV cache needs %zu MiB, %zu MiB of VRAM free: ctx <= %ld fits%s\n",
+                    ctx, bmax, bmax > 1 ? "s" : "", e->cu.kv8 ? "int8" : "f16", need >> 20, have >> 20, fit,
+                    e->cu.kv8 ? "" : " (--kv8 halves the cache)");
+            engine_upload_join(e);
+            return -1;
+        }
     }
     e->ctx = ctx;
     e->cu.leaf = bmax == 1 && !e->cu.kv8 && !getenv("QE_NOTREE");   // tree speculation (single stream, f16 cache)

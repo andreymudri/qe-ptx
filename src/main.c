@@ -105,7 +105,7 @@ int main(int argc, char **argv) {
     Engine e;
     if (engine_load(&e, model, 0, batch)) return 1;
     e.cu.kv8 = kv8; (void)exact;   // before engine_ctx allocates the KV cache and captures the graphs
-    const int cap = 4096;
+    const int cap = QE_CTX_MAX;
     size_t fr, tot;
     if (batch == 1 && nprompts == 1) {
         int *p = malloc(sizeof(int) * cap), *out = malloc(sizeof(int) * (n + 1));

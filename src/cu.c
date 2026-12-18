@@ -40,6 +40,13 @@ void cu_modules(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv
     if (r != CUDA_SUCCESS) { fprintf(stderr, "PTX JIT failed:\n%s\n", log); exit(1); }
 #define F(f) CK(cuModuleGetFunction(&cu->f, cu->mod, #f))
     F(embed_q4k); F(rmsnorm_q8); F(q8_act); F(qk_norm_rope); F(attn_decode); F(argmax_step); F(qk_norm_rope_kv8); F(attn_decode_kv8); F(attn_rope); F(attn_decode_w2); F(attn_prefill_r2w2); F(attn_prefill_r2w2_kv8);
+    F(attn_decode_w1); F(attn_decode_kv8_w1); F(attn_decode_leaf_w1); F(attn_prefill_r2); F(attn_prefill_r2_kv8);
+    CK(cuFuncSetAttribute(cu->attn_prefill_r2, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536));
+    CK(cuFuncSetAttribute(cu->attn_prefill_r2_kv8, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536));
+    CK(cuFuncSetAttribute(cu->attn_decode_w2, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536));
+    CK(cuFuncSetAttribute(cu->attn_decode_w1, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536));
+    CK(cuFuncSetAttribute(cu->attn_decode_kv8_w1, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536));
+    CK(cuFuncSetAttribute(cu->attn_decode_leaf_w1, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536));
     CK(cuFuncSetAttribute(cu->attn_prefill_r2w2, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536));
     CK(cuFuncSetAttribute(cu->attn_prefill_r2w2_kv8, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536)); F(qk_norm_rope_leaf); F(attn_decode_leaf);
 #undef F
@@ -135,21 +142,35 @@ void k_qk_norm_rope(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr k, CUdevi
 }
 void k_attn(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr kc, CUdeviceptr vc, CUdeviceptr state, CUdeviceptr out,
             int nh, int nkv, float scale, const Q8Buf *oq) {
-    unsigned a = nkv, g = nh / nkv, c = ctx;
+    unsigned a = nkv, g = nh / nkv, c = ctx, c4 = (c + 3) & ~3u;
     CUdeviceptr zq = 0, xq = oq ? oq->q : zq, xd = oq ? oq->d : zq, xs = oq ? oq->s : zq;
-    if (cu->kv8 && !(cu->attn_r2 && 2 * (128 + 8 * ((c + 3) & ~3u)) <= 65536))
-        L(attn_decode_kv8, nh, B, 256, &q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs);
-    else if (cu->attn_r2 && 2 * (128 + 8 * ((c + 3) & ~3u)) <= 65536) {   // (int8 cache: attn_prefill_r2w2_kv8)
+    int r2 = cu->attn_r2 && 2 * (128 + 8 * c4) <= 65536, w2 = cu->attn_w2 && 2 * (4160 + 4 * c4) <= 65536;
+    // ctx 4,081-8,176: two rows of one head per CTA; prefill keeps the two-heads kernel while it fits (ctx <= 7,152:
+    // 6,720-token prefill 11.66 s vs 11.93 s), speculative steps take this one (decode at ctx 6,800: 59.9 -> 68.7 tok/s)
+    if (cu->attn_r2 && !r2 && !w2 && 128 + 8 * c4 <= 65536) {
+        unsigned rows = B; void *args[] = {&q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs, &rows};
+        CK(cuLaunchKernel(cu->kv8 ? cu->attn_prefill_r2_kv8 : cu->attn_prefill_r2, nh, (B + 1) / 2, 1, 256, 1, 1, 128 + 8 * c4, cu->st, args, NULL));
+        return;
+    }
+    // past ctx 4,096 (the static score arrays): the same kernels with dynamic shared memory sized for ctx
+    // (tools/gen_attnw.py, W = 1; 4160 + 4 ctx' bytes, ctx <= QE_CTX_MAX)
+    void *args1[] = {&q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs};
+    if (cu->kv8 && !r2) {
+        if (c > 4096) CK(cuLaunchKernel(cu->attn_decode_kv8_w1, nh, B, 1, 256, 1, 1, 4160 + 4 * c4, cu->st, args1, NULL));
+        else L(attn_decode_kv8, nh, B, 256, &q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs);
+    }
+    else if (r2) {   // (int8 cache: attn_prefill_r2w2_kv8)
         // two rows x two heads (of a kv group) per CTA: the rows share every K/V load, the heads share them through L1
         // (tools/gen_attnr.py); shared memory 2 * (128 + max(8 ctx', 8192)) bytes, so ctx <= 4,080
         unsigned rows = B, sm = 8 * ((c + 3) & ~3u); sm = 2 * (128 + (sm > 8192 ? sm : 8192));
         void *args[] = {&q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs, &rows};
         CK(cuLaunchKernel(cu->kv8 ? cu->attn_prefill_r2w2_kv8 : cu->attn_prefill_r2w2, nh / 2, (B + 1) / 2, 1, 512, 1, 1, sm, cu->st, args, NULL));
     }
-    else if (cu->attn_w2) {   // two heads of a group per CTA, shared memory sized for ctx (<= 41,088 B; tools/gen_attnw.py)
+    else if (w2) {   // two heads of a group per CTA, shared memory sized for ctx (2 (4160 + 4 ctx') B; tools/gen_attnw.py)
         void *args[] = {&q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs};
         CK(cuLaunchKernel(cu->attn_decode_w2, nh / 2, B, 1, 512, 1, 1, 2 * (4160 + 4 * ((c + 3) & ~3u)), cu->st, args, NULL));
     }
+    else if (c > 4096) CK(cuLaunchKernel(cu->leaf ? cu->attn_decode_leaf_w1 : cu->attn_decode_w1, nh, B, 1, 256, 1, 1, 4160 + 4 * c4, cu->st, args1, NULL));
     else if (cu->leaf) L(attn_decode_leaf, nh, B, 256, &q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs);
     else L(attn_decode, nh, B, 256, &q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs);
 }
