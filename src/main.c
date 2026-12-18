@@ -9,10 +9,10 @@
 // wait for SIGINT/SIGTERM (keeps ~4.7 GB of VRAM). --attach: map a running server's weights instead of uploading them
 // (same model file and qe build, else a normal load with a warning); the output is identical. Stop the server only
 // when no attached client is running.
-// --eco[=MHz]: lock the GPU core clock to <= MHz (default 1350) for this run with `sudo -n nvidia-smi -lgc 300,MHz`
+// --eco[=MHz]: lock the GPU core clock to <= MHz (default 1200) for this run with `sudo -n nvidia-smi -lgc 300,MHz`
 // and reset it with `nvidia-smi -rgc` on exit or on a fatal signal. Decode is DRAM-bound, so the lower clock costs
-// little speed and saves a lot of power (results/power.json: 1350 MHz single 76.0 tok/s at 0.619 tok/J vs 79.1 at
-// 0.401 stock). Without passwordless sudo it warns and runs at stock clocks. -rgc resets to the driver default, so a
+// little speed and saves a lot of power (results/power.json: 1200 MHz single 91.2 tok/s at 0.798 tok/J vs 99.1 at
+// 0.509 stock; B = 32 8.26 tok/J, the sweep's best). Without passwordless sudo it warns and runs at stock clocks. -rgc resets to the driver default, so a
 // clock lock set before the run is not kept.
 #include "engine.h"
 #include <signal.h>
@@ -82,7 +82,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--json")) json = 1;
         else if (!strcmp(argv[i], "--kv8")) kv8 = 1;
         else if (!strcmp(argv[i], "--exact")) exact = 1;
-        else if (!strcmp(argv[i], "--eco")) eco = 1350;
+        else if (!strcmp(argv[i], "--eco")) eco = 1200;
         else if (!strcmp(argv[i], "--serve")) serve = 1;
         else if (!strcmp(argv[i], "--attach")) qe_resident = 2;
         else if (!strncmp(argv[i], "--eco=", 6) && atoi(argv[i] + 6) >= 300) eco = atoi(argv[i] + 6);

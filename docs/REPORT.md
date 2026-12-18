@@ -298,11 +298,12 @@ costs 8.0% for +57% (0.798 tok/J, 2.49× Ollama's stock 0.321); the best single-
 would gain too. Single-stream decode stays close to memory-bound down to ~1200 MHz (−8% speed for −36% clock; the
 speculative steps add some compute); batched decode follows the core clock.
 
-`qe --eco[=MHz]` applies this per run: it locks the SM clock to ≤ 1350 MHz (or the given value) with
+`qe --eco[=MHz]` applies this per run: it locks the SM clock to ≤ 1200 MHz (or the given value) with
 `sudo -n nvidia-smi -lgc 300,<MHz>` before loading and resets it (`-rgc`) on exit and on fatal signals (checked:
 clocks back to 1875 MHz after a normal exit and after SIGINT; without passwordless sudo it warns and runs at stock
-clocks). Measured in the sweep above (≤ 1350 MHz): 93.8 tok/s single-stream at ~125 W (0.75 tok/J), against
-99.1 tok/s at ~195 W stock.
+clocks). Measured in the sweep above (≤ 1200 MHz): 91.2 tok/s single-stream at ~114 W (0.80 tok/J), against
+99.1 tok/s at ~195 W stock. The default was 1350 MHz until the 2026-12-18 re-measurement: 1200 gives the best B = 32
+tok/J (8.26) and 98% of the best single-stream tok/J (≤ 1000 MHz: 0.806, but −10% speed against 1200).
 
 ## Where the ceilings come from
 
