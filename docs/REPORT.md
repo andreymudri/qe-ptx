@@ -106,7 +106,10 @@ Drafting 7 tokens into 8-row steps (the GEMM path), or drafting on 1-token match
 In-graph profile (`QE_PROFILE=1` now runs 100 warm-up steps and averages 20: a single cold step read the gate/up
 kernel at 154 µs against 139 µs inside the decode graph). At B = 1 a step is 12.5 ms: gate/up 140 µs (405 GB/s),
 down 89 µs (391 GB/s), output 1.24 ms (410 GB/s), q/k/v with RMSNorm 45 µs and o 30 µs (316–329 GB/s, ~4 µs launch
-ramp each), attention 8 µs, RMSNorm 6 µs per layer. A gate/up kernel that streams both matrices in one loop (twice
+ramp each), attention 8 µs, RMSNorm 6 µs per layer. The argmax (one CTA of 1024 threads over 151,936 logits) did one
+dependent load per loop iteration; 16 independent loads per thread (`tools/gen_argmax.py`, same lowest-index-on-ties
+result, tested with a same-thread tie, a NaN and a last-element max) take it from 26 to 15.5 µs: 80.43 → 80.51 tok/s
+one pass per token, higher in all 6 interleaved runs. A gate/up kernel that streams both matrices in one loop (twice
 the loads in flight) measured the same 139 µs inside the graph and was dropped. At B = 1 the board also runs at
 its 200 W cap (SW power cap throttle, 1815–1860 MHz).
 
@@ -210,7 +213,9 @@ Changing the model would move W and P; the proofs are about this model's weights
 - About 1,650 lines of C (including the tokenizer and GGUF reader) on the CUDA driver API (no runtime, cuBLAS or
   llama.cpp). Kernels are 911 lines of hand-written PTX (`src/kernels.ptx`) plus three PTX generators: the int8
   tensor-core GEMMs (`tools/gen_mma.py` → `src/kernels_mma.ptx`), the matvecs and weight repack (`tools/gen_ord.py`
-  → `src/kernels_mv.ptx`) and the int8-KV attention (`tools/gen_kv8.py`). All are embedded as cubins with `.incbin`.
+  → `src/kernels_mv.ptx`) and the int8-KV attention (`tools/gen_kv8.py`); `tools/gen_attn.py`, `gen_fuse.py`,
+  `gen_attnw.py` and `gen_argmax.py` patch `src/kernels.ptx` in place. All are embedded as LZMA-compressed cubins
+  (`.incbin`).
 - Weights are repacked once at upload into an interleaved layout (`tools/gen_ord.py`): 32 rows per group, each
   block stored chunk-major, so a warp's 16-byte loads cover 512 contiguous bytes in the matvec and an 8-row mma
   fragment 128 contiguous bytes in the GEMM. Same byte count; the repack runs on the GPU during the upload.

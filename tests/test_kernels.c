@@ -252,6 +252,8 @@ int main(int argc, char **argv) {
     // 6. argmax_step: logits with a known max; prompt forcing
     int V = c->vocab; float *lg = malloc(4 * V); for (int i = 0; i < V; i++) lg[i] = rnd();
     lg[98765] = 5.0f; lg[123] = 5.0f; // tie -> lowest index 123
+    lg[123 + 1024 * 5] = 5.0f;        // a tie the same thread sees later in its unrolled loads (tools/gen_argmax.py)
+    lg[77] = NAN;                     // never selected
     CUdeviceptr lgd = cu_alloc(4 * V); cu_h2d(lgd, lg, 4 * V);
     CUdeviceptr hist = cu_alloc(4 * CTX), prompt = cu_alloc(4 * CTX);
     int pr[8] = {0, 0, 0, 0, 0, 0, 0, 4242};
@@ -264,6 +266,9 @@ int main(int argc, char **argv) {
     cu_d2h(sg, state, 16); ok = ok && sg[1] == 7 && sg[0] == 4242;          // pos 7 < 8: forced prompt[7]
     k_argmax_step(&cu, 1, CTX, lgd, V, state, prompt, hist); CK(cuStreamSynchronize(cu.st));
     cu_d2h(sg, state, 16); ok = ok && sg[1] == 8 && sg[0] == 123;           // free-running
+    float big = 6.0f; cu_h2d(lgd + 4 * (size_t)(V - 1), &big, 4);           // unique max at the last element
+    k_argmax_step(&cu, 1, CTX, lgd, V, state, prompt, hist); CK(cuStreamSynchronize(cu.st));
+    cu_d2h(sg, state, 16); ok = ok && sg[1] == 9 && sg[0] == V - 1;
     printf("%-34s %s\n", "argmax_step (ties, forcing)", ok ? "ok" : "FAIL"); if (!ok) fails++;
 
     printf("%s: %d failure(s)\n", fails ? "FAILED" : "ALL KERNELS OK", fails);
