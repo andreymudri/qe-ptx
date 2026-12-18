@@ -47,16 +47,20 @@ ptxcheck:
 	$(CUDA)/bin/ptxas -arch=sm_75 src/kernels_mma.ptx -o /dev/null
 	$(CUDA)/bin/ptxas -arch=sm_75 src/kernels_mv.ptx -o /dev/null
 
-# fast tests (GPU kernels + tokenizer); the CPU-reference greedy test is `make test-ref` (~90 s)
+# fast tests (GPU kernels + tokenizer); the CPU-reference greedy test is `make test-ref` (~90 s). QE_FA=0: the f16
+# cache's fp32 attention kernels (the default is the tensor-core ones, tools/gen_fa.py)
 test: qe build/test_tokenizer build/test_kernels build/test_gemm ptxcheck
 	python3 -I tests/tok_cases.py | build/test_tokenizer $(MODEL)
 	build/test_kernels $(MODEL) src/kernels.ptx src/kernels_mma.ptx src/kernels_mv.ptx
 	build/test_gemm $(MODEL) src/kernels.ptx src/kernels_mma.ptx src/kernels_mv.ptx
 	python3 -I tests/test_fused.py
+	QE_FA=0 python3 -I tests/test_fused.py
 	python3 -I tests/test_engine.py
 	python3 -I tests/test_engine.py --kv8
 	python3 -I tests/test_prefill.py
+	QE_FA=0 python3 -I tests/test_prefill.py
 	python3 -I tests/test_spec.py
+	QE_FA=0 python3 -I tests/test_spec.py
 	python3 -I tests/test_spec.py --kv8
 	python3 -I tests/test_resident.py
 

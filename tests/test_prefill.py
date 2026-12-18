@@ -44,7 +44,7 @@ for k in (90, 420):   # int8 cache: prefill attention runs attn_prefill_r2w2_kv8
     ok = single == step and len(single) == 24
     fails += not ok
     print(f"{k:3d} words --kv8: prefill == stepwise over 24 tokens: {'ok' if ok else 'FAIL'}")
-# tensor-core attention (the f16 cache's default past ctx 8,176; forced at short ctx with QE_ATTNLONG=1): prefill quads of 4 rows, steps of one row,
+# tensor-core attention (the f16 cache's default; forced here, also under QE_FA=0): prefill quads of 4 rows, steps of one row,
 # batched steps (one pass per slot in a quad), and the nested-prefix batch below
 FA = dict(os.environ, QE_FA="1", QE_ATTNLONG="1")
 for k in (90, 420):

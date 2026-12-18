@@ -46,7 +46,7 @@ typedef struct {
     UpRun *up; double t_load0; int pipe_waited;   // pipelined load: upload still running after engine_load returns
     CUdeviceptr pbuf, pf_last;   // pipelined prefill: chunks 1.. residual streams + states; last prompt row's x
     // prefill pairs: the second chunk's residual stream, state, scratch, split-K workspace and stream (prefill_pair_graph)
-    struct { CUdeviceptr x, q, k, v, att, gbuf, ubuf, state, ws; Q8Buf hq, hx; CUstream st; CUevent evf, evk, evj; CUgraphExec g; } p2;
+    struct { CUdeviceptr x, q, k, v, att, gbuf, ubuf, state, ws, asc; Q8Buf hq, hx; CUstream st; CUevent evf, evk, evj; CUgraphExec g; } p2;
     CUevent kv_rec, kv_wait;   // enqueue_layer: record after the K/V write / wait before attention (prefill pairs)
     CUevent *wev;   // [2 * layer]: around each layer's upload wait in the pipelined prefill (excluded from prefill time)
 } Engine;

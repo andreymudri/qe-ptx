@@ -590,6 +590,7 @@ static void swap_pair(Engine *e) {
     Q8Buf t = e->hq; e->hq = e->p2.hq; e->p2.hq = t;
     t = e->hx; e->hx = e->p2.hx; e->p2.hx = t;
     CUdeviceptr w = e->cu.ws; e->cu.ws = e->p2.ws; e->p2.ws = w;
+    w = e->cu.asc; e->cu.asc = e->p2.asc; e->p2.asc = w;   // attn_fa's partials (0 = none)
     CUstream s = e->cu.st; e->cu.st = e->p2.st; e->p2.st = s;
     e->cu.set ^= 1;
 }
@@ -600,6 +601,7 @@ static CUgraphExec prefill_pair_graph(Engine *e) {
     e->p2.x = cu_alloc(4 * B * D); e->p2.q = cu_alloc(4 * B * QD); e->p2.k = cu_alloc(4 * B * KVD); e->p2.v = cu_alloc(4 * B * KVD);
     e->p2.att = cu_alloc(4 * B * QD); e->p2.gbuf = cu_alloc(4 * B * F); e->p2.ubuf = cu_alloc(4 * B * F);
     e->p2.hq = cu_q8_alloc(B * (F > QD ? F : QD)); e->p2.hx = cu_q8_alloc(B * D); e->p2.state = cu_alloc(16 * B); e->p2.ws = cu_alloc(cu->ws_bytes);
+    if (cu->fa && !e->p2.asc) e->p2.asc = cu_alloc((size_t)528 * (B + 4) * c->n_head * ((e->ctx + 2047) / 2048));
     CK(cuStreamCreate(&e->p2.st, CU_STREAM_NON_BLOCKING));
     CK(cuEventCreate(&e->p2.evf, CU_EVENT_DISABLE_TIMING)); CK(cuEventCreate(&e->p2.evk, CU_EVENT_DISABLE_TIMING));
     CK(cuEventCreate(&e->p2.evj, CU_EVENT_DISABLE_TIMING));
@@ -627,7 +629,7 @@ static int pair_on(void) { static int v = -1; if (v < 0) v = !getenv("QE_NOPAIR"
 // capture the prefill graphs that prefill() will use for npre rows, outside any timing
 static void prefill_capture(Engine *e, int npre) {
     if (npre >= PF_ROWS) prefill_graph(e, PF_ROWS);
-    if (npre >= 2 * PF_ROWS && pair_on() && !e->cu.asc) prefill_pair_graph(e);
+    if (npre >= 2 * PF_ROWS && pair_on() && (!e->cu.asc || e->cu.fa)) prefill_pair_graph(e);
     if (npre % PF_ROWS) prefill_graph(e, prefill_rows(npre % PF_ROWS));
 }
 // Pipelined load (engine_load returned while the weights upload): the first PF_PIPE chunks run un-captured, layer by
@@ -678,7 +680,7 @@ static void prefill(Engine *e, int ns, const int *const *p, const int *np, const
             nc = 0; cur = st; m = 0;
             continue;
         }
-        if (m == PF_ROWS && pair_on() && !e->cu.asc && !npend) { memcpy(pend, cur, sizeof pend); npend = 1; m = 0; continue; }
+        if (m == PF_ROWS && pair_on() && (!e->cu.asc || e->cu.fa) && !npend) { memcpy(pend, cur, sizeof pend); npend = 1; m = 0; continue; }
         if (npend && m == PF_ROWS) {   // two full chunks: one pair graph
             CK(cuMemcpyHtoDAsync(e->pstate, pend, sizeof pend, e->cu.st));
             CUgraphExec g = prefill_pair_graph(e);
@@ -760,15 +762,18 @@ int engine_ctx(Engine *e, int ctx) {
     if (ctx <= e->ctx) return 0;
     const Qwen3Cfg *c = &e->w.c;
     const int HD = c->head_dim, KVD = c->n_kv * HD, bmax = e->bmax;
-    // past QE_CTX_SHARED, attention keeps its scores in global memory: one ctx'-float slice per (row, head) for every
-    // activation row (as many as e->att holds); the prefill pairs, which would share it, are off then. The one-row
-    // shared-memory kernels would go to 15,344, but two rows per CTA (attn_prefill_r2_long) beat them: 9,342-token
-    // prompt, prefill 31.3 -> 24.8 s, decode 45.4 -> 54.5 tok/s (at 6,565 tokens the shared kernels win, 11.7 vs 13.5 s)
-    const int lng = ctx > QE_CTX_SHARED || getenv("QE_ATTNLONG");
+    // Attention: the f16 cache runs the tensor-core kernels (tools/gen_fa.py) at every ctx, their partials in cu.asc.
+    // Against the fp32 kernels: 15,346-token prompt, prefill 51.2 -> 17.7 s, decode 37.4 -> 69.3 tok/s; 9,342: 20.5 ->
+    // 8.9 s, 58.3 -> 85.6; 6,565: 11.5 -> 5.7 s, 64.4 -> 84.4; 2,411: 2.31 -> 1.82 s; bench prompt 0 decode 96.9 ->
+    // 99.7 tok/s; B = 32 (256 tokens) 6.73 -> 6.47 s; llama.cpp greedy agreement 52 / 37 / 56 -> 52 / 37 / 64 tokens.
+    // QE_FA=0 or --kv8: the fp32 kernels, scores in shared memory up to QE_CTX_SHARED and past it (or QE_ATTNLONG=1)
+    // in cu.asc, one ctx'-float slice per (row, head) for every activation row (as many as e->att holds; the prefill
+    // pairs, which would share it, are off then): two rows per CTA (attn_prefill_r2_long) beat the one-row shared
+    // kernels past 8,176 (9,342-token prompt: prefill 31.3 -> 24.8 s, decode 45.4 -> 54.5 tok/s; at 6,565 tokens the
+    // shared ones win, 11.7 vs 13.5 s).
+    const int fa = !e->cu.kv8 && !(getenv("QE_FA") && !atoi(getenv("QE_FA")));
+    const int lng = fa || ctx > QE_CTX_SHARED || getenv("QE_ATTNLONG");
     const size_t arows = (bmax < PF_ROWS ? PF_ROWS : bmax) + 1;   // + 1: attn_prefill_r2_long's slices are row pairs
-    // tensor-core attention past QE_CTX_SHARED (f16 cache; tools/gen_fa.py; QE_FA=0: the fp32 _long kernels): 15,346-
-    // token prompt, prefill 51.2 -> 17.7 s, decode 37.4 -> 69.3 tok/s (9,342: 20.5 -> 8.9 s, 58.3 -> 85.6 tok/s)
-    const int fa = lng && !e->cu.kv8 && !(getenv("QE_FA") && !atoi(getenv("QE_FA")));
     if (e->ctx) {   // grow: free the old buffers and every captured graph (they hold the old pointers)
         for (int l = 0; l < c->n_layer; l++) { CK(cuMemFree(e->kc[l])); CK(cuMemFree(e->vc[l])); }
         CK(cuMemFree(e->rope)); CK(cuMemFree(e->prompt)); CK(cuMemFree(e->hist));
@@ -777,6 +782,7 @@ int engine_ctx(Engine *e, int ctx) {
         for (int i = 0; i < 10; i++) if (e->pre[i]) { CK(cuGraphExecDestroy(e->pre[i])); e->pre[i] = 0; }
         if (e->p2.g) { CK(cuGraphExecDestroy(e->p2.g)); e->p2.g = 0; }
         if (e->cu.asc) { CK(cuMemFree(e->cu.asc)); e->cu.asc = 0; }
+        if (e->p2.asc) { CK(cuMemFree(e->p2.asc)); e->p2.asc = 0; }
     } else {
         e->kc = calloc(c->n_layer, sizeof(CUdeviceptr)); e->vc = calloc(c->n_layer, sizeof(CUdeviceptr));
     }

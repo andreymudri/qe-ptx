@@ -13,6 +13,14 @@ def qe(prompt, n, nospec, bench, extra=()):
     args = [os.path.join(ROOT, "qe"), "-p", prompt, "-n", str(n)] + (["--bench", "--ids"] if bench else []) + list(extra) + sys.argv[1:]
     return subprocess.run(args, capture_output=True, text=True, cwd=ROOT, check=True, env=env).stdout
 fails = 0
+def setenv(**kv):   # set, returning what to restore (the suite also runs under QE_FA=0)
+    old = {k: os.environ.get(k) for k in kv}
+    os.environ.update(kv)
+    return old
+def restore(old):
+    for k, v in old.items():
+        if v is None: os.environ.pop(k, None)
+        else: os.environ[k] = v
 for i, p in enumerate(PROMPTS):
     for bench in (True, False):
         a, b = qe(p, 200, False, bench), qe(p, 200, True, bench)
@@ -41,16 +49,15 @@ for i, p in enumerate(PROMPTS[:2]):
     print(f"prompt {i} ids at ctx 6000: {'ok' if ok else 'FAIL'}")
     # past ctx 8,176 the scores go to global memory (the *_long kernels, prefill pairs off), as at ctx 8192
     # (prompt 1: its speculative steps take the two-row kernel from the first step, QE_R2POS=0)
-    if i == 1: os.environ["QE_R2POS"] = "0"
-    os.environ["QE_FA"] = "0"   # (the tensor-core kernels of the f16 cache are checked below)
-    a = next(l for l in qe(p, 200, False, True, ["--ctx", "8192"]).splitlines() if l.startswith("ids:"))
-    os.environ.pop("QE_R2POS", None); del os.environ["QE_FA"]
+    old = setenv(QE_FA="0", **({"QE_R2POS": "0"} if i == 1 else {}))   # (the f16 cache's tensor-core kernels: below)
+    a, b = (next(l for l in qe(p, 200, False, True, x).splitlines() if l.startswith("ids:")) for x in (["--ctx", "8192"], []))
+    restore(old)
     ok = a == b
     fails += not ok
     print(f"prompt {i} ids, scores in global memory: {'ok' if ok else 'FAIL'}")
-# tensor-core attention (the f16 cache's default past ctx 8,176; forced at short ctx by QE_ATTNLONG=1; --kv8 runs the above):
-# speculative steps (2-8 rows in quads) == one row per step, and each sequence of a batch == its single-stream run
-os.environ.update(QE_FA="1", QE_ATTNLONG="1")
+# tensor-core attention (the f16 cache's default, also under QE_FA=0 here; --kv8 runs the above): speculative steps
+# (2-8 rows in quads) == one row per step, and each sequence of a batch == its single-stream run
+old = setenv(QE_FA="1", QE_ATTNLONG="1")
 fa1 = []
 for i, p in enumerate(PROMPTS[:2]):
     a, b = (next(l for l in qe(p, 160, ns, True).splitlines() if l.startswith("ids:")) for ns in (False, True))
@@ -59,7 +66,7 @@ for i, p in enumerate(PROMPTS[:2]):
     print(f"prompt {i} ids, attn_fa, speculative == plain: {'ok' if ok else 'FAIL'}")
 args = [os.path.join(ROOT, "qe"), "--batch", "2", "-n", "160", "--bench", "--ids"] + sum([["-p", p] for p in PROMPTS[:2]], []) + sys.argv[1:]
 fb = [l.split(":", 1)[1].split() for l in subprocess.run(args, capture_output=True, cwd=ROOT, check=True).stdout.decode("utf-8", "replace").splitlines() if l.startswith("ids[")]
-for k in ("QE_FA", "QE_ATTNLONG"): del os.environ[k]
+restore(old)
 ok = fb == fa1 and len(fb) == 2
 fails += not ok
 print(f"--batch 2, attn_fa, == single-stream: {'ok' if ok else 'FAIL'}")
@@ -69,9 +76,9 @@ a, b = big(["--ctx", "6000"]), big([])
 ok = a == b and len(a) == 2
 fails += not ok
 print(f"--batch 2 ids at ctx 6000: {'ok' if ok else 'FAIL'}")
-os.environ.update(QE_ATTNLONG="1", QE_FA="0")   # forced at ctx 6000 (QE_ATTNLONG=1)
-a = big(["--ctx", "6000"])
-del os.environ["QE_ATTNLONG"]; del os.environ["QE_FA"]
+old = setenv(QE_ATTNLONG="1", QE_FA="0")   # forced at ctx 6000 (QE_ATTNLONG=1)
+a, b = big(["--ctx", "6000"]), big([])
+restore(old)
 ok = a == b
 fails += not ok
 print(f"--batch 2 ids, scores in global memory: {'ok' if ok else 'FAIL'}")
@@ -134,8 +141,9 @@ fails += not ok
 print(f"8-row steps: {'ok' if ok else 'FAIL'} ({st[0].strip() if st else 'no stats line'})")
 # tree speculation (f16 cache): a leaf row checks an alternative first draft token; on the counting prompt some are
 # taken (a taken leaf adds its own next token, and its scratch K/V becomes the position's; dropping that copy
-# (QE_TREE_NOCOPY=1) or reading the cache row instead of the scratch row breaks the ids comparisons above)
-if "--kv8" not in sys.argv[1:]:
+# (QE_TREE_NOCOPY=1) or reading the cache row instead of the scratch row breaks the ids comparisons above). The fp32
+# attention kernels only (QE_FA=0): the tensor-core ones have no tree
+if "--kv8" not in sys.argv[1:] and os.environ.get("QE_FA") == "0":
     o = subprocess.run([os.path.join(ROOT, "qe"), "-p", PROMPTS[0], "-n", "200", "--bench"] + sys.argv[1:], capture_output=True,
                        text=True, cwd=ROOT, check=True, env=dict(os.environ, QE_SPECSTAT="1")).stderr
     st = [l for l in o.splitlines() if "tree leaves" in l]
