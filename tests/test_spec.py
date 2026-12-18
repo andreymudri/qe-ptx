@@ -26,5 +26,13 @@ for n in (1, 2):   # no speculative step at n = 1; one at n = 2
     ok = a == b and len(a.split()) == n + 1
     fails += not ok
     print(f"-n {n} ids: {'ok' if ok else 'FAIL'}")
+# the embedded n-gram table loads and its drafts are taken and accepted on ordinary prose (not only on repeats)
+o = subprocess.run([os.path.join(ROOT, "qe"), "-p", PROMPTS[3], "-n", "200", "--bench"] + sys.argv[1:], capture_output=True,
+                   text=True, cwd=ROOT, check=True, env=dict(os.environ, QE_SPECSTAT="1")).stderr
+st = [l for l in o.splitlines() if "n-gram table" in l]
+nums = [int(w) for w in st[0].replace(",", " ").split() if w.isdigit()] if st else []
+ok = len(nums) == 4 and nums[0] > 1000 and nums[1] > 1000 and nums[2] >= 5 and nums[3] >= 3
+fails += not ok
+print(f"n-gram drafts: {'ok' if ok else 'FAIL'} ({st[0].strip() if st else 'no stats line'})")
 print("speculative decode test" + (" " + " ".join(sys.argv[1:]) if sys.argv[1:] else "") + ":", "PASS" if not fails else "FAIL")
 sys.exit(fails != 0)

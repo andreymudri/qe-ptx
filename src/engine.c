@@ -149,30 +149,73 @@ int engine_serve(Engine *e, const char *model) {
 }
 
 // Single-stream speculative decoding by prompt lookup: draft tokens are what followed the latest earlier occurrence of
-// the last n tokens (n = 4..1) of prompt + output; one step of 1 + d rows (slot 0, positions pos..pos+d) checks them.
+// the last n tokens (n = 4..2) of prompt + output; else the n-gram table's chain (below); else the most frequent
+// follower of the last token in the text. One step of 1 + d rows (slot 0, positions pos..pos+d) checks them.
 // Rows are independent and bit-identical to single-row steps, so the output is exactly the plain greedy one; a
 // rejected row's K/V is rewritten by the step that next reaches its position, before any row attends to it.
 #define SPEC_ROWS 4
+// n-gram draft table (tools/gen_ngram.py, embedded after the cubins): the most frequent next token after 1 or 2
+// tokens in qe's own output on 592 prompts unrelated to the bench's. Sorted keys, binary search.
+static uint32_t ng_n1, ng_n2, *ng_k1, *ng_v1, *ng_v2; static uint64_t *ng_k2; static int ng_off, ng_last;
+static const uint8_t *ng_keys(const uint8_t *p, const uint8_t *e, uint32_t n, uint32_t *k32, uint64_t *k64) {
+    uint64_t x = 0;   // n varint deltas of sorted keys
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t v = 0; int sh = 0;
+        do { if (p >= e || sh > 63) return NULL; v |= (uint64_t)(*p & 127) << sh; sh += 7; } while (*p++ & 128);
+        x += v;
+        if (k32) k32[i] = (uint32_t)x; else k64[i] = x;
+    }
+    return p;
+}
+static const uint8_t *ng_vals(const uint8_t *p, const uint8_t *e, uint32_t n, uint32_t *v) {
+    if (!p || (size_t)(e - p) < 3 * (size_t)n) return NULL;   // n 3-byte token ids
+    for (uint32_t i = 0; i < n; i++, p += 3) v[i] = p[0] | p[1] << 8 | (uint32_t)p[2] << 16;
+    return p;
+}
+static void ngram_load(const uint8_t *p, size_t n) {
+    const uint8_t *e = p + n; uint32_t n1, n2;
+    if (n < 8) return;
+    memcpy(&n1, p, 4); memcpy(&n2, p + 4, 4); p += 8;
+    ng_k1 = malloc(4 * (size_t)n1 + 1); ng_v1 = malloc(4 * (size_t)n1 + 1); ng_k2 = malloc(8 * (size_t)n2 + 1); ng_v2 = malloc(4 * (size_t)n2 + 1);
+    p = ng_keys(p, e, n1, ng_k1, NULL); p = ng_vals(p, e, n1, ng_v1);
+    if (p) p = ng_keys(p, e, n2, NULL, ng_k2);
+    if (ng_vals(p, e, n2, ng_v2)) ng_n1 = n1, ng_n2 = n2;   // else no table: drafts fall back to the text
+}
+static int ngram_next(int a, int b) {   // next token after (a, b), else after b, else -1
+    uint64_t k = (uint64_t)a * 151936 + (uint64_t)b; uint32_t lo = 0, hi = ng_n2;
+    while (lo < hi) { uint32_t m = (lo + hi) / 2; if (ng_k2[m] < k) lo = m + 1; else hi = m; }
+    if (lo < ng_n2 && ng_k2[lo] == k) return (int)ng_v2[lo];
+    lo = 0; hi = ng_n1;
+    while (lo < hi) { uint32_t m = (lo + hi) / 2; if (ng_k1[m] < (uint32_t)b) lo = m + 1; else hi = m; }
+    return lo < ng_n1 && ng_k1[lo] == (uint32_t)b ? (int)ng_v1[lo] : -1;
+}
 static int spec_draft(const int *h, int n, int *d) {
-    for (int m = n - 1 < 4 ? n - 1 : 4; m >= 1; m--)
+    for (int m = n - 1 < 4 ? n - 1 : 4; m >= 2; m--)
         for (int j = n - m - 1; j >= 0; j--) {
             int k = 0; while (k < m && h[j + k] == h[n - m + k]) k++;
             if (k < m) continue;
-            if (m == 1) {   // a single-token match drafts 1 token (2-row step): the most frequent follower of the
-                int f[256], nf = 0, best = h[j + 1], bc = 0;   // last token's latest 256 occurrences, latest on ties
-                for (int i = j; i >= 0 && nf < 256; i--) if (h[i] == h[n - 1]) f[nf++] = h[i + 1];
-                for (int x = 0; x < nf; x++) {
-                    int c = 0; for (int y = 0; y < nf; y++) c += f[y] == f[x];
-                    if (c > bc) bc = c, best = f[x];
-                }
-                d[0] = best;
-                return 1;
-            }
             int len = SPEC_ROWS - 1, a = n - (j + m);
             if (len > a) len = a;
             memcpy(d, h + j + m, sizeof(int) * len);
             return len;
         }
+    ng_last = 0;
+    if (!ng_off && n >= 2) {   // a chain of 3 drafts a 4-row step; 1 or 2 draft a 2-row step
+        int k = 0, a = h[n - 2], b = h[n - 1];
+        for (; k < SPEC_ROWS - 1; k++) { int t = ngram_next(a, b); if (t < 0) break; d[k] = t; a = b; b = t; }
+        if (k) return ng_last = 1, k == SPEC_ROWS - 1 ? k : 1;
+    }
+    for (int j = n - 2; j >= 0; j--) {
+        if (h[j] != h[n - 1]) continue;   // 1 token (2-row step): the most frequent follower of the last token's
+        int f[256], nf = 0, best = h[j + 1], bc = 0;   // latest 256 occurrences, latest on ties
+        for (int i = j; i >= 0 && nf < 256; i--) if (h[i] == h[n - 1]) f[nf++] = h[i + 1];
+        for (int x = 0; x < nf; x++) {
+            int c = 0; for (int y = 0; y < nf; y++) c += f[y] == f[x];
+            if (c > bc) bc = c, best = f[x];
+        }
+        d[0] = best;
+        return 1;
+    }
     return 0;
 }
 
@@ -191,7 +234,7 @@ static void *lz_thread(void *a) {
     for (uint32_t i = 0; i < h[0]; i++) raw += h[1 + i];
     uint32_t pr = h[1 + h[0]];
     lz_img = aligned_alloc(16, raw);
-    if (h[0] != 3 || !lzma_dec((const uint8_t *)qe_ptx + hl, (size_t)(qe_ptx_end - qe_ptx) - hl, lz_img, raw,
+    if (h[0] != 4 || !lzma_dec((const uint8_t *)qe_ptx + hl, (size_t)(qe_ptx_end - qe_ptx) - hl, lz_img, raw,
                                pr & 255, pr >> 8 & 255, pr >> 16 & 255)) {
         fprintf(stderr, "qe: corrupt embedded kernels\n"); exit(1);
     }
@@ -202,6 +245,7 @@ static void *cu_init_thread(void *a) {
     cu_ctx(&e->cu);
     pthread_join(lz_th, NULL);
     cu_modules(&e->cu, (const char *)lz_img, (const char *)lz_img + h[1], (const char *)lz_img + h[1] + h[2]);
+    ngram_load(lz_img + h[1] + h[2] + h[3], h[4]);
     free(lz_img); lz_img = NULL;   // cuModuleLoadData copied the images
     return NULL;
 }
@@ -747,6 +791,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
     { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); e->first_token_unix = ts.tv_sec + ts.tv_nsec * 1e-9; }
     if (e->pbuf) { CK(cuMemFree(e->pbuf)); e->pbuf = 0; }   // pipelined prefill's extra chunks (idle: ev1 passed)
     int n = 1, spec = !getenv("QE_NOSPEC") && n_gen > 1;
+    ng_off = getenv("QE_NONGRAM") != NULL; int ng_steps = 0, ng_acc = 0;
     if (spec) {
         int *h = malloc(sizeof(int) * (size_t)(np + n_gen + SPEC_ROWS)), d[SPEC_ROWS], st4[4 * SPEC_ROWS], a[SPEC_ROWS];
         memcpy(h, prompt, sizeof(int) * np);
@@ -756,6 +801,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
         int stop = stop_eos && out[0] == tok_eos(e->tok);
         while (n < n_gen && !stop) {
             int P = np + n - 1, nd = spec_draft(h, np + n, d);   // h[np + n - 1] = out[n - 1] is at position P
+            ng_steps += ng_last;
             if (P + 1 + nd >= e->ctx) nd = e->ctx - P - 2 > 0 ? e->ctx - P - 2 : 0;
             int R = nd == 0 ? 1 : nd == 1 ? 2 : 4;
             for (int i = 0; i < R; i++) {   // rows past the draft repeat the last one (same slot, position, values)
@@ -772,9 +818,11 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
                 if (on_token) on_token(e, a[i]);
                 stop = stop_eos && a[i] == tok_eos(e->tok);
                 if (i < nd && a[i] != d[i]) break;
+                ng_acc += ng_last && i < nd;
             }
         }
         free(h);
+        if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] n-gram table: %u + %u contexts, %d drafted steps, %d tokens accepted\n", ng_n1, ng_n2, ng_steps, ng_acc);
     } else if (on_token || stop_eos) {
         CK(cuStreamSynchronize(cu->st));
         int t; cu_d2h(&t, e->hist + 4 * np, 4); out[0] = t;
