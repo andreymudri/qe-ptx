@@ -154,6 +154,9 @@ int engine_serve(Engine *e, const char *model) {
 // Rows are independent and bit-identical to single-row steps, so the output is exactly the plain greedy one; a
 // rejected row's K/V is rewritten by the step that next reaches its position, before any row attends to it.
 #define SPEC_ROWS 4
+// rows a step may run: speculative steps add draft rows (single stream: up to SPEC_ROWS; batches of <= 8: up to 4 per
+// sequence, at most 32), so logits, state and history are sized for that many rows
+static int spec_rmax(int bmax) { return bmax <= 8 ? 4 * bmax : bmax; }
 // n-gram draft table (tools/gen_ngram.py, embedded after the cubins): the most frequent next token after 1 or 2
 // tokens in qe's own output on 592 prompts unrelated to the bench's. Sorted keys, binary search.
 static uint32_t ng_n1, ng_n2, *ng_k1, *ng_v1, *ng_v2; static uint64_t *ng_k2; static int ng_off, ng_last;
@@ -609,7 +612,7 @@ static void prefill(Engine *e, int ns, const int *const *p, const int *np, const
 
 static CUgraphExec graph_for(Engine *e, int B) {
     int i = 0; while (i < QE_NGRAPH && GRAPH_B[i] != B) i++;
-    if (i == QE_NGRAPH || (B > e->bmax && B > SPEC_ROWS)) { fprintf(stderr, "batch %d unsupported (bmax %d)\n", B, e->bmax); exit(1); }
+    if (i == QE_NGRAPH || B > spec_rmax(e->bmax)) { fprintf(stderr, "batch %d unsupported (bmax %d)\n", B, e->bmax); exit(1); }
     if (!e->step[i]) {
         CUgraph graph;
         CK(cuStreamBeginCapture(e->cu.st, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
@@ -653,7 +656,7 @@ int engine_ctx(Engine *e, int ctx) {
             rope[(p * (HD / 2) + i) * 2] = (float)cos(th); rope[(p * (HD / 2) + i) * 2 + 1] = (float)sin(th);
         }
     e->rope = cu_alloc(sizeof(float) * 2 * ctx * (HD / 2)); cu_h2d(e->rope, rope, sizeof(float) * 2 * ctx * (HD / 2)); free(rope);
-    size_t hb = bmax < SPEC_ROWS ? SPEC_ROWS : bmax;   // argmax_step row r uses prompt/hist r (speculative steps)
+    size_t hb = spec_rmax(bmax);   // argmax_step row r uses prompt/hist r (speculative steps)
     e->prompt = cu_alloc(4 * hb * ctx); e->hist = cu_alloc(4 * hb * ctx);
     graph_for(e, 1);
     return 0;
@@ -741,7 +744,7 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     size_t B = bmax < PF_ROWS ? PF_ROWS : bmax;   // activation rows: prefill runs up to PF_ROWS positions at once
     e->x = cu_alloc(4 * B * D); e->q = cu_alloc(4 * B * QD); e->k = cu_alloc(4 * B * KVD); e->v = cu_alloc(4 * B * KVD);
     e->att = cu_alloc(4 * B * QD); e->gbuf = cu_alloc(4 * B * F); e->ubuf = cu_alloc(4 * B * F);
-    int lb = bmax < SPEC_ROWS ? SPEC_ROWS : bmax;   // single-stream speculative steps run up to SPEC_ROWS rows of slot 0
+    int lb = spec_rmax(bmax);   // speculative steps run up to spec_rmax rows
     e->logits = cu_alloc(4 * (size_t)lb * c->vocab);
     e->hq = cu_q8_alloc((int)B * (F > QD ? F : QD));
     e->state = cu_alloc(16 * (size_t)lb); e->pstate = cu_alloc(16 * PF_ROWS);
@@ -850,6 +853,68 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
     return n;
 }
 
+// Batched speculative decoding (graph batches of <= 4, where a step is bound by reading the weights): every sequence
+// drafts as in single-stream (spec_draft) and one step runs all sequences' rows (slot s, positions len-1 .. len-1+d),
+// at most QE_BSPEC_ROWS rows (default 4 per sequence for B <= 2, else 2), padded to a graph size by repeating the
+// last row. Drafts are cut largest first when over the budget. Measured (bench prompts, 256 tokens): B = 2 152 -> 165
+// tok/s, B = 4 274 -> 282; at B = 8 every row budget was slower (16 rows: 505 -> 442), as the batch finishes with its
+// slowest sequence and a draft is accepted ~25% of the time against +7% (4 -> 8 rows) to +27% (8 -> 16) per step. Rows are bit-identical to single-row steps, so the output is
+// the plain greedy one. argmax_step writes row r's token to hist row r, not slot s, so the tokens are kept on the host.
+static void bspec_run(Engine *e, int B, const int *const *prompts, const int *np, int n_gen, int *out) {
+    Cu *cu = &e->cu; int ctx = e->ctx, rmax = spec_rmax(e->bmax);
+    int cap = getenv("QE_BSPEC_ROWS") ? atoi(getenv("QE_BSPEC_ROWS")) : B <= 2 ? 4 * B : 2 * B;
+    if (cap > rmax) cap = rmax;
+    if (cap < B) cap = B;
+    int **h = malloc(sizeof(int *) * B), *len = malloc(sizeof(int) * B), *ng = calloc(B, sizeof(int)), *nd = malloc(sizeof(int) * B);
+    int *dd = malloc(sizeof(int) * B * SPEC_ROWS), *st = malloc(16 * (size_t)rmax), *a = malloc(sizeof(int) * rmax);
+    ng_off = getenv("QE_NONGRAM") != NULL;
+    for (int s = 0; s < B; s++) {
+        h[s] = malloc(sizeof(int) * (size_t)(np[s] + n_gen + SPEC_ROWS)); memcpy(h[s], prompts[s], sizeof(int) * np[s]); len[s] = np[s];
+    }
+    long nsteps = 0, nrows = 0, ndraft = 0, nacc = 0;
+    for (;;) {
+        int tot = 0;
+        for (int s = 0; s < B; s++) {
+            if (ng[s] >= n_gen) { nd[s] = -1; continue; }
+            int k = spec_draft(h[s], len[s], dd + s * SPEC_ROWS), room = n_gen - ng[s] - 1;
+            if (k > room) k = room;   // no draft past the last token asked for (keeps len + k < ctx)
+            nd[s] = k; tot += 1 + k;
+        }
+        if (!tot) break;
+        while (tot > cap) {   // over the row budget: cut the longest draft (3 -> 1 -> 0)
+            int m = 0; for (int s = 1; s < B; s++) if (nd[s] > nd[m]) m = s;
+            int k = nd[m] > 1 ? 1 : 0; tot -= nd[m] - k; nd[m] = k;
+        }
+        int R = graph_round(tot), r = 0;
+        nsteps++; nrows += R;
+        for (int s = 0; s < B; s++)
+            for (int i = 0; i <= nd[s]; i++, r++) {
+                st[4 * r] = i ? dd[s * SPEC_ROWS + i - 1] : h[s][len[s] - 1];
+                st[4 * r + 1] = len[s] - 1 + i; st[4 * r + 2] = s; st[4 * r + 3] = np[s];
+            }
+        for (; r < R; r++) memcpy(st + 4 * r, st + 4 * (r - 1), 16);   // padding: same slot, position and values
+        CK(cuMemcpyHtoDAsync(e->state, st, 16 * (size_t)R, cu->st));
+        CK(cuGraphLaunch(graph_for(e, R), cu->st));
+        for (r = 0; r < tot; r++)
+            CK(cuMemcpyDtoHAsync(&a[r], e->hist + 4 * ((size_t)r * ctx + st[4 * r + 1] + 1), 4, cu->st));
+        CK(cuStreamSynchronize(cu->st));
+        r = 0;
+        for (int s = 0; s < B; s++) {
+            if (nd[s] < 0) continue;
+            for (int i = 0; i <= nd[s] && ng[s] < n_gen; i++) {   // a[r + i] follows row i; valid while rows match
+                out[(size_t)s * n_gen + ng[s]++] = h[s][len[s]++] = a[r + i];
+                if (i < nd[s] && a[r + i] != dd[s * SPEC_ROWS + i]) break;
+                nacc += i < nd[s];
+            }
+            ndraft += nd[s] > 0 ? nd[s] : 0;
+            r += 1 + nd[s];
+        }
+    }
+    if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] batch spec: %ld steps, %ld rows, %ld draft tokens, %ld accepted\n", nsteps, nrows, ndraft, nacc);
+    for (int s = 0; s < B; s++) free(h[s]);
+    free(h); free(len); free(ng); free(nd); free(dd); free(st); free(a);
+}
+
 void engine_generate_batch(Engine *e, int B, const int *const *prompts, const int *np, int n_gen, int *out, double *t_total) {
     engine_upload_join(e);
     int Bg = graph_round(B);   // graph batch; padding sequences repeat sequence 0
@@ -920,13 +985,17 @@ void engine_generate_batch(Engine *e, int B, const int *const *prompts, const in
             prefill(e, n, sp, sn, sj, ss);
         }
     }
-    for (int i = 0; i < steps; i++) CK(cuGraphLaunch(g, e->cu.st));
+    int bspec = !stepwise && !getenv("QE_NOSPEC") && Bg <= 4 && n_gen > 1;
+    if (bspec) bspec_run(e, B, prompts, np, n_gen, out);
+    else for (int i = 0; i < steps; i++) CK(cuGraphLaunch(g, e->cu.st));
     CK(cuEventRecord(ev1, e->cu.st));
     CK(cuEventSynchronize(ev1));
     float ms; CK(cuEventElapsedTime(&ms, ev0, ev1)); *t_total = ms * 1e-3;
     int *hist = malloc(sizeof(int) * (size_t)Bg * e->ctx);
-    cu_d2h(hist, e->hist, sizeof(int) * (size_t)Bg * e->ctx);
-    for (int s = 0; s < B; s++) memcpy(out + (size_t)s * n_gen, hist + (size_t)s * e->ctx + np[s], sizeof(int) * n_gen);
+    if (!bspec) {
+        cu_d2h(hist, e->hist, sizeof(int) * (size_t)Bg * e->ctx);
+        for (int s = 0; s < B; s++) memcpy(out + (size_t)s * n_gen, hist + (size_t)s * e->ctx + np[s], sizeof(int) * n_gen);
+    }
     free(st); free(pr); free(hist); free(pp); free(pn);
     free(j0); free(src); free(lev); free(sp); free(sn); free(ss); free(sj);
     cuEventDestroy(ev0); cuEventDestroy(ev1);

@@ -26,6 +26,17 @@ for n in (1, 2):   # no speculative step at n = 1; one at n = 2
     ok = a == b and len(a.split()) == n + 1
     fails += not ok
     print(f"-n {n} ids: {'ok' if ok else 'FAIL'}")
+# batched (B = 2, 3, 4): every sequence's ids against QE_NOSPEC=1 (one row per sequence per step), at the default row
+# budget and at the largest one (QE_BSPEC_ROWS=16: 3-token drafts for every sequence)
+for B in (2, 3, 4):
+    for rows in ("", "16"):
+        args = [os.path.join(ROOT, "qe"), "--batch", str(B), "-n", "160", "--bench", "--ids"] + sum([["-p", p] for p in PROMPTS[:B]], []) + sys.argv[1:]
+        run = lambda env: [l for l in subprocess.run(args, capture_output=True, cwd=ROOT, check=True, env=env).stdout.decode("utf-8", "replace").splitlines() if l.startswith("ids[")]
+        env = {k: v for k, v in os.environ.items() if k not in ("QE_NOSPEC", "QE_BSPEC_ROWS")}
+        a = run(dict(env, QE_BSPEC_ROWS=rows) if rows else env); b = run(dict(env, QE_NOSPEC="1"))
+        ok = a == b and len(a) == B and all(len(l.split()) == 161 for l in a)
+        fails += not ok
+        print(f"--batch {B}{' rows ' + rows if rows else ''} ids: {'ok' if ok else 'FAIL'}")
 # the embedded n-gram table loads and its drafts are taken and accepted on ordinary prose (not only on repeats)
 o = subprocess.run([os.path.join(ROOT, "qe"), "-p", PROMPTS[3], "-n", "200", "--bench"] + sys.argv[1:], capture_output=True,
                    text=True, cwd=ROOT, check=True, env=dict(os.environ, QE_SPECSTAT="1")).stderr
