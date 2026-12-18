@@ -3,7 +3,7 @@
  "uptime": " 20:46:42 up 6 days, 12:44,  1 user,  load average: 1.53, 1.27, 0.98",
  "n_predict": 256,
  "kv_cache": "f16",
- "binary_bytes": 666424,
+ "binary_bytes": 678824,
  "single": [
   {
    "load_s": 0.517,
