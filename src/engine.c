@@ -712,11 +712,15 @@ static CUgraphExec graph_for(Engine *e, int B) {
     }
     return e->step[i];
 }
-// Single-stream speculative steps past R2_POS: the rows (one sequence, consecutive positions) attend with
-// attn_prefill_r2w2, two rows per CTA sharing every K/V load, and without the tree leaf (its kernels and its pass of
-// its own cost more than it gains there). Bit-identical to the step graphs. Ctx 2,300: 81 -> 91 tok/s; short
-// contexts lose ~1%, the 512-thread CTAs being slower than attn_decode's while attention is small.
+// Speculative steps past R2_POS: the rows (consecutive positions of a sequence) attend with attn_prefill_r2w2, two
+// rows per CTA sharing every K/V load, and without the tree leaf (its kernels and its pass of its own cost more than
+// it gains there). Bit-identical to the step graphs. Single stream at ctx 2,300: 81 -> 91 tok/s; short contexts
+// lose ~1%, the 512-thread CTAs being slower than attn_decode's while attention is small.
 #define R2_POS 512
+static int r2_pos(const Engine *e) {
+    if (e->cu.kv8 || getenv("QE_NOR2")) return 1 << 30;
+    return getenv("QE_R2POS") ? atoi(getenv("QE_R2POS")) : R2_POS;
+}
 static CUgraphExec lgraph_for(Engine *e, int B) {
     int i = 0; while (i < QE_NGRAPH && GRAPH_B[i] != B) i++;
     if (B == 1) return graph_for(e, 1);
@@ -921,7 +925,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
         int lmax = getenv("QE_NOLONG") ? SPEC_ROWS - 1 : SPEC_LONG - 1;   // 8-row steps: long in-text matches
         // tree speculation: one leaf row checks an alternative first draft token (f16 KV: scratch row bmax * ctx)
         int tree = e->cu.leaf, srow = e->bmax * e->ctx;
-        int r2pos = e->bmax == 1 && !e->cu.kv8 && !getenv("QE_NOR2") ? (getenv("QE_R2POS") ? atoi(getenv("QE_R2POS")) : R2_POS) : 1 << 30;
+        int r2pos = r2_pos(e);
         memcpy(h, prompt, sizeof(int) * np);
         CK(cuStreamSynchronize(cu->st));
         cu_d2h(&h[np], e->hist + 4 * np, 4); out[0] = h[np];
@@ -1018,7 +1022,9 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
 // last row. Drafts are cut largest first when over the budget. Measured (bench prompts, 256 tokens): B = 2 152 -> 165
 // tok/s, B = 4 274 -> 282; B = 8 was slower then (16 rows: 505 -> 442, drafts accepted ~25%) and is faster since
 // the n-gram table and the 16-row GEMM (gemm_gu, two row groups): 537 -> 569 (B = 6: 401 -> 426); B = 16 with 32
-// rows is not (931 -> 749). Rows are bit-identical to single-row steps, so the output is
+// rows is not (931 -> 749). Once every running sequence is past R2_POS, the lstep graphs share K/V loads between
+// rows of a sequence (ctx ~1,400: B = 2 decode 167 -> 195 tok/s, B = 4 263 -> 306). Rows are bit-identical to
+// single-row steps, so the output is
 // the plain greedy one. argmax_step writes row r's token to hist row r, not slot s, so the tokens are kept on the host.
 static void bspec_run(Engine *e, int B, const int *const *prompts, const int *np, int n_gen, int *out) {
     Cu *cu = &e->cu; int ctx = e->ctx, rmax = spec_rmax(e->bmax);
@@ -1027,7 +1033,7 @@ static void bspec_run(Engine *e, int B, const int *const *prompts, const int *np
     if (cap < B) cap = B;
     int **h = malloc(sizeof(int *) * B), *len = malloc(sizeof(int) * B), *ng = calloc(B, sizeof(int)), *nd = malloc(sizeof(int) * B);
     int *dd = malloc(sizeof(int) * B * SPEC_ROWS), *st = malloc(16 * (size_t)rmax), *a = malloc(sizeof(int) * rmax);
-    ng_off = getenv("QE_NONGRAM") != NULL; ng_fb = 0;
+    ng_off = getenv("QE_NONGRAM") != NULL; ng_fb = 0; int r2pos = r2_pos(e);
     for (int s = 0; s < B; s++) {
         h[s] = malloc(sizeof(int) * (size_t)(np[s] + n_gen + SPEC_ROWS)); memcpy(h[s], prompts[s], sizeof(int) * np[s]); len[s] = np[s];
     }
@@ -1045,7 +1051,8 @@ static void bspec_run(Engine *e, int B, const int *const *prompts, const int *np
             int m = 0; for (int s = 1; s < B; s++) if (nd[s] > nd[m]) m = s;
             int k = nd[m] > 1 ? 1 : 0; tot -= nd[m] - k; nd[m] = k;
         }
-        int R = graph_round(tot), r = 0;
+        int R = graph_round(tot), r = 0, lng = 1;   // lstep graphs once every running sequence is past r2pos
+        for (int s = 0; s < B; s++) if (nd[s] >= 0 && len[s] - 1 < r2pos) lng = 0;
         nsteps++; nrows += R;
         for (int s = 0; s < B; s++)
             for (int i = 0; i <= nd[s]; i++, r++) {
@@ -1054,7 +1061,7 @@ static void bspec_run(Engine *e, int B, const int *const *prompts, const int *np
             }
         for (; r < R; r++) memcpy(st + 4 * r, st + 4 * (r - 1), 16);   // padding: same slot, position and values
         CK(cuMemcpyHtoDAsync(e->state, st, 16 * (size_t)R, cu->st));
-        CK(cuGraphLaunch(graph_for(e, R), cu->st));
+        CK(cuGraphLaunch(lng ? lgraph_for(e, R) : graph_for(e, R), cu->st));
         for (r = 0; r < tot; r++)
             CK(cuMemcpyDtoHAsync(&a[r], e->hist + 4 * ((size_t)r * ctx + st[4 * r + 1] + 1), 4, cu->st));
         CK(cuStreamSynchronize(cu->st));

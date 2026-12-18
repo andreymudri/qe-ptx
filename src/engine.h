@@ -32,7 +32,7 @@ typedef struct {
     CUdeviceptr state, prompt, hist;       // [bmax][4], [bmax][ctx], [bmax][ctx]
     CUdeviceptr pstate;                    // [64][4] prefill rows
     CUgraphExec step[QE_NGRAPH], pre[10];  // pre: prefill graphs for 2, 4, 8, 16, ..., 64 positions
-    CUgraphExec lstep[QE_NGRAPH];   // single-stream steps past R2_POS: prefill attention (rows share K/V), no tree leaf
+    CUgraphExec lstep[QE_NGRAPH];   // speculative steps past R2_POS: prefill attention (rows share K/V), no tree leaf
     int r2dec;                      // capturing an lstep graph
     double load_s;
     double first_token_unix;   // CLOCK_REALTIME when the first generated token was ready (engine_generate)

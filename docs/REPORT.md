@@ -95,6 +95,18 @@ cost 1.6% there, its leaf rows another 1%, and r2 + tree came out 88.6 vs 91.2 t
 
 \* measured with `QE_R2POS=0`.
 
+Batched speculation (B ≤ 8, each sequence's rows adjacent) uses the same graphs once every running sequence is past
+position 512. A row pair that straddles two sequences runs two passes. Decode only (total time at `-n 384` minus
+`-n 64`):
+
+| B | context | before | after |
+|---|---|---|---|
+| 2 | ~1,400 | 167.2 tok/s | 195.3 (+17%) |
+| 4 | ~1,400 | 263.2 | 306.3 (+16%) |
+| 8 | ~1,100 | 398.8 | 472.3 (+18%) |
+
+`test_spec` forces these graphs for B = 2, 3 and 4 against `QE_NOSPEC`.
+
 Short contexts lose, and the bench prompts never reach position 512. Always on, the mean dropped 99.51 → 98.32 with
 the threshold at 128 and → 99.24 at 256. The 512-thread CTA is slower than `attn_decode`'s while attention is small.
 Not kept:
