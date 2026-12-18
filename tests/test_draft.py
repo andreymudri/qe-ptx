@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+"""Draft-model speculation (--draft) must give exactly the plain greedy output (QE_NOSPEC=1): ids with --bench, and the
+streamed text without it. QE_DALWAYS=1 drafts with the model in every round without an in-text match (no rate choice),
+QE_DWIN=16 shifts the draft's window (it sees the last 16 prompt tokens), QE_DCHAIN=1 catches the draft up one step per
+position instead of in one prefill step. The draft's acceptance (QE_SPECSTAT) must stay high: a wrong draft forward
+pass (e.g. a kernel race on its shapes) keeps the output exact but drops the acceptance to ~0.
+The draft model: $QE_DRAFT_MODEL (default build/draft/Qwen3-0.6B-Q4_K_M.gguf); skipped when missing."""
+import os, re, subprocess, sys
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DRAFT = os.environ.get("QE_DRAFT_MODEL", os.path.join(ROOT, "build/draft/Qwen3-0.6B-Q4_K_M.gguf"))
+if not os.path.exists(DRAFT):
+    print(f"draft model {DRAFT} missing: skipped"); sys.exit(0)
+PROMPTS = ["Explain what a CPU cache is in two sentences.",
+           "Write a short story about a lighthouse keeper who finds a message in a bottle.",
+           "Write a Python function that prints a 5x5 multiplication table, then the same function in C."]
+def qe(prompt, n, env, extra=(), bench=True):
+    e = {k: v for k, v in os.environ.items() if not k.startswith("QE_D") and k != "QE_NOSPEC"}
+    e.update(env)
+    args = [os.path.join(ROOT, "qe"), "-p", prompt, "-n", str(n)] + (["--bench", "--ids"] if bench else []) + list(extra)
+    r = subprocess.run(args, capture_output=True, text=True, cwd=ROOT, check=True, env=e)
+    return r.stdout, r.stderr
+def ids(out): return next(l for l in out.splitlines() if l.startswith("ids:"))
+fails = 0
+def check(name, ok):
+    global fails
+    fails += not ok
+    print(f"{name}: {'ok' if ok else 'FAIL'}")
+cases = [("default", {}, []), ("every round, window 16", {"QE_DALWAYS": "1", "QE_DWIN": "16"}, []),
+         ("every round, chained catch-up", {"QE_DALWAYS": "1", "QE_DCHAIN": "1"}, []), ("--kv8", {}, ["--kv8"])]
+for i, p in enumerate(PROMPTS):
+    ref = ids(qe(p, 200, {"QE_NOSPEC": "1"})[0])
+    ref8 = ids(qe(p, 200, {"QE_NOSPEC": "1"}, ["--kv8"])[0])
+    for name, env, extra in cases:
+        out, err = qe(p, 200, dict(env, QE_SPECSTAT="1"), ["--draft", DRAFT] + extra)
+        check(f"prompt {i} ids, {name}", ids(out) == (ref8 if "--kv8" in extra else ref) and len(ref) > 100)
+        if name.startswith("every round"):
+            m = re.search(r"draft model: (\d+) steps, (\d+) drafts, (\d+) accepted", err)
+            ok = m is not None and int(m.group(1)) > 10 and int(m.group(3)) >= 0.2 * int(m.group(2))
+            check(f"prompt {i} draft acceptance, {name} ({m.group(3) if m else '?'} of {m.group(2) if m else '?'})", ok)
+a = qe(PROMPTS[1], 200, {}, ["--draft", DRAFT], bench=False)[0]
+b = qe(PROMPTS[1], 200, {"QE_NOSPEC": "1"}, bench=False)[0]
+check("prompt 1 streamed text", a == b and len(a) > 100)
+sys.exit(1 if fails else 0)

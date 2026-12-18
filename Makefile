@@ -3,6 +3,8 @@ CC      ?= gcc
 CFLAGS  ?= -O2 -march=native -Wall -Wno-unused-result
 CUDA    ?= /opt/cuda
 MODEL   ?= /var/lib/ollama/blobs/sha256-d3d1f4bba1791055f8906f95aa63fc80d03ddde9ae2ef8a78f46654892a8720b
+# draft model for --draft (tests/test_draft.py skips when missing): Qwen3-0.6B Q4_K_M, huggingface.co/unsloth/Qwen3-0.6B-GGUF
+DRAFT   ?= build/draft/Qwen3-0.6B-Q4_K_M.gguf
 
 SRC = src/main.c src/engine.c src/cu.c src/gguf.c src/tokenizer.c src/quant.c src/ref.c
 
@@ -66,6 +68,7 @@ test: qe build/test_tokenizer build/test_kernels build/test_gemm ptxcheck
 	python3 -I tests/test_spec.py --kv8
 	QE_FA=0 python3 -I tests/test_spec.py --kv8
 	python3 -I tests/test_resident.py
+	QE_DRAFT_MODEL=$(DRAFT) python3 -I tests/test_draft.py
 
 test-ref: build/test_ref
 	python3 -I tests/ref_case.py 0 | nice -n 19 build/test_ref $(MODEL) 32 8

@@ -49,12 +49,15 @@ typedef struct {
     // prefill pairs: the second chunk's residual stream, state, scratch, split-K workspace and stream (prefill_pair_graph)
     struct { CUdeviceptr x, q, k, v, att, gbuf, ubuf, state, ws, asc; Q8Buf hq, hx; CUstream st; CUevent evf, evk, evj; CUgraphExec g, gw; } p2;
     CUevent kv_rec, kv_wait;   // enqueue_layer: record after the K/V write / wait before attention (prefill pairs)
+    void *draft; int dk, dpos, doff, dwin;   // draft model (an Engine, single stream): dk drafts per step; dpos: its valid
+    // KV positions; it sees the history from doff on (the last dwin prompt tokens) at positions shifted by -doff
     CUevent *wev;   // [2 * layer]: around each layer's upload wait in the pipelined prefill (excluded from prefill time)
 } Engine;
 
 // qe --serve / --attach: 0 normal load, 1 load and export the weights (engine_serve), 2 map a server's weights
 // (falls back to a normal load if none matches). Set before engine_load.
 extern int qe_resident;
+extern int qe_pin_embd;   // the next engine_load keeps all of token_embd in mapped pinned memory (a draft model)
 int engine_serve(Engine *e, const char *model_path);   // export the arena, wait for SIGINT/SIGTERM/SIGHUP
 
 // ctx = KV slots per sequence; 0 defers the ctx-sized buffers to engine_ctx (e.g. after tokenizing the prompt)

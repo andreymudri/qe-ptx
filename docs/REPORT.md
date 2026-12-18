@@ -341,6 +341,79 @@ removed on SIGTERM). This is the analogue of Ollama keeping a model loaded. The 
 process start, which has to move the weights over PCIe. With a cold page cache (model evicted with `posix_fadvise(DONTNEED)`) load
 is 1.66 s against a disk floor of 1.40 s (5.02 GB at 3.6 GB/s through LUKS).
 
+## Draft-model speculation (`--draft`, 2026-12-18)
+
+`qe --draft build/draft/Qwen3-0.6B-Q4_K_M.gguf` loads a second engine with Qwen3-0.6B (Q4_K_M, the unsloth GGUF;
+same vocabulary) next to the 8B. The 0.6B drafts tokens and the 8B checks them in its usual 2-, 4- or 8-row
+speculative steps, so the output is still the 8B's plain greedy output (`tests/test_draft.py`: ids and streamed text
+against `QE_NOSPEC=1`, also with `--kv8`). Single stream only.
+
+Running the 0.6B needed three engine changes:
+- **Q6_K token_embd.** The 0.6B ties its output head to a Q6_K token_embd. A new `embed_q6k` kernel reads it, and the
+  tensor goes into the weight arena once, as the head.
+- **Group-2 attention.** The tensor-core attention kernels assume 4 query heads per kv head; the 0.6B has 2. They are
+  off for that model, which uses the fp32 kernels.
+- **The fused gate/up kernels and a race.** These kernels need split-K 1, which holds for the 8B's 4096 × 12288 but
+  not for 1024 × 3072, so they are skipped there. That also exposed a race. The un-captured pipelined prefill ran
+  up's GEMM on a side stream beside gate's, assuming split 1, so both wrote the same split-K workspace. It gave
+  nondeterministic garbage for the 0.6B (`QE_NOPAR=1` fixed it), and the side branch now requires split 1. The 8B's
+  ids are unchanged on all 8 long-prompt runs (f16 and `--kv8`, 2.4k–15k tokens).
+- **Result:** the 0.6B alone decodes at 512 tok/s (1.95 ms per token) and matches the CPU reference (`src/ref.c`)
+  token for token.
+
+How a round works:
+- The draft runs as its own engine, with its own CUDA context. `cu_use` switches the current context and the
+  transfer stream between the two engines.
+- Its token_embd stays in mapped pinned memory, and its one-row graph feeds itself on the device. `argmax_step`
+  takes prompt tokens below `n_prompt`, so one launch sequence of its graph drafts k tokens.
+- When the draft lags (accepted drafts and in-text rounds), it catches up with one prefill step over the missing
+  positions. That is ~1.1 one-row steps instead of one step per position.
+- Positions are cut back to the first rejected draft after every verification.
+- The draft sees only the last 1,024 prompt tokens (`QE_DWIN`), shifted to start at position 0. That bounds its
+  prefill and its attention, and it changes nothing for the exact output. Its attention reads as many K/V bytes per
+  position as the 8B's (8 kv heads × 128, 28 layers), so at 6.5k positions a draft step cost 5.2 ms.
+  - Without the window, 6,565-token prompt: the draft's own prefill took 3.5 s and decode fell to 27 tok/s.
+  - With the window: 73 tok/s.
+
+Which drafter runs each round:
+- An in-text match of 4+ tokens (prompt lookup) is drafted from the text, as before.
+- Otherwise the round goes to whichever mode measured more tokens per second: the draft model with k = 4, or the
+  n-gram table. Each mode keeps decayed sums of tokens and wall time.
+- An untried mode goes first, and the other mode runs every 32nd round.
+- The first draft round is not counted: it waits for the draft's prefill.
+
+Before this choice, an always-on draft lost on long documents. At 2.4k and 6.5k tokens it accepted only 18–20% of
+drafts, because the answer copies from the document and the n-gram drafts already cover that.
+
+Measured (256 tokens, bench prompts; long prompts 128 tokens; ids identical in every run):
+
+| prompt | n-gram only | `--draft` | change |
+|---|---|---|---|
+| bench 0 (CPU cache) | 101.0 tok/s | 133.5 | +32% |
+| bench 1 | 98.2 | 141.5 | +44% |
+| bench 2 | 105.1 | 115.5 | +10% |
+| long2k (2,411 tokens) | 93.5 | 90.3 | −3.4% |
+| long6k (6,565 tokens) | 84.7 | 80.5 | −5.0% |
+
+On the long prompts the loss is the exploration rounds plus the draft's prefill. With the draft loaded but never
+used (`QE_DMAX=0`), decode equals base (93.3 / 84.4).
+
+Drafts per round, always drafting (bench prompts 0/1/2):
+
+| k | 2 | 3 | 4 | 5 | 7 |
+|---|---|---|---|---|---|
+| tok/s | 120.5 / 125.2 / 112.1 | 129.5 / 144.6 / 117.4 | 130.5 / 148.9 / 114.7 | 129.5 / 144.8 / 111.3 | 122.5 / 139.4 / 99.2 |
+
+Cost of the draft:
+- VRAM: +456 MiB at a 103-position context (weights, a second CUDA context, the draft's K/V). `main.c` checks free
+  VRAM first and runs without the draft when it does not fit.
+- RSS: +310 MB (the draft's 127 MB token_embd pinned, its context).
+- Startup: spawn to exit with 2 tokens goes from 0.631 to 0.845 s (median of 5). The draft loads after the 8B's
+  upload finishes, because the loader's job list is shared.
+
+The acceptance check in `tests/test_draft.py` needs at least 20% of drafts accepted when drafting every round. With
+the gate/up race put back, the output stays exact but acceptance falls to 9.9%, and the check fails.
+
 ## Energy: clocks and power limits (`bench/power_sweep.sh`, `results/power.json`)
 
 At stock settings the card runs at its 200 W cap even for single-stream decode. Locking the SM clock

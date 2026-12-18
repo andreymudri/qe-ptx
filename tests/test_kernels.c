@@ -70,6 +70,7 @@ int main(int argc, char **argv) {
     int st[4] = {1234, 5, 0, 0}; CUdeviceptr state = cu_alloc(16); cu_h2d(state, st, 16);
 
     // 1. embedding
+    cu.emb6 = w.embd->type == GT_Q6_K;
     CUdeviceptr embd = cu_upload_tensor(w.embd), x = cu_alloc(4 * D);
     k_embed(&cu, 1, embd, D / 256, state, x); CK(cuStreamSynchronize(cu.st));
     float *xr = malloc(4 * D), *xg = malloc(4 * D); ref_embed(w.embd, 1234, xr); cu_d2h(xg, x, 4 * D);

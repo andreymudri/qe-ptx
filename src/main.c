@@ -17,6 +17,7 @@
 #include "engine.h"
 #include <signal.h>
 #include <stdio.h>
+#include <sys/stat.h>
 #include <stdlib.h>
 #include <string.h>
 #include <fcntl.h>
@@ -70,11 +71,13 @@ static char *chat(const char *p, int raw) {
 int main(int argc, char **argv) {
     const char *model = DEFAULT_MODEL, *prompts[64]; int nprompts = 0;
     int n = 256, ctx = 0, raw = 0, bench = 0, ids = 0, json = 0, batch = 1, kv8 = 0, exact = 0, eco = 0, serve = 0;
+    const char *draft = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-m") && i + 1 < argc) model = argv[++i];
         else if (!strcmp(argv[i], "-p") && i + 1 < argc && nprompts < 64) prompts[nprompts++] = argv[++i];
         else if (!strcmp(argv[i], "-n") && i + 1 < argc) n = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ctx") && i + 1 < argc) ctx = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--draft") && i + 1 < argc) draft = argv[++i];
         else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--raw")) raw = 1;
         else if (!strcmp(argv[i], "--bench")) bench = 1;
@@ -87,12 +90,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--attach")) qe_resident = 2;
         else if (!strncmp(argv[i], "--eco=", 6) && atoi(argv[i] + 6) >= 300) eco = atoi(argv[i] + 6);
         else {
-            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8] [--exact] [--eco[=MHz]] [--serve | --attach]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8] [--exact] [--eco[=MHz]] [--serve | --attach] [--draft model]\n", argv[0]);
             return 2;
         }
     }
     if (!nprompts) prompts[nprompts++] = "Hello! Who are you?";
     if (batch < 1 || batch > 64) { fprintf(stderr, "--batch must be 1..64\n"); return 2; }
+    if (draft && (batch > 1 || nprompts > 1)) fprintf(stderr, "[qe] --draft: single stream only; ignored\n");
     if (serve) {
         if (qe_resident) { fprintf(stderr, "--serve and --attach exclude each other\n"); return 2; }
         qe_resident = 1;
@@ -112,6 +116,28 @@ int main(int argc, char **argv) {
         char *text = chat(prompts[0], raw);
         int np = tok_encode(e.tok, text, 1, p, cap);
         if (engine_ctx(&e, ctx ? ctx : (np + n < cap ? np + n : cap))) return 1;
+        static Engine dr;
+        if (draft && !getenv("QE_NOSPEC")) {   // draft model for the speculative steps (output unchanged: the target verifies)
+            e.dwin = getenv("QE_DWIN") ? atoi(getenv("QE_DWIN")) : 1024;
+            int dctx = (np < e.dwin ? np : e.dwin) + n + 16;
+            struct stat sb; size_t fr0, tot0;
+            engine_upload_join(&e);   // the loader's job list is shared
+            CK(cuMemGetInfo(&fr0, &tot0));
+            // weights (<= the file) + f16 K/V (2 x 28 layers x 2 KB per position for qwen3 0.6B; 64 layers bound it)
+            // + context and activations
+            size_t need = stat(draft, &sb) ? 0 : (size_t)sb.st_size + (size_t)dctx * 64 * 4096 + ((size_t)320 << 20);
+            if (!need || fr0 < need) fprintf(stderr, "[qe] --draft: %s; continuing without it\n", need ? "not enough free VRAM" : "cannot stat the model");
+            else {
+                int res = qe_resident; qe_resident = 0; qe_pin_embd = 1;
+                if (engine_load(&dr, draft, 0, 1)) return 1;
+                qe_resident = res; qe_pin_embd = 0;
+                if (dr.w.c.vocab != e.w.c.vocab) { fprintf(stderr, "[qe] --draft: vocabulary differs\n"); return 1; }
+                if (engine_ctx(&dr, dctx)) return 1;
+                engine_upload_join(&dr);
+                cu_use(&e.cu);
+                e.draft = &dr; e.dk = getenv("QE_DK") ? atoi(getenv("QE_DK")) : 4;
+            }
+        }
         double tp, td;
         if (getenv("QE_TOP2")) setenv("QE_NOSPEC", "1", 1);   // the logits buffer then holds the last token's row
         int got = engine_generate(&e, p, np, n, !bench, out, &tp, &td, bench ? NULL : print_tok);

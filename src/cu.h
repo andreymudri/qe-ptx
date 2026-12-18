@@ -11,13 +11,14 @@ typedef struct {
     CUcontext ctx;
     CUstream st;
     CUmodule mod, mod_mma, mod_mv;
-    CUfunction embed_q4k, rmsnorm_q8, q8_act, qk_norm_rope, attn_decode, argmax_step;
+    CUfunction embed_q4k, embed_q6k, rmsnorm_q8, q8_act, qk_norm_rope, attn_decode, argmax_step;
     CUfunction attn_prefill_r2w2, attn_prefill_r2w2_kv8; // two rows x two heads per CTA, shared K/V loads (tools/gen_attnr.py)
     CUfunction attn_decode_w2;   // two heads of a kv group per CTA (tools/gen_attnw.py)
     CUfunction attn_decode_w1, attn_decode_kv8_w1, attn_decode_leaf_w1, attn_prefill_r2, attn_prefill_r2_kv8;   // dynamic shared scores: ctx > 4096
     CUfunction attn_decode_long, attn_decode_kv8_long, attn_decode_leaf_long;   // scores in global memory (tools/gen_attnw.py)
     CUfunction attn_prefill_r2_long, attn_prefill_r2_long_kv8;   // and two rows per CTA (tools/gen_attnr.py)
     CUfunction attn_fa, attn_fa_kv8, attn_fa_w, attn_fa_w_kv8, attn_fa_comb;   // tensor-core attention, 64-position chunks (tools/gen_fa.py)
+    int emb6;                    // 1: token_embd is Q6_K (embed_q6k; Qwen3-0.6B ties it to the output head)
     int fa;                      // 1: k_attn runs attn_fa + attn_fa_comb, partials in asc (4 query heads per kv head)
     int faw;                     // 1: attn_fa_w (a row quad per warp, 32 rows per CTA; same per-row results)
     CUdeviceptr asc;             // nonzero: k_attn runs the _long kernels, scores in asc ((rows + 1) x n_head x ctx' floats)
@@ -44,6 +45,7 @@ typedef struct {
 typedef struct { CUdeviceptr q; CUdeviceptr d; CUdeviceptr s; } Q8Buf;  // int8 values, f32 scales, f32 scaled sums
 
 void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv);
+void cu_use(Cu *cu);   // make cu's context current and route cu_h2d/cu_d2h through its stream (two engines)
 void cu_ctx(Cu *cu);   // cu_init = cu_ctx (driver, context, stream) + cu_modules (kernel images, functions, workspace)
 void cu_modules(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv);
 CUdeviceptr cu_alloc(size_t bytes);

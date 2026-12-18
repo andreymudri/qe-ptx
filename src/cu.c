@@ -20,8 +20,9 @@ static CUstream cu_stream;
 #define QE_NCNT 4096   // ordmv split-K counters: row blocks of 128 rows
 
 void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) { cu_ctx(cu); cu_modules(cu, ptx, ptx_mma, ptx_mv); }
+void cu_use(Cu *cu) { CK(cuCtxSetCurrent(cu->ctx)); cu_stream = cu->st; }
 void cu_ctx(Cu *cu) {
-    cu->kv8 = 0; cu->attn_w2 = 0; cu->attn_r2 = 0; cu->asc = 0; cu->fa = 0; cu->faw = 0;
+    cu->kv8 = 0; cu->emb6 = 0; cu->attn_w2 = 0; cu->attn_r2 = 0; cu->asc = 0; cu->fa = 0; cu->faw = 0;
     CK(cuInit(0)); CUdevice dev; CK(cuDeviceGet(&dev, 0));
     CK(cuCtxCreate(&cu->ctx, NULL, 0, dev));
     // no kernel uses printf or device malloc, and only attn_prefill_r2_long(_kv8) local memory (ptxas: 32/40-byte stack
@@ -40,7 +41,7 @@ void cu_modules(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv
     CUresult r = cuModuleLoadDataEx(&cu->mod, ptx, 3, o, v);
     if (r != CUDA_SUCCESS) { fprintf(stderr, "PTX JIT failed:\n%s\n", log); exit(1); }
 #define F(f) CK(cuModuleGetFunction(&cu->f, cu->mod, #f))
-    F(embed_q4k); F(rmsnorm_q8); F(q8_act); F(qk_norm_rope); F(attn_decode); F(argmax_step); F(qk_norm_rope_kv8); F(attn_decode_kv8); F(attn_rope); F(attn_decode_w2); F(attn_prefill_r2w2); F(attn_prefill_r2w2_kv8);
+    F(embed_q4k); F(embed_q6k); F(rmsnorm_q8); F(q8_act); F(qk_norm_rope); F(attn_decode); F(argmax_step); F(qk_norm_rope_kv8); F(attn_decode_kv8); F(attn_rope); F(attn_decode_w2); F(attn_prefill_r2w2); F(attn_prefill_r2w2_kv8);
     F(attn_decode_w1); F(attn_decode_kv8_w1); F(attn_decode_leaf_w1); F(attn_prefill_r2); F(attn_prefill_r2_kv8);
     F(attn_decode_long); F(attn_decode_kv8_long); F(attn_decode_leaf_long); F(attn_prefill_r2_long); F(attn_prefill_r2_long_kv8);
     F(attn_fa); F(attn_fa_kv8); F(attn_fa_w); F(attn_fa_w_kv8); F(attn_fa_comb);
@@ -127,7 +128,8 @@ CUdeviceptr cu_upload_weight(const GTensor *t) {
 #define L(f, gx, gy, bx, ...) do { void *a_[] = {__VA_ARGS__}; CK(cuLaunchKernel(cu->f, gx, gy, 1, bx, 1, 1, 0, cu->st, a_, NULL)); } while (0)
 
 void k_embed(Cu *cu, int B, CUdeviceptr w, int nb, CUdeviceptr state, CUdeviceptr y) {
-    unsigned n = nb; L(embed_q4k, nb, B, 256, &w, &state, &y, &n);
+    unsigned n = nb;
+    if (cu->emb6) L(embed_q6k, nb, B, 256, &w, &state, &y, &n); else L(embed_q4k, nb, B, 256, &w, &state, &y, &n);
 }
 void k_rmsnorm_q8(Cu *cu, int B, CUdeviceptr x, CUdeviceptr w, int n, float eps, Q8Buf o) {
     if (n > 4096 || n % 32) { fprintf(stderr, "k_rmsnorm_q8: n = %d (needs n <= 4096, n %% 32 == 0)\n", n); exit(1); }

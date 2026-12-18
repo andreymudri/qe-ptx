@@ -102,7 +102,7 @@ static size_t lzma_dec(const uint8_t *s, size_t sn, uint8_t *d, size_t n, unsign
 // uploading 4.3 GB. The handle file says which model file (size, mtime, inode) and which build (hash of the
 // embedded kernels, which fix the weight layout) the arena holds; any mismatch falls back to a normal load.
 // The arena also holds a raw copy of token_embd (the normal load keeps it in pinned host memory).
-int qe_resident;
+int qe_resident, qe_pin_embd;
 #define RES_MAGIC 0x3152455349444e54ULL
 typedef struct { uint64_t magic, build, fsize, fmtime, fino, arena, embd_off; int64_t pid; CUipcMemHandle h; } ResHdr;
 static void res_path(char *p, size_t n) { const char *d = getenv("XDG_RUNTIME_DIR"); snprintf(p, n, "%s/qe-resident", d && *d ? d : "/tmp"); }
@@ -182,7 +182,7 @@ static const uint8_t *ng_vals(const uint8_t *p, const uint8_t *e, uint32_t n, ui
 }
 static void ngram_load(const uint8_t *p, size_t n) {
     const uint8_t *e = p + n; uint32_t n1, n2, n3;
-    if (n < 12) return;
+    if (n < 12 || ng_k1) return;   // (a second engine: the table is loaded)
     memcpy(&n1, p, 4); memcpy(&n2, p + 4, 4); memcpy(&n3, p + 8, 4); p += 12;
     ng_k1 = malloc(4 * (size_t)n1 + 1); ng_v1 = malloc(4 * (size_t)n1 + 1); ng_k2 = malloc(8 * (size_t)n2 + 1); ng_v2 = malloc(4 * (size_t)n2 + 1);
     ng_k3 = malloc(8 * (size_t)n3 + 1); ng_v3 = malloc(4 * (size_t)n3 + 1);
@@ -472,14 +472,14 @@ static void enqueue_layer(Engine *e, int B, CUdeviceptr state, int head, int l, 
     }
     mm(e, B, L->to, L->o, D, QD, x, 1);
     prof(e, "mm_o");
-    if (B < 8 && L->tg == GT_Q4_K && L->tu == GT_Q4_K && !getenv("QE_NOMULTI")) {
+    if (B < 8 && L->tg == GT_Q4_K && L->tu == GT_Q4_K && split_for(F, D / 256) == 1 && !getenv("QE_NOMULTI")) {
         // gate, up, silu*up and q8 in one launch; the normed x goes to a second q8 view of hq (after 8 * F)
         Q8Buf hx = {e->hq.q + (size_t)8 * F, e->hq.d + (size_t)F, e->hq.s + (size_t)F};
         k_rmsnorm_q8(cu, B, x, L->ffn_norm, D, c->eps, hx);
         prof(e, "rmsnorm");
         k_ffn_gu(cu, B, L->gate, L->up, F, D, hx, e->hq);
         prof(e, "ffn_gu");
-    } else if ((B == 8 || B == 16 || B == 32) && B <= gu_max && L->tg == GT_Q4_K && L->tu == GT_Q4_K) {
+    } else if ((B == 8 || B == 16 || B == 32) && B <= gu_max && L->tg == GT_Q4_K && L->tu == GT_Q4_K && split_for(F, D / 256) == 1) {
         // gate, up, silu*up and q8 in one GEMM launch (k_gemm_gu): x's q8 goes to hx, h to hq
         k_rmsnorm_q8(cu, B, x, L->ffn_norm, D, c->eps, e->hx);
         prof(e, "rmsnorm");
@@ -488,7 +488,7 @@ static void enqueue_layer(Engine *e, int B, CUdeviceptr state, int head, int l, 
     } else {
         k_rmsnorm_q8(cu, B, x, L->ffn_norm, D, c->eps, e->hq);
         prof(e, "rmsnorm");
-        if (side_ok(e, B)) {   // up's GEMM on a side branch beside gate's (split 1: no workspace)
+        if (side_ok(e, B) && split_for(F, D / 256) == 1) {   // up's GEMM on a side branch beside gate's (split 1: no workspace)
             int o = 2 * cu->set;
             CK(cuEventRecord(cu->evf[cu->set], cu->st)); CK(cuStreamWaitEvent(cu->st2[o], cu->evf[cu->set], 0));
             CUstream s0 = cu->st; cu->st = cu->st2[o];
@@ -790,7 +790,7 @@ int engine_ctx(Engine *e, int ctx) {
     // pairs, which would share it, are off then): two rows per CTA (attn_prefill_r2_long) beat the one-row shared
     // kernels past 8,176 (9,342-token prompt: prefill 31.3 -> 24.8 s, decode 45.4 -> 54.5 tok/s; at 6,565 tokens the
     // shared ones win, 11.7 vs 13.5 s).
-    const int fa = !(getenv("QE_FA") && !atoi(getenv("QE_FA")));
+    const int fa = !(getenv("QE_FA") && !atoi(getenv("QE_FA"))) && c->n_head == 4 * c->n_kv;   // attn_fa: 4 query heads per kv head
     const int lng = fa || ctx > QE_CTX_SHARED || getenv("QE_ATTNLONG");
     const size_t arows = (bmax < PF_ROWS ? PF_ROWS : bmax) + 1;   // + 1: attn_prefill_r2_long's slices are row pairs
     if (e->ctx) {   // grow: free the old buffers and every captured graph (they hold the old pointers)
@@ -869,7 +869,7 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     if (gguf_open(&e->g, path)) return -1;
     qwen3_bind(&e->w, &e->g, 4096);
     size_t arena = 0;
-    for (int i = 0; i < e->g.nt; i++) if (&e->g.t[i] != e->w.embd) arena += (e->g.t[i].nbytes + 255) & ~(size_t)255;
+    for (int i = 0; i < e->g.nt; i++) if (&e->g.t[i] != e->w.embd || e->w.out == e->w.embd) arena += (e->g.t[i].nbytes + 255) & ~(size_t)255;   // tied output head: uploaded as the head
     size_t embd_off = arena;
     if (qe_resident) arena += (e->w.embd->nbytes + 255) & ~(size_t)255;   // resident arenas hold token_embd too
     ResHdr rh; const char *why = ""; int attach = qe_resident == 2 && res_find(path, arena, &rh, &why);
@@ -878,7 +878,7 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
         arena = embd_off;
     }
     int serve = qe_resident == 1;
-    e->hfed = bmax <= 8 && !attach && !serve && !getenv("QE_PINEMBD");
+    e->hfed = bmax <= 8 && !attach && !serve && !qe_pin_embd && !getenv("QE_PINEMBD");
     int npf = attach ? 0 : getenv("QE_PREFETCH") ? atoi(getenv("QE_PREFETCH")) : 1;
     pthread_t pth[16]; if (npf > 16) npf = 16;
     if (npf > 0) {
@@ -899,6 +899,7 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     double ta = now();
     pthread_join(cth, NULL);
     CK(cuCtxSetCurrent(e->cu.ctx));
+    e->cu.emb6 = e->w.embd->type == GT_Q6_K;
     double tb = now();
     const Qwen3Cfg *c = &e->w.c;
     const int D = c->dim, F = c->ffn, HD = c->head_dim, QD = c->n_head * HD, KVD = c->n_kv * HD;
@@ -956,6 +957,27 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     return 0;
 }
 
+// Draft model: D (single stream, token ids in state[0]) holds valid K/V for positions < D->dpos of h. One launch
+// sequence of D's one-row graph catches up positions dpos..len-2 (argmax_step takes prompt tokens there) and drafts k
+// tokens after h[len - 1]; they are read from D's hist. D's K/V is then valid up to len - 1 + k positions.
+static int draft_run(Engine *e, const int *h, int len, int *d, int k) {
+    Engine *D = e->draft; h += e->doff; len -= e->doff; int P = len - 1;
+    if (P + k >= D->ctx) k = D->ctx - 1 - P;
+    if (k <= 0) return 0;
+    cu_use(&D->cu);
+    CUgraphExec g = graph_for(D, 1);
+    int dp = D->dpos < P ? D->dpos : P;
+    if (dp < P && !getenv("QE_DCHAIN")) { prefill(D, 1, &h, &len, &dp, NULL); dp = P; }   // catch-up rows in one step
+    cu_h2d(D->prompt + 4 * (size_t)dp, h + dp, sizeof(int) * (size_t)(len - dp));
+    int st[4] = {h[dp], dp, 0, len};
+    cu_h2d(D->state, st, 16);
+    for (int i = dp; i < P + k; i++) CK(cuGraphLaunch(g, D->cu.st));
+    cu_d2h(d, D->hist + 4 * (size_t)(P + 1), sizeof(int) * (size_t)k);
+    D->dpos = P + k;
+    cu_use(&e->cu);
+    return k;
+}
+
 int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eos, int *out,
                     double *t_prefill, double *t_decode, void (*on_token)(Engine *, int)) {
     if (np < 1 || n_gen < 1 || np + n_gen > e->ctx) {
@@ -988,6 +1010,13 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
         engine_upload_join(e);                  // np = 1: no prefill ran; the step below needs every weight
         CK(cuGraphLaunch(g, cu->st));           // last prompt token -> hist[np] = first generated token
     }
+    if (e->draft && n_gen > 1) {   // the draft model's K/V of positions 0..np-2
+        Engine *D = e->draft; cu_use(&D->cu);
+        e->doff = np > e->dwin ? np - e->dwin : 0;   // RoPE scores depend on position differences: the shift is exact
+        const int *dp = prompt + e->doff; int dn = np - e->doff;
+        prefill(D, 1, &dp, &dn, NULL, NULL); D->dpos = dn - 1;
+        cu_use(cu);
+    }
     CK(cuEventRecord(ev1, cu->st));
     if (!getenv("QE_NOSPEC") && n_gen > 1 && !getenv("QE_LAZYG"))   // capture the speculative steps' graphs while the
         for (int r = 2; r <= SPEC_LONG; r *= 2) graph_for(e, r);   // device runs the prefill, not inside the decode
@@ -1001,7 +1030,10 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
         int lmax = getenv("QE_NOLONG") ? SPEC_ROWS - 1 : SPEC_LONG - 1;   // 8-row steps: long in-text matches
         // tree speculation: one leaf row checks an alternative first draft token (f16 KV: scratch row bmax * ctx)
         int tree = e->cu.leaf, srow = e->bmax * e->ctx;
-        int r2pos = r2_pos(e, R2_POS);
+        int r2pos = r2_pos(e, R2_POS), d_steps = 0, d_drafts = 0, d_acc = 0, bm = -1, b_n = 0, b_k = 0, b_d1 = 0; double d_time = 0, b_rate[2] = {0, 0}, b_t = 0, b_tok[2] = {0, 0}, b_sec[2] = {0, 0};
+        const double b_dec = getenv("QE_BDEC") ? atof(getenv("QE_BDEC")) : 0.9; const int b_exp = getenv("QE_BEXP") ? atoi(getenv("QE_BEXP")) : 32;
+        // draft model: in-text matches of dtext+ drafts go to the n-gram path; past position dmax only that path
+        int dtext = getenv("QE_DTEXT") ? atoi(getenv("QE_DTEXT")) : 4, dmax = getenv("QE_DMAX") ? atoi(getenv("QE_DMAX")) : 1 << 30;
         memcpy(h, prompt, sizeof(int) * np);
         CK(cuStreamSynchronize(cu->st));
         cu_d2h(&h[np], e->hist + 4 * np, 4); out[0] = h[np];
@@ -1009,11 +1041,26 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
         int stop = stop_eos && out[0] == tok_eos(e->tok);
         while (n < n_gen && !stop) {
             double tq0 = now();
+            if (bm >= 0) {   // the previous choosable round's tokens and time (its sync ended it), decayed sums per mode
+                if (!(bm == 1 && !b_d1++)) {   // (not the first draft round: it waits for the draft's prefill)
+                    b_tok[bm] = b_dec * b_tok[bm] + (n - b_n); b_sec[bm] = b_dec * b_sec[bm] + (tq0 - b_t);
+                    b_rate[bm] = b_tok[bm] / b_sec[bm];
+                }
+                bm = -1;
+            }
             int P = np + n - 1, nd = spec_draft(h, np + n, d, lmax);   // h[np + n - 1] = out[n - 1] is at position P
+            int dused = e->draft && P < dmax && !(sp_text && nd >= dtext);
+            if (dused && !getenv("QE_DALWAYS")) {   // the mode (draft model 1, n-gram 0) with the better measured rate;
+                // an untried mode first, and the other mode every b_exp-th round (the rates drift with the text and ctx)
+                bm = b_rate[1] <= 0 ? 1 : b_rate[0] <= 0 ? 0 : b_rate[1] >= b_rate[0];
+                if (b_rate[0] > 0 && b_rate[1] > 0 && ++b_k % b_exp == 0) bm ^= 1;
+                b_n = n; b_t = tq0; dused = bm;
+            }
+            if (dused) { double t0 = now(); ng_last = sp_fb = 0, nd = draft_run(e, h, np + n, d, e->dk); d_time += now() - t0; }
             ng_steps += ng_last; fb_steps += sp_fb; int fb = sp_fb;
             if (P + 1 + nd >= e->ctx) nd = e->ctx - P - 2 > 0 ? e->ctx - P - 2 : 0;
             int lng = P >= r2pos;   // lstep graphs: no leaf
-            int alt = tree && !lng && nd >= 1 && nd + 2 <= SPEC_LONG ? spec_alt(h, np + n, d[0]) : -1;
+            int alt = tree && !(e->draft && P < dmax) && !lng && nd >= 1 && nd + 2 <= SPEC_LONG ? spec_alt(h, np + n, d[0]) : -1;
             // with a leaf, a 4-row step holds 2 drafts: 3 drafts drop their last (no 8-row step), and a table chain
             // of 2 keeps its second (build/sim16.py: held-out 1.402 -> 1.417 tokens per step-cost, every bench prompt up)
             if (alt >= 0 && nd == 3) nd = 2;
@@ -1037,6 +1084,11 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
                 CK(cuMemcpyDtoHAsync(&a[i], e->hist + 4 * ((size_t)i * e->ctx + P + i + 1), 4, cu->st));
             if (alt >= 0) CK(cuMemcpyDtoHAsync(&al, e->hist + 4 * ((size_t)lr * e->ctx + P + 2), 4, cu->st));
             CK(cuStreamSynchronize(cu->st));
+            if (e->draft) {   // the draft's K/V is valid up to the first rejected draft's position
+                int j = 0; while (j < nd && a[j] == d[j]) j++;
+                if (dused) d_steps++, d_drafts += nd, d_acc += j;
+                Engine *D = e->draft; if (D->dpos > P + j + 1 - e->doff) D->dpos = P + j + 1 - e->doff;
+            }
             for (int i = 0; i <= nd && n < n_gen && !stop; i++) {   // a[i] follows row i; it is valid while rows match
                 out[n] = h[np + n] = a[i]; n++;
                 if (on_token) on_token(e, a[i]);
@@ -1062,6 +1114,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
         }
         free(h);
         if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] n-gram table: %u + %u + %u contexts, %d drafted steps, %d tokens accepted; fallback %u contexts, %d drafts, %d accepted\n", ng_n1, ng_n2, ng_n3, ng_steps, ng_acc, ng_n0, fb_steps, fb_acc);
+        if (getenv("QE_SPECSTAT") && e->draft) fprintf(stderr, "[qe] draft model: %d steps, %d drafts, %d accepted, %.1f ms drafting; rates %.1f (n-gram) %.1f (draft) tok/s\n", d_steps, d_drafts, d_acc, 1e3 * d_time, b_rate[0], b_rate[1]);
         if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] 8-row steps: %d, %d drafts accepted\n", l_steps, l_acc);
         if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] tree leaves: %d, %d taken; host drafting %.1f us per step\n", t_rows, t_hits, 1e6 * t_host / (t_steps ? t_steps : 1));
     } else if (on_token || stop_eos || e->hfed) {   // host-fed embeddings: the host stages every token's row
