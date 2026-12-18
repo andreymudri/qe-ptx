@@ -674,7 +674,9 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   1.72 s; 6,5xx 4.68–4.73 vs 4.93 s; 9,3xx 7.17–7.19 vs 7.28 s (`--kv8` 7.00 s); 15,346 14.6 vs 13.3 s. Up to ~9k
   tokens Ollama's prefill is 2–5% faster: there qe's time is the 32-row GEMMs (gate/up 245 µs and down 146 µs per
   layer, issue-bound on the fp32 epilogue per 32-weight block that keeps them bit-equal to the matvecs); past that
-  qe's attention wins. A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
+  qe's attention wins. Speculative steps of 5–8 rows run `attn_fa` as two row quads that each stream the same K/V
+  (8 rows at position 15,000: 266 µs, one row 163 µs); one CTA for both quads (K fragments and the staged V chunk
+  shared, same per-row bits) measured 269 µs there and 140 against 101 µs at position 3,000: not used. A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
   decodes at 36.8 tok/s; at 6,720 tokens decode goes 58.3 → 67.1 tok/s with the 1-head row-sharing kernel for
   speculative steps, ids identical. `engine_ctx` checks free VRAM first and prints the largest ctx that fits
   (and the `--kv8` hint). The default KV cache is f16 (like
