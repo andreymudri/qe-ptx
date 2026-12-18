@@ -32,7 +32,8 @@ typedef struct {
     double first_token_unix;   // CLOCK_REALTIME when the first generated token was ready (engine_generate)
     size_t weight_bytes;
     size_t res_arena, res_embd_off;   // arena bytes and token_embd's offset in it (resident mode)
-    UpRun *up; double t_load0; int pipe_wait, pipe_waited;   // pipelined load: upload still running after engine_load returns
+    UpRun *up; double t_load0; int pipe_waited;   // pipelined load: upload still running after engine_load returns
+    CUdeviceptr pbuf, pf_last;   // pipelined prefill: chunks 1.. residual streams + states; last prompt row's x
     CUevent *wev;   // [2 * layer]: around each layer's upload wait in the pipelined prefill (excluded from prefill time)
 } Engine;
 

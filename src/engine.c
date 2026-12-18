@@ -139,71 +139,74 @@ static void prof(Engine *e, const char *name) {
     prof_name[prof_n] = name; CK(cuEventRecord(prof_ev[prof_n++], e->cu.st));
 }
 
+// Layer l for B rows whose residual stream is x ([B][dim] f32); state as in enqueue_body
+static void enqueue_layer(Engine *e, int B, CUdeviceptr state, int head, int l, CUdeviceptr x) {
+    Cu *cu = &e->cu; const Qwen3Cfg *c = &e->w.c;
+    const int D = c->dim, F = c->ffn, HD = c->head_dim, QD = c->n_head * HD, KVD = c->n_kv * HD, ctx = e->ctx;
+    DevLayer *L = &e->L[l];
+    if (B < 8 && !getenv("QE_NOMULTI")) {   // q, k, v in one launch; at B = 1 with the rmsnorm inside it
+        CUdeviceptr ww[3] = {L->q, L->k, L->v}, yy[3] = {e->q, e->k, e->v}; int rr[3] = {QD, KVD, KVD}, ty[3] = {L->tq, L->tk, L->tv};
+        if (B == 1) k_matvec_multi_norm(cu, 3, D, x, L->attn_norm, c->eps, ty, ww, rr, yy);
+        else { k_rmsnorm_q8(cu, B, x, L->attn_norm, D, c->eps, e->hq); prof(e, "rmsnorm"); k_matvec_multi(cu, 3, B, D, e->hq, ty, ww, rr, yy); }
+        prof(e, "mm_qkv");
+    } else {
+        k_rmsnorm_q8(cu, B, x, L->attn_norm, D, c->eps, e->hq);
+        prof(e, "rmsnorm");
+        mm(e, B, L->tq, L->q, QD, D, e->q, 0);
+        prof(e, "mm_q");
+        mm(e, B, L->tk, L->k, KVD, D, e->k, 0);
+        prof(e, "mm_k");
+        mm(e, B, L->tv, L->v, KVD, D, e->v, 0);
+        prof(e, "mm_v");
+    }
+    if (head && B == 1 && !cu->kv8 && !getenv("QE_NOFUSE") && !getenv("QE_NOFUSE2")) {   // rope + attention, one launch
+        k_attn_rope(cu, B, ctx, e->q, e->k, e->v, L->q_norm, L->k_norm, e->rope, state, e->kc[l], e->vc[l], c->eps,
+                    c->n_head, c->n_kv, 1.0f / sqrtf((float)HD), &e->hq, e->att);
+        prof(e, "attn_rope");
+    } else {
+    k_qk_norm_rope(cu, B, ctx, e->q, e->k, e->v, L->q_norm, L->k_norm, e->rope, state, e->kc[l], e->vc[l], c->eps, c->n_head, c->n_kv);
+    prof(e, "qknorm_rope");
+    if (!getenv("QE_NOFUSE")) {   // attention writes its output as q8 itself
+        k_attn(cu, B, ctx, e->q, e->kc[l], e->vc[l], state, e->att, c->n_head, c->n_kv, 1.0f / sqrtf((float)HD), &e->hq);
+        prof(e, "attn_q8");
+    } else {
+        k_attn(cu, B, ctx, e->q, e->kc[l], e->vc[l], state, e->att, c->n_head, c->n_kv, 1.0f / sqrtf((float)HD), NULL);
+        prof(e, "attn");
+        k_q8_act(cu, B, 0, e->att, 0, QD, e->hq);
+        prof(e, "q8_act");
+    }
+    }
+    mm(e, B, L->to, L->o, D, QD, x, 1);
+    prof(e, "mm_o");
+    if (B < 8 && L->tg == GT_Q4_K && L->tu == GT_Q4_K && !getenv("QE_NOMULTI")) {
+        // gate, up, silu*up and q8 in one launch; the normed x goes to a second q8 view of hq (after 8 * F)
+        Q8Buf hx = {e->hq.q + (size_t)8 * F, e->hq.d + (size_t)F, e->hq.s + (size_t)F};
+        k_rmsnorm_q8(cu, B, x, L->ffn_norm, D, c->eps, hx);
+        prof(e, "rmsnorm");
+        k_ffn_gu(cu, B, L->gate, L->up, F, D, hx, e->hq);
+        prof(e, "ffn_gu");
+    } else {
+        k_rmsnorm_q8(cu, B, x, L->ffn_norm, D, c->eps, e->hq);
+        prof(e, "rmsnorm");
+        mm(e, B, L->tg, L->gate, F, D, e->gbuf, 0);
+        prof(e, "mm_gate");
+        mm(e, B, L->tu, L->up, F, D, e->ubuf, 0);
+        prof(e, "mm_up");
+        k_q8_act(cu, B, 1, e->gbuf, e->ubuf, F, e->hq);
+        prof(e, "silu_q8");
+    }
+    mm(e, B, L->td, L->down, D, F, x, 1);
+    prof(e, "mm_down");
+}
 // One forward step for B rows. state: [B][4] (tok, pos, cache slot, n_prompt); slot s's KV cache starts at s * ctx
 // rows (prefill rows of one sequence share a slot). head: output + argmax.
 static void enqueue_body(Engine *e, int B, CUdeviceptr state, int head) {
     Cu *cu = &e->cu; const Qwen3Cfg *c = &e->w.c;
-    const int D = c->dim, F = c->ffn, HD = c->head_dim, QD = c->n_head * HD, KVD = c->n_kv * HD, ctx = e->ctx;
+    const int D = c->dim;
     k_embed(cu, B, e->embd, D / 256, state, e->x);
     prof(e, "embed");
     for (int l = 0; l < c->n_layer; l++) {
-        DevLayer *L = &e->L[l];
-        if (e->pipe_wait) {   // pipelined load: layer l's weights have landed (events time the wait, see engine_generate)
-            CK(cuEventRecord(e->wev[2 * l], cu->st)); cu_upload_wait_group(e->up, l, cu->st); CK(cuEventRecord(e->wev[2 * l + 1], cu->st));
-        }
-        if (B < 8 && !getenv("QE_NOMULTI")) {   // q, k, v in one launch; at B = 1 with the rmsnorm inside it
-            CUdeviceptr ww[3] = {L->q, L->k, L->v}, yy[3] = {e->q, e->k, e->v}; int rr[3] = {QD, KVD, KVD}, ty[3] = {L->tq, L->tk, L->tv};
-            if (B == 1) k_matvec_multi_norm(cu, 3, D, e->x, L->attn_norm, c->eps, ty, ww, rr, yy);
-            else { k_rmsnorm_q8(cu, B, e->x, L->attn_norm, D, c->eps, e->hq); prof(e, "rmsnorm"); k_matvec_multi(cu, 3, B, D, e->hq, ty, ww, rr, yy); }
-            prof(e, "mm_qkv");
-        } else {
-            k_rmsnorm_q8(cu, B, e->x, L->attn_norm, D, c->eps, e->hq);
-            prof(e, "rmsnorm");
-            mm(e, B, L->tq, L->q, QD, D, e->q, 0);
-            prof(e, "mm_q");
-            mm(e, B, L->tk, L->k, KVD, D, e->k, 0);
-            prof(e, "mm_k");
-            mm(e, B, L->tv, L->v, KVD, D, e->v, 0);
-            prof(e, "mm_v");
-        }
-        if (head && B == 1 && !cu->kv8 && !getenv("QE_NOFUSE") && !getenv("QE_NOFUSE2")) {   // rope + attention, one launch
-            k_attn_rope(cu, B, ctx, e->q, e->k, e->v, L->q_norm, L->k_norm, e->rope, state, e->kc[l], e->vc[l], c->eps,
-                        c->n_head, c->n_kv, 1.0f / sqrtf((float)HD), &e->hq, e->att);
-            prof(e, "attn_rope");
-        } else {
-        k_qk_norm_rope(cu, B, ctx, e->q, e->k, e->v, L->q_norm, L->k_norm, e->rope, state, e->kc[l], e->vc[l], c->eps, c->n_head, c->n_kv);
-        prof(e, "qknorm_rope");
-        if (!getenv("QE_NOFUSE")) {   // attention writes its output as q8 itself
-            k_attn(cu, B, ctx, e->q, e->kc[l], e->vc[l], state, e->att, c->n_head, c->n_kv, 1.0f / sqrtf((float)HD), &e->hq);
-            prof(e, "attn_q8");
-        } else {
-            k_attn(cu, B, ctx, e->q, e->kc[l], e->vc[l], state, e->att, c->n_head, c->n_kv, 1.0f / sqrtf((float)HD), NULL);
-            prof(e, "attn");
-            k_q8_act(cu, B, 0, e->att, 0, QD, e->hq);
-            prof(e, "q8_act");
-        }
-        }
-        mm(e, B, L->to, L->o, D, QD, e->x, 1);
-        prof(e, "mm_o");
-        if (B < 8 && L->tg == GT_Q4_K && L->tu == GT_Q4_K && !getenv("QE_NOMULTI")) {
-            // gate, up, silu*up and q8 in one launch; the normed x goes to a second q8 view of hq (after 8 * F)
-            Q8Buf hx = {e->hq.q + (size_t)8 * F, e->hq.d + (size_t)F, e->hq.s + (size_t)F};
-            k_rmsnorm_q8(cu, B, e->x, L->ffn_norm, D, c->eps, hx);
-            prof(e, "rmsnorm");
-            k_ffn_gu(cu, B, L->gate, L->up, F, D, hx, e->hq);
-            prof(e, "ffn_gu");
-        } else {
-            k_rmsnorm_q8(cu, B, e->x, L->ffn_norm, D, c->eps, e->hq);
-            prof(e, "rmsnorm");
-            mm(e, B, L->tg, L->gate, F, D, e->gbuf, 0);
-            prof(e, "mm_gate");
-            mm(e, B, L->tu, L->up, F, D, e->ubuf, 0);
-            prof(e, "mm_up");
-            k_q8_act(cu, B, 1, e->gbuf, e->ubuf, F, e->hq);
-            prof(e, "silu_q8");
-        }
-        mm(e, B, L->td, L->down, D, F, e->x, 1);
-        prof(e, "mm_down");
+        enqueue_layer(e, B, state, head, l, e->x);
     }
     if (!head) return;
     k_rmsnorm_q8(cu, B, e->x, e->out_norm, D, c->eps, e->hq);
@@ -266,23 +269,53 @@ static void prefill_capture(Engine *e, int npre) {
     if (npre >= PF_ROWS) prefill_graph(e, PF_ROWS);
     if (npre % PF_ROWS) prefill_graph(e, prefill_rows(npre % PF_ROWS));
 }
+// Pipelined load (engine_load returned while the weights upload): the first PF_PIPE chunks run un-captured, layer by
+// layer, each layer once its weights land. Chunk i > 0 has its own residual stream and state (e->pbuf); the other
+// activations are per-layer scratch, so chunk-major per layer equals running the chunks one after another (a chunk's
+// layer-l attention reads only the layer-l K/V of earlier chunks, already written).
+#define PF_PIPE 8
+static void prefill_piped(Engine *e, int nc, const int *st, const int *Bc, const int *mc) {
+    Cu *cu = &e->cu; const Qwen3Cfg *c = &e->w.c; const int D = c->dim;
+    size_t xb = 4 * (size_t)PF_ROWS * D;
+    if (nc > 1) CK(cuMemAlloc(&e->pbuf, (nc - 1) * (xb + 16 * PF_ROWS)));
+    CUdeviceptr xs[PF_PIPE], ss[PF_PIPE];
+    for (int i = 0; i < nc; i++) {
+        xs[i] = i ? e->pbuf + (i - 1) * xb : e->x;
+        ss[i] = i ? e->pbuf + (nc - 1) * xb + (i - 1) * 16 * PF_ROWS : e->pstate;
+        CK(cuMemcpyHtoDAsync(ss[i], st + i * PF_ROWS * 4, 16 * Bc[i], cu->st));   // pageable: staged before return
+        k_embed(cu, Bc[i], e->embd, D / 256, ss[i], xs[i]);
+    }
+    if (!e->wev) {
+        e->wev = malloc(sizeof(CUevent) * 2 * c->n_layer);
+        for (int l = 0; l < 2 * c->n_layer; l++) CK(cuEventCreate(&e->wev[l], 0));
+    }
+    for (int l = 0; l < c->n_layer; l++) {   // events around each wait: engine_generate excludes it from prefill time
+        CK(cuEventRecord(e->wev[2 * l], cu->st)); cu_upload_wait_group(e->up, l, cu->st); CK(cuEventRecord(e->wev[2 * l + 1], cu->st));
+        for (int i = 0; i < nc; i++) enqueue_layer(e, Bc[i], ss[i], 0, l, xs[i]);
+    }
+    e->pipe_waited = 1;
+    e->pf_last = xs[nc - 1] + 4 * (size_t)(mc[nc - 1] - 1) * D;   // the last real row's residual stream
+    engine_upload_join(e);
+}
 static void prefill(Engine *e, int ns, const int *const *p, const int *np) {
-    int st[PF_ROWS * 4], m = 0, s = 0, j = 0;
+    int st[PF_PIPE * PF_ROWS * 4], Bc[PF_PIPE], mc[PF_PIPE], nc = 0, m = 0, s = 0, j = 0;
+    int *cur = st;
     for (;;) {
         while (s < ns && j >= np[s] - 1) { s++; j = 0; }
-        if (s < ns && m < PF_ROWS) { st[4 * m] = p[s][j]; st[4 * m + 1] = j; st[4 * m + 2] = s; st[4 * m + 3] = 0; m++; j++; continue; }
+        if (s < ns && m < PF_ROWS) { cur[4 * m] = p[s][j]; cur[4 * m + 1] = j; cur[4 * m + 2] = s; cur[4 * m + 3] = 0; m++; j++; continue; }
+        if (!m && !nc) break;
+        int B = m ? prefill_rows(m) : 0;
+        for (int i = m; i < B; i++) memcpy(cur + 4 * i, cur + 4 * (m - 1), 16);
+        if (e->up) {   // collect up to PF_PIPE chunks, then run them pipelined
+            if (m) { Bc[nc] = B; mc[nc] = m; nc++; }
+            if (m && nc < PF_PIPE && s < ns) { cur = st + nc * PF_ROWS * 4; m = 0; continue; }
+            prefill_piped(e, nc, st, Bc, mc);
+            nc = 0; cur = st; m = 0;
+            continue;
+        }
         if (!m) break;
-        int B = prefill_rows(m);
-        for (int i = m; i < B; i++) memcpy(st + 4 * i, st + 4 * (m - 1), 16);
-        CK(cuMemcpyHtoDAsync(e->pstate, st, 16 * B, e->cu.st));   // pageable: staged before return, st reusable
-        if (e->up) {   // load still uploading: the same launches, un-captured, each layer after its weights land
-            if (!e->wev) {
-                e->wev = malloc(sizeof(CUevent) * 2 * e->w.c.n_layer);
-                for (int l = 0; l < 2 * e->w.c.n_layer; l++) CK(cuEventCreate(&e->wev[l], 0));
-            }
-            e->pipe_waited = 1; e->pipe_wait = 1; enqueue_body(e, B, e->pstate, 0); e->pipe_wait = 0;
-            engine_upload_join(e);
-        } else CK(cuGraphLaunch(prefill_graph(e, B), e->cu.st));
+        CK(cuMemcpyHtoDAsync(e->pstate, cur, 16 * B, e->cu.st));   // pageable: staged before return, st reusable
+        CK(cuGraphLaunch(prefill_graph(e, B), e->cu.st));
         m = 0;
     }
 }
@@ -436,17 +469,29 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
     int st[4] = {prompt[np - 1], np - 1, 0, np};
     cu_h2d(e->prompt, prompt, sizeof(int) * np);
     cu_h2d(e->state, st, 16);
-    prefill_capture(e, np - 1);
+    // pipelined load: the last prompt token rides in the first prefill chunk, so the first token waits for the last
+    // layer and the head after the upload, not for a whole decode pass (prefill rows are bit-identical to steps)
+    int fold = e->up && np <= PF_PIPE * PF_ROWS && !getenv("QE_PROFILE") && !getenv("QE_NOFOLD");
+    if (!fold) prefill_capture(e, np - 1);
     if (getenv("QE_PROFILE")) engine_upload_join(e);
     if (getenv("QE_PROFILE")) { cu_h2d(e->state, st, 16); prof_step(e, 1); cu_h2d(e->state, st, 16); }
     CUevent ev0, ev1, ev2; CK(cuEventCreate(&ev0, 0)); CK(cuEventCreate(&ev1, 0)); CK(cuEventCreate(&ev2, 0));
     CK(cuEventRecord(ev0, cu->st));
-    prefill(e, 1, &prompt, &np);                // KV of positions 0..np-2
-    engine_upload_join(e);                      // np = 1: no prefill ran; the step below needs every weight
-    CK(cuGraphLaunch(g, cu->st));               // last prompt token -> hist[np] = first generated token
+    if (fold) {
+        int np1 = np + 1; const Qwen3Cfg *c = &e->w.c;
+        prefill(e, 1, &prompt, &np1);           // KV of positions 0..np-1; pf_last = the step's x
+        k_rmsnorm_q8(cu, 1, e->pf_last, e->out_norm, c->dim, c->eps, e->hq);
+        mm(e, 1, e->t_out, e->out, c->vocab, c->dim, e->logits, 0);
+        k_argmax_step(cu, 1, e->ctx, e->logits, c->vocab, e->state, e->prompt, e->hist);
+    } else {
+        prefill(e, 1, &prompt, &np);            // KV of positions 0..np-2
+        engine_upload_join(e);                  // np = 1: no prefill ran; the step below needs every weight
+        CK(cuGraphLaunch(g, cu->st));           // last prompt token -> hist[np] = first generated token
+    }
     CK(cuEventRecord(ev1, cu->st));
     CK(cuEventSynchronize(ev1));                // first token ready: wall-clock mark for startup measurements
     { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); e->first_token_unix = ts.tv_sec + ts.tv_nsec * 1e-9; }
+    if (e->pbuf) { CK(cuMemFree(e->pbuf)); e->pbuf = 0; }   // pipelined prefill's extra chunks (idle: ev1 passed)
     int n = 1;
     if (on_token || stop_eos) {
         CK(cuStreamSynchronize(cu->st));
