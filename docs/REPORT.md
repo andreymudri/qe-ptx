@@ -169,7 +169,9 @@ start unchanged (1.60 s, the weights' disk read). Batches of up to 4 stage rows 
 return to the host anyway: RSS at B = 4 589 → 249 MB, B = 2 167.8 vs 167.9 and B = 4 309.3 vs 309.5 tok/s (5
 interleaved runs); a mutation that keys the rows by position only fails every `--batch` check of `tests/test_spec.py`.
 A batch of ≤ 4 that feeds itself on the device (`QE_NOSPEC`, `QE_STEPWISE`, one token) reads and pins the whole table
-first and re-captures its graphs. Larger batches and `--serve` keep the 350 MB table, read
+first and re-captures its graphs. Larger batches feed themselves on the device; host-feeding them too (one readback
+of the new tokens, staged rows and a state upload between steps) gave identical ids but cost 0.3–0.5% (B = 8 516.5 →
+514.1, B = 16 800.1 → 797.2, B = 32 1178.5 → 1174.7 tok/s, 5 interleaved runs), so they and `--serve` keep the 350 MB table, read
 into host memory from t = 0 and pinned once the context exists (`QE_PINEMBD=1` forces that for any batch);
 `tests/test_engine.py` fails if a staged row is the wrong token's or one position off, and `tests/test_spec.py` checks
 the single-stream RSS;
