@@ -145,6 +145,7 @@ static void run_upload(Cu *cu, const GGUF *g, const GTensor *const *t, int n) {
     for (int i = 0; i < n; i++) { jobs[i] = (UpJob){t[i], cu_alloc(t[i]->nbytes)}; ref[i] = cu_upload_weight(t[i]); }
     for (int threads = 1; threads <= 2; threads++) {
         for (int i = 0; i < n; i++) CK(cuMemsetD8(jobs[i].dst, 0xA5, t[i]->nbytes));
+        CK(cuCtxSynchronize());   // the memset runs on the legacy stream, unordered with the upload's non-blocking streams
         cu_upload_all(cu, g->fd, g->base, jobs, n, threads);
         int ok = 1;
         for (int i = 0; i < n; i++) {

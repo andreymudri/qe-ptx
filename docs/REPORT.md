@@ -315,6 +315,13 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   B = 32 1061 → 1104 tok/s (+4%), and single-stream unchanged. But the coarser activations doubled to quadrupled the logit error
   against the fp32 CPU reference: RMS 0.065 / 0.078 / 0.096 → 0.128 / 0.136 / 0.393 on the three prompts. Prompt 1
   then flipped a near-tie at token 0. The per-32 activation scale is what keeps qe as close to fp32 as llama.cpp.
+- The B = 32 Q4_K GEMM is issue-bound, not tensor-bound: its SASS loop issues ~1,600 instructions per 128 `IMMA`
+  (256 FFMA, 192 FMUL, 144 FADD, 170 IADD3, …), about 39 TOPS at one instruction per cycle per scheduler against
+  24.6 achieved. Each int32 → float conversion was `IADD` (+0x4B400000) + `FADD`. Starting every `mma` chain from
+  0x4B400000 instead of 0 puts the bias in the accumulator itself (the sums stay below 2^22), which removes 128 IADDs
+  per block. The results are bit-identical (`test_gemm` memcmp), ffn_up/gate/down_q4k at B = 32 are 2–5% faster,
+  and the model is 1165 → 1184 tok/s at B = 32 (+1.6%, 4 interleaved runs), 792 → 796 at B = 16. In the Q6_K GEMM
+  the same change made the output head 4% slower (1568 → 1638 µs) and is not used.
 - Independent GEMMs run side by side: at B = 8..64 the k and v GEMMs go on two side branches of the step beside q's
   (each split-K in its own workspace slice), and up's beside gate's. The q GEMM's last wave and the tails of gate/up
   otherwise leave SMs idle. Same kernels and inputs, so the same bits (`build/idcmp`-style id comparison over
@@ -375,6 +382,13 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   shape, B = 8..64, acc 0 and 1), that multi-token matvecs equal single-token ones, that the multi-matrix
   launches equal separate launches (Q4_K / Q6_K mixes), and `rmsnorm_q8` against a host emulation of its float
   sequence; `test_kernels` checks the matvec against the fp32 CPU reference (rel. error ≤ 3e-7); `test_gemm` also
-  compares the engine's bulk upload (GPU repack, 1 and 2 threads) with the host repack byte for byte.
+  compares the engine's bulk upload (GPU repack, 1 and 2 threads) with the host repack byte for byte. That check failed
+  intermittently on 2026-12-18 (about 1 run in 3 for ~20 minutes, then 0 in 168 uploads). Each time it was one byte of
+  the 510 MB Q6_K output tensor, always at a device offset ≡ 224 (mod 512), with bit 6 cleared in the uploaded copy
+  only. The repack kernel only moves 16-bit words, and 16 GB of random HtoD/DtoH round trips (pinned and pageable)
+  plus uniform-pattern fills showed no error. A single fixed bit lane that depends on the data and the time points at
+  the card's memory rather than the code. It would change one weight by a few quantization steps; it was never seen in
+  the engine tests' output. (The test also raced: its 0xA5 fill ran on the legacy stream, unordered with the upload's
+  streams. It now synchronizes first.)
   `test_prefill.py` checks chunked prefill against one-token-per-step prefill for prompts of 1 to 150 tokens
   (every padded chunk size, two and three chunks); with the chunk offset removed from the positions it fails.

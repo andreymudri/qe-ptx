@@ -34,9 +34,14 @@ def nbuf(NT):
     return 2 if CUR[0] in DB_TYPES and 2 * 2 * 8 * NT * (XS + SS) <= 32 * 1024 else 1
 
 
-def i2f(dst, src):
+def i2f(dst, src, biased=False):
     """Exact int32 -> f32 for |src| < 2^22 using full-rate IADD + FADD instead of quarter-rate I2F:
-    as_float(src + 0x4B400000) = 12582912 + src."""
+    as_float(src + 0x4B400000) = 12582912 + src. biased: the mma chain started from %mg = 0x4B400000 instead of 0
+    (the int32 sums stay < 2^22, far from overflow), so src already holds that sum and only the FADD remains. Used in
+    gemm_q4k (an IADD per value: 128 per block at NT = 4; B = 32 ffn_up/gate/down 4% faster, bit-identical); in
+    gemm_q6k it made the output head 4% slower (1568 -> 1638 us at B = 32, test_gemm) and is not used."""
+    if biased:
+        return [f"\tmov.b32 {dst}, {src};", f"\tsub.f32 {dst}, {dst}, 0f4B400000;"]
     return [f"\tadd.s32 %cv, {src}, 0x4B400000;", f"\tmov.b32 {dst}, %cv;", f"\tsub.f32 {dst}, {dst}, 0f4B400000;"]
 
 
@@ -56,7 +61,7 @@ def header(name, NT, extra_regs, RG=1):
          "\t.reg .pred %pl, %pa, %pv;",
          "\t.reg .b64 %w, %xq, %xd, %xs, %y, %p0, %p1, %xg, %dg, %sg64;",
          "\t.reg .b32 %kc, %b0, %bend, %nsplit, %rows, %nb, %accf, %tx, %warp, %lane, %g, %q, %cta, %row, %K, %KS4,"
-         " %zero, %b, %t0, %t1, %t2, %sxa, %ssa, %sxw, %ssw, %cv;",
+         " %zero, %mg, %b, %t0, %t1, %t2, %sxa, %ssa, %sxw, %ssw, %cv;",
          "\t.reg .b32 %h<4>, %qs<2>, %A<8>, %B<4>, %c<4>, %sc<2>, %m<2>, %by<3>, %v<4>;",
          "\t.reg .f32 %d, %dmin, %f<12>, %u<4>;",
          "\t.reg .b16 %hl, %hh;",
@@ -78,7 +83,7 @@ def prologue(L, NT, swap=False, RG=1):
           "\tshr.u32 %g, %lane, 2;", "\tand.b32 %q, %lane, 3;",
           "\tmov.u32 %cta, %ctaid.x;", f"\tmul.lo.u32 %row, %cta, {64*RG};", f"\tmul.lo.u32 %t0, %warp, {8*RG};",
           "\tadd.u32 %row, %row, %t0;", "\tadd.u32 %row, %row, %g;",
-          "\tshl.b32 %K, %nb, 8;", "\tshl.b32 %KS4, %nb, 5;", "\tmov.b32 %zero, 0;",
+          "\tshl.b32 %K, %nb, 8;", "\tshl.b32 %KS4, %nb, 5;", "\tmov.b32 %zero, 0;", "\tmov.b32 %mg, 0x4B400000;",
           # this lane's read addresses in the tiles
           "\tmov.u32 %sxa, sx;", f"\tmul.lo.u32 %t0, %g, {XS};", "\tadd.u32 %sxa, %sxa, %t0;",
           f"\tmul.lo.u32 %t0, %q, {QS};", "\tadd.u32 %sxa, %sxa, %t0;",
@@ -249,12 +254,12 @@ def gen_q4k(NT, RG=None):
                   f"\tld.shared.v4.f32 {{%f4, %f5, %f6, %f7}}, [%ssc+{8*t*SS + 16*j}];"]
             mm = "\tmma.sync.aligned.m8n8k16.row.col.s32.s8.u8.s32 {{{c}}}, {{%B{k}}}, {{{a}}}, {{{z}}};"
             for r in range(RG):
-                L += [mm.format(c="%c0, %c1", k=0, a=A(r,0), z="%zero, %zero"), mm.format(c="%c0, %c1", k=1, a=A(r,1), z="%c0, %c1"),
-                      mm.format(c="%c2, %c3", k=2, a=A(r,2), z="%zero, %zero"), mm.format(c="%c2, %c3", k=3, a=A(r,3), z="%c2, %c3")]
+                L += [mm.format(c="%c0, %c1", k=0, a=A(r,0), z="%mg, %mg"), mm.format(c="%c0, %c1", k=1, a=A(r,1), z="%c0, %c1"),
+                      mm.format(c="%c2, %c3", k=2, a=A(r,2), z="%mg, %mg"), mm.format(c="%c2, %c3", k=3, a=A(r,3), z="%c2, %c3")]
                 for e in range(2):
                     f0, f1, f2, f3 = (f"%fr{4*(2*r+e)+i}" for i in range(4))
                     a = acc(r, t, e)
-                    L += [*i2f("%f8", f"%c{e}"), *i2f("%f9", f"%c{2+e}"),
+                    L += [*i2f("%f8", f"%c{e}", True), *i2f("%f9", f"%c{2+e}", True),
                           f"\tmul.f32 %f10, %f4, {f0};", f"\tmul.f32 %f11, %f5, {f1};",
                           f"\tfma.rn.f32 {a}, %f10, %f8, {a};", f"\tfma.rn.f32 {a}, %f11, %f9, {a};",
                           f"\tfma.rn.f32 {a}, {f2}, %f6, {a};", f"\tfma.rn.f32 {a}, {f3}, %f7, {a};"]
