@@ -47,6 +47,8 @@ test: qe build/test_tokenizer build/test_kernels build/test_gemm ptxcheck
 	python3 -I tests/test_engine.py
 	python3 -I tests/test_engine.py --kv8
 	python3 -I tests/test_prefill.py
+	python3 -I tests/test_spec.py
+	python3 -I tests/test_spec.py --kv8
 	python3 -I tests/test_resident.py
 
 test-ref: build/test_ref

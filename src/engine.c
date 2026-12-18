@@ -82,6 +82,24 @@ int engine_serve(Engine *e, const char *model) {
     return 0;
 }
 
+// Single-stream speculative decoding by prompt lookup: draft tokens are what followed the latest earlier occurrence of
+// the last n tokens (n = 4..1) of prompt + output; one step of 1 + d rows (slot 0, positions pos..pos+d) checks them.
+// Rows are independent and bit-identical to single-row steps, so the output is exactly the plain greedy one; a
+// rejected row's K/V is rewritten by the step that next reaches its position, before any row attends to it.
+#define SPEC_ROWS 4
+static int spec_draft(const int *h, int n, int *d) {
+    for (int m = n - 1 < 4 ? n - 1 : 4; m >= 1; m--)
+        for (int j = n - m - 1; j >= 0; j--) {
+            int k = 0; while (k < m && h[j + k] == h[n - m + k]) k++;
+            if (k < m) continue;
+            int len = m == 1 ? 1 : SPEC_ROWS - 1, a = n - (j + m);   // a single-token match drafts 1 (2-row step)
+            if (len > a) len = a;
+            memcpy(d, h + j + m, sizeof(int) * len);
+            return len;
+        }
+    return 0;
+}
+
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static const int GRAPH_B[QE_NGRAPH] = {1, 2, 4, 8, 16, 32, 64};
 // smallest graph batch >= B (B <= 64)
@@ -250,17 +268,26 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int head) {
 }
 static void enqueue_step(Engine *e, int B) { enqueue_body(e, B, e->state, 1); }
 
-// QE_PROFILE: one plain (un-captured) step from the current state, per-kernel times; the caller restores state
+// QE_PROFILE: plain (un-captured) steps from the current state, per-kernel times; the caller restores state. The
+// first QE_PROFILE_WARM (default 100) steps only bring the clocks to their sustained level (one cold step reads
+// ffn_gu at 154 us, against 139 us inside the decode graph); the next QE_PROFILE_N (default 20) are averaged.
 static void prof_step(Engine *e, int B) {
-    prof_on = 1; prof_n = 0; prof(e, "start"); enqueue_step(e, B); prof_on = 0;
-    CK(cuStreamSynchronize(e->cu.st));
+    int warm = getenv("QE_PROFILE_WARM") ? atoi(getenv("QE_PROFILE_WARM")) : 100;
+    int n = getenv("QE_PROFILE_N") ? atoi(getenv("QE_PROFILE_N")) : 20;
+    unsigned st[4 * 64]; cu_d2h(st, e->state, (size_t)B * 16);
     const char *kinds[32]; double sum[32]; int cnt[32], nk = 0; double tot = 0;
-    for (int i = 1; i < prof_n; i++) {
-        float ms; CK(cuEventElapsedTime(&ms, prof_ev[i - 1], prof_ev[i])); tot += ms;
-        int k = 0; while (k < nk && strcmp(kinds[k], prof_name[i])) k++;
-        if (k == nk) { kinds[nk] = prof_name[i]; sum[nk] = 0; cnt[nk++] = 0; }
-        sum[k] += ms; cnt[k]++;
+    for (int it = 0; it < warm + n; it++) {
+        int on = it >= warm;
+        prof_on = on; prof_n = 0; prof(e, "start"); enqueue_step(e, B); prof_on = 0;
+        CK(cuStreamSynchronize(e->cu.st)); cu_h2d(e->state, st, (size_t)B * 16);
+        for (int i = 1; on && i < prof_n; i++) {
+            float ms; CK(cuEventElapsedTime(&ms, prof_ev[i - 1], prof_ev[i])); ms /= n; tot += ms;
+            int k = 0; while (k < nk && strcmp(kinds[k], prof_name[i])) k++;
+            if (k == nk) { kinds[nk] = prof_name[i]; sum[nk] = 0; cnt[nk++] = 0; }
+            sum[k] += ms; cnt[k]++;
+        }
     }
+    for (int k = 0; k < nk; k++) cnt[k] /= n;
     for (int k = 0; k < nk; k++) fprintf(stderr, "[prof] %-12s %4d x %8.1f us = %7.3f ms (%4.1f%%)\n", kinds[k], cnt[k], sum[k] * 1e3 / cnt[k], sum[k], 100 * sum[k] / tot);
     fprintf(stderr, "[prof] total %.3f ms (B = %d, un-graphed, events between launches)\n", tot, B);
 }
@@ -358,7 +385,7 @@ static void prefill(Engine *e, int ns, const int *const *p, const int *np, const
 
 static CUgraphExec graph_for(Engine *e, int B) {
     int i = 0; while (i < QE_NGRAPH && GRAPH_B[i] != B) i++;
-    if (i == QE_NGRAPH || B > e->bmax) { fprintf(stderr, "batch %d unsupported (bmax %d)\n", B, e->bmax); exit(1); }
+    if (i == QE_NGRAPH || (B > e->bmax && B > SPEC_ROWS)) { fprintf(stderr, "batch %d unsupported (bmax %d)\n", B, e->bmax); exit(1); }
     if (!e->step[i]) {
         CUgraph graph;
         CK(cuStreamBeginCapture(e->cu.st, CU_STREAM_CAPTURE_MODE_THREAD_LOCAL));
@@ -402,7 +429,8 @@ int engine_ctx(Engine *e, int ctx) {
             rope[(p * (HD / 2) + i) * 2] = (float)cos(th); rope[(p * (HD / 2) + i) * 2 + 1] = (float)sin(th);
         }
     e->rope = cu_alloc(sizeof(float) * 2 * ctx * (HD / 2)); cu_h2d(e->rope, rope, sizeof(float) * 2 * ctx * (HD / 2)); free(rope);
-    e->prompt = cu_alloc(4 * (size_t)bmax * ctx); e->hist = cu_alloc(4 * (size_t)bmax * ctx);
+    size_t hb = bmax < SPEC_ROWS ? SPEC_ROWS : bmax;   // argmax_step row r uses prompt/hist r (speculative steps)
+    e->prompt = cu_alloc(4 * hb * ctx); e->hist = cu_alloc(4 * hb * ctx);
     graph_for(e, 1);
     return 0;
 }
@@ -489,9 +517,10 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     size_t B = bmax < PF_ROWS ? PF_ROWS : bmax;   // activation rows: prefill runs up to PF_ROWS positions at once
     e->x = cu_alloc(4 * B * D); e->q = cu_alloc(4 * B * QD); e->k = cu_alloc(4 * B * KVD); e->v = cu_alloc(4 * B * KVD);
     e->att = cu_alloc(4 * B * QD); e->gbuf = cu_alloc(4 * B * F); e->ubuf = cu_alloc(4 * B * F);
-    e->logits = cu_alloc(4 * (size_t)bmax * c->vocab);
+    int lb = bmax < SPEC_ROWS ? SPEC_ROWS : bmax;   // single-stream speculative steps run up to SPEC_ROWS rows of slot 0
+    e->logits = cu_alloc(4 * (size_t)lb * c->vocab);
     e->hq = cu_q8_alloc((int)B * (F > QD ? F : QD));
-    e->state = cu_alloc(16 * (size_t)bmax); e->pstate = cu_alloc(16 * PF_ROWS);
+    e->state = cu_alloc(16 * (size_t)lb); e->pstate = cu_alloc(16 * PF_ROWS);
     double td = now();
     if (ctx > 0 && engine_ctx(e, ctx)) return -1;
     // weights live on the GPU and the tokenizer copied its strings: drop the 5 GB file mapping
@@ -537,8 +566,36 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
     CK(cuEventSynchronize(ev1));                // first token ready: wall-clock mark for startup measurements
     { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); e->first_token_unix = ts.tv_sec + ts.tv_nsec * 1e-9; }
     if (e->pbuf) { CK(cuMemFree(e->pbuf)); e->pbuf = 0; }   // pipelined prefill's extra chunks (idle: ev1 passed)
-    int n = 1;
-    if (on_token || stop_eos) {
+    int n = 1, spec = !getenv("QE_NOSPEC") && n_gen > 1;
+    if (spec) {
+        int *h = malloc(sizeof(int) * (size_t)(np + n_gen + SPEC_ROWS)), d[SPEC_ROWS], st4[4 * SPEC_ROWS], a[SPEC_ROWS];
+        memcpy(h, prompt, sizeof(int) * np);
+        CK(cuStreamSynchronize(cu->st));
+        cu_d2h(&h[np], e->hist + 4 * np, 4); out[0] = h[np];
+        if (on_token) on_token(e, out[0]);
+        int stop = stop_eos && out[0] == tok_eos(e->tok);
+        while (n < n_gen && !stop) {
+            int P = np + n - 1, nd = spec_draft(h, np + n, d);   // h[np + n - 1] = out[n - 1] is at position P
+            if (P + 1 + nd >= e->ctx) nd = e->ctx - P - 2 > 0 ? e->ctx - P - 2 : 0;
+            int R = nd == 0 ? 1 : nd == 1 ? 2 : 4;
+            for (int i = 0; i < R; i++) {   // rows past the draft repeat the last one (same slot, position, values)
+                int j = i <= nd ? i : nd;
+                st4[4 * i] = j ? d[j - 1] : h[np + n - 1]; st4[4 * i + 1] = P + j; st4[4 * i + 2] = 0; st4[4 * i + 3] = np;
+            }
+            CK(cuMemcpyHtoDAsync(e->state, st4, 16 * (size_t)R, cu->st));
+            CK(cuGraphLaunch(graph_for(e, R), cu->st));
+            for (int i = 0; i <= nd; i++)   // argmax_step: row i's next token at hist[i * ctx + P + i + 1]
+                CK(cuMemcpyDtoHAsync(&a[i], e->hist + 4 * ((size_t)i * e->ctx + P + i + 1), 4, cu->st));
+            CK(cuStreamSynchronize(cu->st));
+            for (int i = 0; i <= nd && n < n_gen && !stop; i++) {   // a[i] follows row i; it is valid while rows match
+                out[n] = h[np + n] = a[i]; n++;
+                if (on_token) on_token(e, a[i]);
+                stop = stop_eos && a[i] == tok_eos(e->tok);
+                if (i < nd && a[i] != d[i]) break;
+            }
+        }
+        free(h);
+    } else if (on_token || stop_eos) {
         CK(cuStreamSynchronize(cu->st));
         int t; cu_d2h(&t, e->hist + 4 * np, 4); out[0] = t;
         if (on_token) on_token(e, t);
@@ -554,7 +611,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
     }
     CK(cuEventRecord(ev2, cu->st));
     CK(cuEventSynchronize(ev2));
-    if (!on_token && !stop_eos) cu_d2h(out, e->hist + 4 * np, sizeof(int) * n);
+    if (!on_token && !stop_eos && !spec) cu_d2h(out, e->hist + 4 * np, sizeof(int) * n);
     float a, b; CK(cuEventElapsedTime(&a, ev0, ev1)); CK(cuEventElapsedTime(&b, ev1, ev2));
     if (e->pipe_waited) {   // prefill time without the device's waits for the upload (they belong to the load)
         for (int l = 0; l < e->w.c.n_layer; l++) { float w; CK(cuEventElapsedTime(&w, e->wev[2 * l], e->wev[2 * l + 1])); a -= w; }

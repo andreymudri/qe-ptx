@@ -1,0 +1,30 @@
+#!/usr/bin/env python3
+"""Speculative (prompt-lookup) single-stream decode must give exactly the plain greedy output: ids with --bench, and
+the streamed text (on_token, stop at EOS) without it, against QE_NOSPEC=1. The prompts make the model repeat itself,
+so 2- and 4-row verification steps run with both accepted and rejected drafts. Extra arguments go to qe (e.g. --kv8)."""
+import os, subprocess, sys
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROMPTS = ["Write the numbers from 1 to 80 separated by commas, nothing else.",
+           "Repeat this sentence five times: the quick brown fox jumps over the lazy dog.",
+           "Write a Python function that prints a 5x5 multiplication table, then the same function in C.",
+           "Explain what a CPU cache is in two sentences."]
+def qe(prompt, n, nospec, bench):
+    env = dict(os.environ, QE_NOSPEC="1") if nospec else {k: v for k, v in os.environ.items() if k != "QE_NOSPEC"}
+    args = [os.path.join(ROOT, "qe"), "-p", prompt, "-n", str(n)] + (["--bench", "--ids"] if bench else []) + sys.argv[1:]
+    return subprocess.run(args, capture_output=True, text=True, cwd=ROOT, check=True, env=env).stdout
+fails = 0
+for i, p in enumerate(PROMPTS):
+    for bench in (True, False):
+        a, b = qe(p, 200, False, bench), qe(p, 200, True, bench)
+        if bench:
+            a, b = (next(l for l in x.splitlines() if l.startswith("ids:")) for x in (a, b))
+        ok = a == b and len(a) > 100
+        fails += not ok
+        print(f"prompt {i} {'ids' if bench else 'text'}: {'ok' if ok else 'FAIL'}")
+for n in (1, 2):   # no speculative step at n = 1; one at n = 2
+    a, b = (next(l for l in qe(PROMPTS[0], n, ns, True).splitlines() if l.startswith("ids:")) for ns in (False, True))
+    ok = a == b and len(a.split()) == n + 1
+    fails += not ok
+    print(f"-n {n} ids: {'ok' if ok else 'FAIL'}")
+print("speculative decode test" + (" " + " ".join(sys.argv[1:]) if sys.argv[1:] else "") + ":", "PASS" if not fails else "FAIL")
+sys.exit(fails != 0)

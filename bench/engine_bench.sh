@@ -54,6 +54,15 @@ for i, p in enumerate(prompts):
               "decode_power_w": w, "power_samples": ns, "decode_tok_per_j": (j["gen_tokens"] - 1) / (w * j["decode_s"]) if w else None})
     single.append(j); print(j, file=sys.stderr)
 res["single"] = single
+# the same single-stream runs without speculative decoding (QE_NOSPEC: one token per step), for comparison
+os.environ["QE_NOSPEC"] = "1"; nospec = []
+for i, p in enumerate(prompts):
+    out, t0, vram = run_qe(["./qe", "-p", p, "-n", "256", "--bench", "--json"]); t1 = time.time()
+    j = json.loads(out.strip().splitlines()[-1]); w, ns = pw.win(t1 - j["decode_s"], t1)
+    nospec.append((j["decode_tok_s"], (j["gen_tokens"] - 1) / (w * j["decode_s"]) if w else None))
+del os.environ["QE_NOSPEC"]
+res["single_nospec_decode_tok_s_median"] = statistics.median(a for a, _ in nospec)
+res["single_nospec_tok_per_j_median"] = statistics.median(b for _, b in nospec if b)
 res["single_decode_tok_s_median"] = statistics.median(s["decode_tok_s"] for s in single)
 res["single_tok_per_j_median"] = statistics.median(s["decode_tok_per_j"] for s in single if s["decode_tok_per_j"])
 res["startup_s_median"] = statistics.median(s["process_start_to_first_token_s"] for s in single)
