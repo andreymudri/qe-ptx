@@ -670,11 +670,12 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   latency hides behind the softmax and PV: one row at position 15,000 160 → 145 µs (the same early load in the f16
   kernel measured 2–7% slower, not used); `--kv8` decode 86.6 → 88.5 tok/s at 9,342 tokens, 72.7 → 74.6 at 15,346.
   Prefill against Ollama (its own server as in the 15k run, flash attention, f16 KV, num_ctx 10,000, a unique first
-  line per request so its prompt cache cannot help; `build/ollama_pf.py`), qe f16 cache: 2,4xx tokens 1.58–1.66 vs
-  1.72 s; 6,5xx 4.68–4.73 vs 4.93 s; 9,3xx 7.17–7.19 vs 7.28 s (`--kv8` 7.00 s); 15,346 14.6 vs 13.3 s. Up to ~9k
-  tokens Ollama's prefill is 2–5% faster: there qe's time is the 32-row GEMMs (gate/up 245 µs and down 146 µs per
-  layer, issue-bound on the fp32 epilogue per 32-weight block that keeps them bit-equal to the matvecs); past that
-  qe's attention wins. Speculative steps of 5–8 rows run `attn_fa` as two row quads that each stream the same K/V
+  line per request so its prompt cache cannot help; `build/ollama_pf.py`; two runs each) against qe f16 cache (three
+  runs each): 2,4xx tokens Ollama 1.58–1.66 s, qe 1.65 s; 6,5xx 4.68–4.73 vs 4.75–4.78 s; 9,3xx 7.17–7.19 vs
+  7.16–7.22 s (`--kv8` 7.00 s); 15,346 14.6 vs 13.3 s. Even (within 0–3%) up to ~9k tokens, where qe's time is the
+  32-row GEMMs (gate/up 245 µs and down 146 µs per layer, issue-bound on the fp32 epilogue per 32-weight block that
+  keeps them bit-equal to the matvecs; with the attention launches skipped, a timing-only hack, prefill would be 12%
+  shorter at 2,411 tokens and 18% at 6,565); past that qe's attention wins. Speculative steps of 5–8 rows run `attn_fa` as two row quads that each stream the same K/V
   (8 rows at position 15,000: 266 µs, one row 163 µs); one CTA for both quads (K fragments and the staged V chunk
   shared, same per-row bits) measured 269 µs there and 140 against 101 µs at position 3,000: not used. A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
   decodes at 36.8 tok/s; at 6,720 tokens decode goes 58.3 → 67.1 tok/s with the 1-head row-sharing kernel for
