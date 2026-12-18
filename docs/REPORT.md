@@ -131,6 +131,9 @@ word plus its block's f16 scale, dequantized once and fed to both rows. It is eq
 `test_prefill`). It serves kv8 prefill and kv8 speculative steps past position 512 (the int8 cache has no tree). At
 2,400 prompt tokens: prefill 2.69 → 2.46 s (−8.5%), decode 86.0 → 88.2 tok/s (+2.5%), ids identical. The gains are
 smaller than with f16: 32 B of spill, and twice the load instructions per position. Binary 490,408 → 498,600 B.
+The same two-heads-per-CTA transformation applied to `attn_decode_kv8` (bit-identical, tested) made kv8 plain batched
+decode slower: B = 16 at ~1,000–1,400 context, 594.0 → 536.4 tok/s (−10%). It is not used. kv8 batches keep
+`attn_decode_kv8`.
 
 Short contexts lose, and the bench prompts never reach position 512. Always on, the mean dropped 99.51 → 98.32 with
 the threshold at 128 and → 99.24 at 256. The 512-thread CTA is slower than `attn_decode`'s while attention is small.
