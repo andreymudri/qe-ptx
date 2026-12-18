@@ -28,6 +28,8 @@ typedef struct {
 typedef struct { CUdeviceptr q; CUdeviceptr d; CUdeviceptr s; } Q8Buf;  // int8 values, f32 scales, f32 scaled sums
 
 void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv);
+void cu_ctx(Cu *cu);   // cu_init = cu_ctx (driver, context, stream) + cu_modules (kernel images, functions, workspace)
+void cu_modules(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv);
 CUdeviceptr cu_alloc(size_t bytes);
 void cu_h2d(CUdeviceptr d, const void *h, size_t n);
 void cu_d2h(void *h, CUdeviceptr d, size_t n);

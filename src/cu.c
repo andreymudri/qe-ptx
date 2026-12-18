@@ -19,7 +19,8 @@ void cu_check(CUresult r, const char *what, const char *file, int line) {
 static CUstream cu_stream;
 #define QE_NCNT 4096   // ordmv split-K counters: row blocks of 128 rows
 
-void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
+void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) { cu_ctx(cu); cu_modules(cu, ptx, ptx_mma, ptx_mv); }
+void cu_ctx(Cu *cu) {
     cu->kv8 = 0;
     CK(cuInit(0)); CUdevice dev; CK(cuDeviceGet(&dev, 0));
     CK(cuCtxCreate(&cu->ctx, NULL, 0, dev));
@@ -27,6 +28,8 @@ void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
     CK(cuCtxSetLimit(CU_LIMIT_STACK_SIZE, 0)); CK(cuCtxSetLimit(CU_LIMIT_PRINTF_FIFO_SIZE, 0)); CK(cuCtxSetLimit(CU_LIMIT_MALLOC_HEAP_SIZE, 0));
     CK(cuStreamCreate(&cu->st, CU_STREAM_NON_BLOCKING));
     cu_stream = cu->st;
+}
+void cu_modules(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) {
     char log[16384] = {0};
     CUjit_option o[] = {CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES, CU_JIT_OPTIMIZATION_LEVEL};
     void *v[] = {log, (void *)(size_t)sizeof log, (void *)(size_t)4};

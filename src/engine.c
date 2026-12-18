@@ -12,11 +12,24 @@
 #include <signal.h>
 #include <stdint.h>
 
-// The PTX kernels, assembled by ptxas at build time (build/*.cubin), are embedded in the binary.
-__asm__(".section .rodata\n.balign 8\n.global qe_ptx\nqe_ptx:\n.incbin \"build/kernels.cubin\"\n.byte 0\n"
-        ".balign 8\n.global qe_ptx_mma\nqe_ptx_mma:\n.incbin \"build/kernels_mma.cubin\"\n.byte 0\n"
-        ".balign 8\n.global qe_ptx_mv\nqe_ptx_mv:\n.incbin \"build/kernels_mv.cubin\"\n.global qe_ptx_end\nqe_ptx_end:\n.byte 0\n.previous\n");
-extern const char qe_ptx[], qe_ptx_mma[], qe_ptx_mv[], qe_ptx_end[];
+// The PTX kernels, assembled by ptxas at build time (build/*.cubin), are embedded LZ4-block-compressed
+// (tools/pack_cubin.py: u32 count, u32 size of each cubin, the compressed concatenation) and decoded at start.
+__asm__(".section .rodata\n.balign 8\n.global qe_ptx\nqe_ptx:\n.incbin \"build/kernels.lz\"\n"
+        ".global qe_ptx_end\nqe_ptx_end:\n.byte 0\n.previous\n");
+extern const char qe_ptx[], qe_ptx_end[];
+static size_t lz_dec(const uint8_t *s, size_t n, uint8_t *d) {   // LZ4 block format; the last sequence is literals only
+    const uint8_t *e = s + n; uint8_t *o = d;
+    while (s < e) {
+        unsigned t = *s++, b; size_t l = t >> 4, m = (t & 15) + 4;
+        if (l == 15) do { b = *s++; l += b; } while (b == 255);
+        memcpy(o, s, l); o += l; s += l;
+        if (s >= e) break;
+        size_t off = s[0] | (size_t)s[1] << 8; s += 2;
+        if ((t & 15) == 15) do { b = *s++; m += b; } while (b == 255);
+        for (const uint8_t *r = o - off; m--;) *o++ = *r++;   // byte by byte: a match may overlap its own output
+    }
+    return o - d;
+}
 
 // ---------------- resident weights (qe --serve / --attach) ----------------
 // A server process loads the weights once and exports the device arena (CUDA IPC); a client maps it instead of
@@ -76,7 +89,26 @@ static int graph_round(int B) { int i = 0; while (i < QE_NGRAPH - 1 && GRAPH_B[i
 
 // Weights are sub-allocated from one device arena; uploads are queued and run in bulk (cu_upload_all).
 static UpJob up_jobs[512]; static int up_n, up_group; static CUdeviceptr up_next;
-static void *cu_init_thread(void *a) { Engine *e = a; cu_init(&e->cu, qe_ptx, qe_ptx_mma, qe_ptx_mv); return NULL; }
+// the kernel images are decoded on their own thread while cu_init_thread creates the context
+static uint8_t *lz_img; static pthread_t lz_th;
+static void *lz_thread(void *a) {
+    (void)a; const uint32_t *h = (const uint32_t *)qe_ptx;
+    size_t raw = 0, hl = 4 * (1 + (size_t)h[0]);
+    for (uint32_t i = 0; i < h[0]; i++) raw += h[1 + i];
+    lz_img = aligned_alloc(16, raw);
+    if (h[0] != 3 || lz_dec((const uint8_t *)qe_ptx + hl, (size_t)(qe_ptx_end - qe_ptx) - hl, lz_img) != raw) {
+        fprintf(stderr, "qe: corrupt embedded kernels\n"); exit(1);
+    }
+    return NULL;
+}
+static void *cu_init_thread(void *a) {
+    Engine *e = a; const uint32_t *h = (const uint32_t *)qe_ptx;
+    cu_ctx(&e->cu);
+    pthread_join(lz_th, NULL);
+    cu_modules(&e->cu, (const char *)lz_img, (const char *)lz_img + h[1], (const char *)lz_img + h[1] + h[2]);
+    free(lz_img); lz_img = NULL;   // cuModuleLoadData copied the images
+    return NULL;
+}
 
 static CUdeviceptr up(Engine *e, const GTensor *t, int *type) {
     if (type) *type = t->type;
@@ -341,7 +373,11 @@ static CUgraphExec graph_for(Engine *e, int B) {
 // KV cache, RoPE table, prompt and history buffers for ctx positions per sequence. Sized per request by the CLI
 // (prompt + tokens to generate), so a short chat does not reserve 4096 slots of KV. Re-sizing drops the graphs.
 int engine_ctx(Engine *e, int ctx) {
-    if (ctx > 4096) { fprintf(stderr, "ctx > 4096 not supported by attn_decode (shared-memory scores)\n"); return -1; }
+    if (ctx > 4096) {
+        fprintf(stderr, "ctx > 4096 not supported by attn_decode (shared-memory scores)\n");
+        engine_upload_join(e);   // pipelined load: the caller exits on this error
+        return -1;
+    }
     if (ctx <= e->ctx) return 0;
     const Qwen3Cfg *c = &e->w.c;
     const int HD = c->head_dim, KVD = c->n_kv * HD, bmax = e->bmax;
@@ -378,6 +414,7 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     if (bmax > 64) { fprintf(stderr, "bmax > 64 unsupported\n"); return -1; }
     bmax = graph_round(bmax);
     e->bmax = bmax;
+    pthread_create(&lz_th, NULL, lz_thread, NULL);
     pthread_t cth; pthread_create(&cth, NULL, cu_init_thread, e);   // driver init + context overlap the parsing below
     if (gguf_open(&e->g, path)) return -1;
     qwen3_bind(&e->w, &e->g, 4096);
@@ -467,7 +504,11 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
 
 int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eos, int *out,
                     double *t_prefill, double *t_decode, void (*on_token)(Engine *, int)) {
-    if (np < 1 || n_gen < 1 || np + n_gen > e->ctx) { fprintf(stderr, "prompt+gen exceeds ctx %d\n", e->ctx); return 0; }
+    if (np < 1 || n_gen < 1 || np + n_gen > e->ctx) {
+        fprintf(stderr, "prompt+gen exceeds ctx %d\n", e->ctx);
+        engine_upload_join(e);   // pipelined load: the upload threads must not outlive the caller's exit
+        return 0;
+    }
     Cu *cu = &e->cu;
     CUgraphExec g = graph_for(e, 1);
     int st[4] = {prompt[np - 1], np - 1, 0, np};

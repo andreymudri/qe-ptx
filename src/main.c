@@ -114,6 +114,7 @@ int main(int argc, char **argv) {
         if (engine_ctx(&e, ctx ? ctx : (np + n < cap ? np + n : cap))) return 1;
         double tp, td;
         int got = engine_generate(&e, p, np, n, !bench, out, &tp, &td, bench ? NULL : print_tok);
+        if (!got) return 1;
         if (bench) for (int i = 0; i < got; i++) print_tok(&e, out[i]);
         printf("\n");
         if (ids) { printf("ids:"); for (int i = 0; i < got; i++) printf(" %d", out[i]); printf("\n"); }

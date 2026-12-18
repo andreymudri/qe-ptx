@@ -10,7 +10,11 @@ SRC = src/main.c src/engine.c src/cu.c src/gguf.c src/tokenizer.c src/quant.c sr
 build/%.cubin: src/%.ptx
 	@mkdir -p build; $(CUDA)/bin/ptxas -arch=sm_75 -O3 $< -o $@
 
-qe: $(SRC) src/*.h build/kernels.cubin build/kernels_mma.cubin build/kernels_mv.cubin
+# the cubins are embedded LZ4-compressed (decoded at start: ~1 ms)
+build/kernels.lz: build/kernels.cubin build/kernels_mma.cubin build/kernels_mv.cubin tools/pack_cubin.py
+	python3 -I tools/pack_cubin.py $@ build/kernels.cubin build/kernels_mma.cubin build/kernels_mv.cubin
+
+qe: $(SRC) src/*.h build/kernels.lz
 	$(CC) $(CFLAGS) -I$(CUDA)/include $(SRC) -o $@ -lcuda -lm -lpthread
 	strip $@
 

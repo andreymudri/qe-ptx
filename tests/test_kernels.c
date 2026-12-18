@@ -214,6 +214,32 @@ int main(int argc, char **argv) {
         free(row); free(qraw);
     }
 
+    // 5c. attention over 333 positions (random f16 history): several software-pipelined passes of the score and V
+    // loops (16 positions per warp pass in two register sets) and a ragged last pass
+    {
+        const int NP = 333;
+        for (int i = 0; i < NP * KVD; i++) { kh[i] = f32_to_fp16(rnd()); vh[i] = f32_to_fp16(rnd()); }
+        cu_h2d(kc, kh, 2 * (size_t)NP * KVD); cu_h2d(vc, vh, 2 * (size_t)NP * KVD);
+        int stl[4] = {0, NP - 1, 0, 0}; cu_h2d(state, stl, 16);
+        k_attn(&cu, 1, CTX, qd, kc, vc, state, att, c->n_head, c->n_kv, scale, NULL); CK(cuStreamSynchronize(cu.st));
+        cu_d2h(ag, att, 4 * QD); memset(ar, 0, 4 * QD);
+        double *s = malloc(sizeof(double) * NP);
+        for (int h = 0; h < c->n_head; h++) {
+            int kvh = h / (c->n_head / c->n_kv); double mx = -1e30, den = 0;
+            for (int t = 0; t < NP; t++) {
+                double d = 0; for (int i = 0; i < HD; i++) d += qg[h * HD + i] * fp16_to_f32(kh[t * KVD + kvh * HD + i]);
+                s[t] = d * scale; if (s[t] > mx) mx = s[t];
+            }
+            for (int t = 0; t < NP; t++) { s[t] = exp(s[t] - mx); den += s[t]; }
+            for (int i = 0; i < HD; i++) {
+                double o = 0; for (int t = 0; t < NP; t++) o += s[t] / den * fp16_to_f32(vh[t * KVD + kvh * HD + i]);
+                ar[h * HD + i] = (float)o;
+            }
+        }
+        check("attn_decode (333 positions)", ag, ar, QD, 1e-4);
+        free(s); cu_h2d(state, st, 16);
+    }
+
     // 6. argmax_step: logits with a known max; prompt forcing
     int V = c->vocab; float *lg = malloc(4 * V); for (int i = 0; i < V; i++) lg[i] = rnd();
     lg[98765] = 5.0f; lg[123] = 5.0f; // tie -> lowest index 123
