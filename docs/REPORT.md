@@ -421,7 +421,11 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   it was slower (q 31.4 → 37.1 µs) and stays at one group. The same two groups in the Q6_K GEMM at B = 32 (the second
   group's planes at fixed offsets in the same 32-row unit, so no extra pointers) were bit-identical but slower:
   168 registers and 1 CTA per SM: down 147.7 → 167.5 µs, output head 1573 → 1819 µs; capped at 128: 248 B of
-  spills, output head 3146 µs. Not used.
+  spills, output head 3146 µs. Not used. q, k and v (v only where it is Q4_K) in one segmented GEMM launch
+  (`build/qkv_multi.patch`: one 1-D grid, each CTA picks its segment's weights, rows and split) were bit-identical and
+  13–15% faster than three serial GEMMs in `test_gemm`, but the engine already runs k and v on side branches beside q:
+  B = 8 537.0 → 539.6, B = 16 927.3 → 929.9, B = 32 1194.0 → 1191.2 (5 interleaved runs), within noise. Not used.
+  Nor a larger split for the 4096 × 4096 matrices at B = 16 (split 4: q 38.9 → 40.5 µs, o 34.6 → 36.8 µs).
 - Batched prefill shares prompt prefixes: a sequence whose prompt starts like an earlier one copies that sequence's
   K/V for the common positions (one device copy per layer) instead of computing them, in dependency levels (copies,
   then the sequence's own positions; ties go to the shallowest source, since each level with rows costs a pass over
