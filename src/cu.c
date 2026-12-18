@@ -39,8 +39,9 @@ void cu_modules(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv
     CUresult r = cuModuleLoadDataEx(&cu->mod, ptx, 3, o, v);
     if (r != CUDA_SUCCESS) { fprintf(stderr, "PTX JIT failed:\n%s\n", log); exit(1); }
 #define F(f) CK(cuModuleGetFunction(&cu->f, cu->mod, #f))
-    F(embed_q4k); F(rmsnorm_q8); F(q8_act); F(qk_norm_rope); F(attn_decode); F(argmax_step); F(qk_norm_rope_kv8); F(attn_decode_kv8); F(attn_rope); F(attn_decode_w2); F(attn_prefill_r2w2);
-    CK(cuFuncSetAttribute(cu->attn_prefill_r2w2, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536)); F(qk_norm_rope_leaf); F(attn_decode_leaf);
+    F(embed_q4k); F(rmsnorm_q8); F(q8_act); F(qk_norm_rope); F(attn_decode); F(argmax_step); F(qk_norm_rope_kv8); F(attn_decode_kv8); F(attn_rope); F(attn_decode_w2); F(attn_prefill_r2w2); F(attn_prefill_r2w2_kv8);
+    CK(cuFuncSetAttribute(cu->attn_prefill_r2w2, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536));
+    CK(cuFuncSetAttribute(cu->attn_prefill_r2w2_kv8, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, 65536)); F(qk_norm_rope_leaf); F(attn_decode_leaf);
 #undef F
     r = cuModuleLoadDataEx(&cu->mod_mma, ptx_mma, 3, o, v);
     if (r != CUDA_SUCCESS) { fprintf(stderr, "PTX JIT (mma) failed:\n%s\n", log); exit(1); }
@@ -136,13 +137,14 @@ void k_attn(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr kc, CUdeviceptr v
             int nh, int nkv, float scale, const Q8Buf *oq) {
     unsigned a = nkv, g = nh / nkv, c = ctx;
     CUdeviceptr zq = 0, xq = oq ? oq->q : zq, xd = oq ? oq->d : zq, xs = oq ? oq->s : zq;
-    if (cu->kv8) L(attn_decode_kv8, nh, B, 256, &q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs);
-    else if (cu->attn_r2 && 2 * (128 + 8 * ((c + 3) & ~3u)) <= 65536) {
+    if (cu->kv8 && !(cu->attn_r2 && 2 * (128 + 8 * ((c + 3) & ~3u)) <= 65536))
+        L(attn_decode_kv8, nh, B, 256, &q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs);
+    else if (cu->attn_r2 && 2 * (128 + 8 * ((c + 3) & ~3u)) <= 65536) {   // (int8 cache: attn_prefill_r2w2_kv8)
         // two rows x two heads (of a kv group) per CTA: the rows share every K/V load, the heads share them through L1
         // (tools/gen_attnr.py); shared memory 2 * (128 + max(8 ctx', 8192)) bytes, so ctx <= 4,080
         unsigned rows = B, sm = 8 * ((c + 3) & ~3u); sm = 2 * (128 + (sm > 8192 ? sm : 8192));
         void *args[] = {&q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs, &rows};
-        CK(cuLaunchKernel(cu->attn_prefill_r2w2, nh / 2, (B + 1) / 2, 1, 512, 1, 1, sm, cu->st, args, NULL));
+        CK(cuLaunchKernel(cu->kv8 ? cu->attn_prefill_r2w2_kv8 : cu->attn_prefill_r2w2, nh / 2, (B + 1) / 2, 1, 512, 1, 1, sm, cu->st, args, NULL));
     }
     else if (cu->attn_w2) {   // two heads of a group per CTA, shared memory sized for ctx (<= 41,088 B; tools/gen_attnw.py)
         void *args[] = {&q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs};

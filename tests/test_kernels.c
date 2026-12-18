@@ -273,7 +273,34 @@ int main(int argc, char **argv) {
             int same = !memcmp(oa, ob, 4 * nq) && !memcmp(ba, bb, nq + 2 * nd);
             printf("%-34s %s\n", "attn_prefill_r2w2 == attn_decode", same ? "ok" : "FAIL");
             if (!same) fails++;
-            free(k2); free(v2); free(qh); free(oa); free(ob); free(ba); free(bb);
+            free(k2); free(v2); free(qh);
+            {   // attn_prefill_r2w2_kv8 == attn_decode_kv8 bit for bit (int8 rows of KVD values + KVD/32 f16 scales),
+                // same rows, slots and positions, q8 output included
+                size_t rb = KVD + KVD / 16, cb = rb * 2 * CTX;   // bytes per row; per cache (two slots)
+                uint8_t *k8 = malloc(cb), *v8 = malloc(cb);
+                for (int m = 0; m < 2; m++) {
+                    uint8_t *c8 = m ? v8 : k8;
+                    for (size_t r = 0; r < 2 * (size_t)CTX; r++) {
+                        for (int i = 0; i < KVD; i++) c8[r * rb + i] = (uint8_t)(int8_t)(rnd() * 127);
+                        for (int i = 0; i < KVD / 32; i++) { uint16_t h = f32_to_fp16(0.01f + 0.02f * fabsf(rnd())); memcpy(c8 + r * rb + KVD + 2 * i, &h, 2); }
+                    }
+                }
+                CUdeviceptr kc8 = cu_alloc(cb), vc8 = cu_alloc(cb);
+                cu_h2d(kc8, k8, cb); cu_h2d(vc8, v8, cb);
+                cu.kv8 = 1;
+                for (int v = 0; v < 2; v++) {
+                    Q8Buf *qo = v ? &qb : &qa; float *o = v ? ob : oa; uint8_t *b = v ? bb : ba;
+                    cu.attn_r2 = v; k_attn(&cu, NR, CTX, q5, kc8, vc8, st5, o5, c->n_head, c->n_kv, scale, qo); cu.attn_r2 = 0;
+                    CK(cuStreamSynchronize(cu.st)); cu_d2h(o, o5, 4 * nq);
+                    cu_d2h(b, qo->q, nq); cu_d2h(b + nq, qo->d, nd); cu_d2h(b + nq + nd, qo->s, nd);
+                }
+                cu.kv8 = 0;
+                int same8 = !memcmp(oa, ob, 4 * nq) && !memcmp(ba, bb, nq + 2 * nd);
+                printf("%-34s %s\n", "attn_prefill_r2w2_kv8 == kv8", same8 ? "ok" : "FAIL");
+                if (!same8) fails++;
+                free(k8); free(v8);
+            }
+            free(oa); free(ob); free(ba); free(bb);
         }
         free(s); cu_h2d(state, st, 16);
     }

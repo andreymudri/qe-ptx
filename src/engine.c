@@ -721,8 +721,8 @@ static CUgraphExec graph_for(Engine *e, int B) {
 // 1054; neutral at ~150-280, -0.5% at short contexts).
 #define R2_POS 512
 #define W2_POS 320
-static int r2_pos(const Engine *e) {
-    if (e->cu.kv8 || getenv("QE_NOR2")) return 1 << 30;
+static int r2_pos(const Engine *e) {   // (f16 or int8 cache: attn_prefill_r2w2 / _kv8)
+    if (getenv("QE_NOR2")) return 1 << 30;
     return getenv("QE_R2POS") ? atoi(getenv("QE_R2POS")) : R2_POS;
 }
 static int w2_pos(const Engine *e) {

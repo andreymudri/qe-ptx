@@ -36,6 +36,14 @@ for k, pe in [(k, None) for k in (1, 2, 3, 5, 7, 12, 20, 32, 33, 40, 63, 64, 65,
         ok = ok and top(ev) == top(dict(ev, QE_NOPAIR="1"))
     fails += not ok
     print(f"{k:3d} words -> {np_:3d} prompt tokens{' (' + pe + ')' if pe else ''}: prefill == stepwise over 24 tokens: {'ok' if ok else 'FAIL'}")
+for k in (90, 420):   # int8 cache: prefill attention runs attn_prefill_r2w2_kv8, the steps attn_decode_kv8
+    out, _ = run(["--kv8", "-p", text(k)])
+    single = next(l for l in out.splitlines() if l.startswith("ids:")).split()[1:]
+    bout, _ = run(["--kv8", "--batch", "2", "-p", text(k), "-p", text(k)], dict(os.environ, QE_STEPWISE="1"))
+    step = next(l for l in bout.splitlines() if l.startswith("ids[0]")).split(":", 1)[1].split()
+    ok = single == step and len(single) == 24
+    fails += not ok
+    print(f"{k:3d} words --kv8: prefill == stepwise over 24 tokens: {'ok' if ok else 'FAIL'}")
 ps = ["-p", text(20), "-p", text(45), "-p", text(70), "-p", "zebras " + text(30)]
 def ids(out): return [l for l in out.splitlines() if l.startswith("ids[")]
 shared, _ = run(["--batch", "8"] + ps)
