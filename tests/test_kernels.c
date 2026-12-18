@@ -303,8 +303,9 @@ int main(int argc, char **argv) {
                 Q8Buf q1 = cu_q8_alloc(QD);
                 cu.fa = 1; cu.asc = part; k_attn(&cu, NR, CX, q5, kc2, vc2, st5, o5, c->n_head, c->n_kv, scale, &qb);
                 CK(cuStreamSynchronize(cu.st)); cu_d2h(ob, o5, 4 * nq); cu_d2h(bb, qb.q, nq); cu_d2h(bb + nq, qb.d, nd); cu_d2h(bb + nq + nd, qb.s, nd);
-                double er = relerr(ob, oa, (int)nq);
-                printf("%-34s rel.err %.2e (tol 1e-02) %s\n", "attn_fa vs fp32, 6000", er, er < 1e-2 ? "ok" : "FAIL");
+                double er = 0;   // per row: a short row's large outputs would hide the long rows' error in one sum
+                for (int r = 0; r < NR; r++) er = fmax(er, relerr(ob + (size_t)r * QD, oa + (size_t)r * QD, QD));
+                printf("%-34s rel.err %.2e (tol 1e-02) %s\n", "attn_fa vs fp32, 6000, worst row", er, er < 1e-2 ? "ok" : "FAIL");
                 if (!(er < 1e-2)) fails++;
                 int alone = 1;
                 float *o1h = malloc(4 * (size_t)QD); uint8_t *b1 = malloc(QD + 2 * (QD / 32) * 4);
