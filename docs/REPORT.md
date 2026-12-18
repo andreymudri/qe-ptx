@@ -267,24 +267,27 @@ Memory stays at 6801 MHz in every row. The stock settings were restored after th
 
 | Setting | Single tok/s | W | tok/J | B=32 tok/s (128 tok) | W | tok/J |
 |---|---|---|---|---|---|---|
-| stock (~1875 MHz) | 79.06 | 197.1 | 0.401 | 1045.6 | 198.5 | 5.27 |
-| SM ≤ 1650 MHz | 78.05 | 152.2 | 0.513 | 1030.8 | 193.4 | 5.33 |
-| SM ≤ 1500 MHz | 77.12 | 135.9 | 0.568 | 948.6 | 159.4 | 5.95 |
-| SM ≤ 1350 MHz | 76.04 | 122.9 | 0.619 | 865.7 | 134.1 | 6.45 |
-| SM ≤ 1200 MHz | 74.68 | 112.6 | 0.663 | 780.0 | 116.8 | **6.68** |
-| SM ≤ 1000 MHz | 67.99 | 101.4 | **0.671** | 651.9 | 98.7 | 6.60 |
-| power limit 150 W | 77.94 | 149.5 | 0.521 | 915.6 | 147.9 | 6.19 |
-| power limit 125 W | 76.17 | 123.9 | 0.615 | 813.6 | 122.0 | 6.67 |
+| stock (~1860 MHz) | 99.13 | 194.9 | 0.509 | 1314.7 | 198.2 | 6.63 |
+| SM ≤ 1650 MHz | 97.45 | 157.5 | 0.619 | 1296.5 | 193.7 | 6.69 |
+| SM ≤ 1500 MHz | 95.80 | 139.3 | 0.688 | 1187.0 | 159.6 | 7.44 |
+| SM ≤ 1350 MHz | 93.83 | 124.9 | 0.751 | 1078.4 | 134.0 | 8.05 |
+| SM ≤ 1200 MHz | 91.16 | 114.2 | 0.798 | 968.3 | 117.2 | **8.26** |
+| SM ≤ 1000 MHz | 81.83 | 101.6 | **0.806** | 803.4 | 98.9 | 8.13 |
+| power limit 150 W | 96.80 | 148.9 | 0.650 | 1140.1 | 147.9 | 7.71 |
+| power limit 125 W | 93.54 | 123.1 | 0.760 | 1005.0 | 122.3 | 8.22 |
 
-SM ≤ 1500 MHz costs 2.5% single-stream speed for +42% tok/J. SM ≤ 1200 MHz costs 5.5% for +65% (0.663 tok/J,
-2.07× Ollama's stock 0.321); the best single-stream figure is 0.671 tok/J at ≤ 1000 MHz and the best B = 32 figure
-6.68 tok/J at ≤ 1200 MHz. Ollama was not re-measured under these settings and would gain too. Single-stream decode
-is close to memory-bound down to ~1200 MHz (−5.5% speed for −36% clock); batched decode follows the core clock.
+Re-measured 2026-12-18 with the current engine (speculative single-stream steps; the 2026-12-02 sweep had 79.06 tok/s
+and 0.401 tok/J stock, 0.671 tok/J best). SM ≤ 1500 MHz costs 3.4% single-stream speed for +35% tok/J. SM ≤ 1200 MHz
+costs 8.0% for +57% (0.798 tok/J, 2.49× Ollama's stock 0.321); the best single-stream figure is 0.806 tok/J at
+≤ 1000 MHz and the best B = 32 figure 8.26 tok/J at ≤ 1200 MHz. Ollama was not re-measured under these settings and
+would gain too. Single-stream decode stays close to memory-bound down to ~1200 MHz (−8% speed for −36% clock; the
+speculative steps add some compute); batched decode follows the core clock.
 
 `qe --eco[=MHz]` applies this per run: it locks the SM clock to ≤ 1350 MHz (or the given value) with
 `sudo -n nvidia-smi -lgc 300,<MHz>` before loading and resets it (`-rgc`) on exit and on fatal signals (checked:
 clocks back to 1875 MHz after a normal exit and after SIGINT; without passwordless sudo it warns and runs at stock
-clocks). Measured: 75.6 tok/s single-stream at ~119 W (≈ 0.63 tok/J), against 79.5 tok/s at ~196 W stock.
+clocks). Measured in the sweep above (≤ 1350 MHz): 93.8 tok/s single-stream at ~125 W (0.75 tok/J), against
+99.1 tok/s at ~195 W stock.
 
 ## Where the ceilings come from
 
