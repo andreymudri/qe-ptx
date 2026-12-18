@@ -626,8 +626,10 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   order. An mma output element is a dot product of its own row only, and chunk boundaries and every reduction order
   are fixed, so a row's result is still bit-identical alone, in a prefill quad, in a speculative step or a batch
   (test_kernels memcmp, test_prefill prefill == stepwise, test_spec); it is not equal to the fp32 kernels (rel.
-  error 1.6e-4 on random data), as with llama.cpp's flash attention. 15,346 tokens: prefill 51.2 → 28.7 s, decode
-  37.4 → 55.2 tok/s (Ollama 14.6 s, 21.3 tok/s); 9,342 tokens: 20.5 → 12.5 s, 58.3 → 76.7 tok/s. A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
+  error 1.6e-4 on random data), as with llama.cpp's flash attention. Each CTA then walks 32 chunks (2,048
+  positions) with a running max (online softmax, chunk order) and writes one partial: 4× fewer Q loads and 32×
+  fewer partials than one per chunk. 15,346 tokens: prefill 51.2 → 28.7 (one partial per chunk) → 17.7 s, decode
+  37.4 → 55.2 → 69.3 tok/s (Ollama 14.6 s, 21.3 tok/s); 9,342 tokens: 20.5 → 12.5 → 8.9 s, 58.3 → 76.7 → 85.6 tok/s. A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
   decodes at 36.8 tok/s; at 6,720 tokens decode goes 58.3 → 67.1 tok/s with the 1-head row-sharing kernel for
   speculative steps, ids identical. `engine_ctx` checks free VRAM first and prints the largest ctx that fits
   (and the `--kv8` hint). The default KV cache is f16 (like

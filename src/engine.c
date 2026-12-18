@@ -767,7 +767,7 @@ int engine_ctx(Engine *e, int ctx) {
     const int lng = ctx > QE_CTX_SHARED || getenv("QE_ATTNLONG");
     const size_t arows = (bmax < PF_ROWS ? PF_ROWS : bmax) + 1;   // + 1: attn_prefill_r2_long's slices are row pairs
     // tensor-core attention past QE_CTX_SHARED (f16 cache; tools/gen_fa.py; QE_FA=0: the fp32 _long kernels): 15,346-
-    // token prompt, prefill 51.2 -> 28.7 s, decode 37.4 -> 55.2 tok/s (9,342: 20.5 -> 12.5 s, 58.3 -> 76.7 tok/s)
+    // token prompt, prefill 51.2 -> 17.7 s, decode 37.4 -> 69.3 tok/s (9,342: 20.5 -> 8.9 s, 58.3 -> 85.6 tok/s)
     const int fa = lng && !e->cu.kv8 && !(getenv("QE_FA") && !atoi(getenv("QE_FA")));
     if (e->ctx) {   // grow: free the old buffers and every captured graph (they hold the old pointers)
         for (int l = 0; l < c->n_layer; l++) { CK(cuMemFree(e->kc[l])); CK(cuMemFree(e->vc[l])); }
@@ -782,8 +782,8 @@ int engine_ctx(Engine *e, int ctx) {
     }
     {   // the KV cache must fit in what is free (after freeing the old one): say how far it can go
         size_t fr, tot, row = e->cu.kv8 ? (size_t)(KVD + KVD / 16) : (size_t)2 * KVD, per = 2 * (size_t)c->n_layer * row * bmax;
-        if (lng) per += 4 * arows * c->n_head * (fa ? 3 : 1);   // + the attention scores of every activation row
-        // (attn_fa: a 528-byte partial per 64 positions, ~8.3 B per position: counted as 12)
+        if (lng) per += 4 * arows * c->n_head;   // + the attention scores of every activation row
+        // (attn_fa: a 528-byte partial per 256 positions, ~2.1 B per position)
         CK(cuMemGetInfo(&fr, &tot));
         size_t need = per * ctx + ((size_t)64 << 20), have = fr;   // + rope, history and staging (< 64 MiB)
         if (need > have) {
@@ -796,7 +796,7 @@ int engine_ctx(Engine *e, int ctx) {
         }
     }
     e->ctx = ctx;
-    if (lng) e->cu.asc = cu_alloc(fa ? 528 * arows * c->n_head * (((size_t)ctx + 63) / 64) : 4 * arows * c->n_head * (((size_t)ctx + 3) & ~(size_t)3));
+    if (lng) e->cu.asc = cu_alloc(fa ? 528 * arows * c->n_head * (((size_t)ctx + 2047) / 2048) : 4 * arows * c->n_head * (((size_t)ctx + 3) & ~(size_t)3));
     e->cu.fa = fa;
     e->cu.leaf = bmax == 1 && !e->cu.kv8 && !fa && !getenv("QE_NOTREE");   // tree speculation (single stream, f16 cache)
     for (int l = 0; l < c->n_layer; l++) {   // no zeroing: attention reads only written slots

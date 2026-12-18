@@ -150,7 +150,7 @@ void k_attn(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr kc, CUdeviceptr v
     // past ctx 8,176 (engine.h QE_CTX_SHARED; or QE_ATTNLONG=1): the scores in global memory, same arithmetic
     if (cu->fa) {   // chunk partials, then their combine (and the q8 output) in chunk order
         if (nh != 4 * (int)nkv) { fprintf(stderr, "attn_fa: needs 4 query heads per kv head\n"); exit(1); }
-        unsigned rows = B, nch = (c + 63) / 64;
+        unsigned rows = B, nch = (c + 2047) / 2048;   // groups of 32 64-position chunks, one partial each
         void *args[] = {&q, &kc, &vc, &state, &cu->asc, &a, &scale, &c, &rows, &nch};
         CK(cuLaunchKernel(cu->attn_fa, nch, (B + 3) / 4, nkv, 256, 1, 1, 0, cu->st, args, NULL));
         void *cargs[] = {&cu->asc, &state, &out, &nch, &xq, &xd, &xs};
