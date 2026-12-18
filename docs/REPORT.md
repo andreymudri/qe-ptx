@@ -667,6 +667,17 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   use it once every row is past `QE_FAW_POS` = 2,048 (512–2,048 measured alike). 15,346 tokens: prefill 16.3 → 13.3 s
   (Ollama 14.6 s); 9,342: 8.2 → 7.3 s, `--kv8` 9.0 → 7.4 s; 6,565: 5.34 → 4.93 s; the 30,288-token `--kv8` prompt
   56.0 → 35.0 s (864 tok/s); ids identical in each pair.
+  Smaller partials (G = 8 or 16 chunks instead of 32) were measured and not used. One decode row at G = 32 leaves
+  the GPU part-idle at mid contexts: 8 kv heads × ⌈n / 2,048⌉ CTAs. At G = 8, attention for one row at position
+  3,000 drops 82 → 45 µs, at 6,000 124 → 78 µs and at 9,000 139 → 112 µs, with 15,000 a tie (build/fa_bench_g*.c).
+  A CTA can also run k consecutive groups in one loop that stores each group's partial at its boundary and keeps
+  the K/V prefetch going (build/gen_fa_g.py). The grid then picks the CTA count while the bits depend only on G:
+  output hashes are equal for 1–32 CTAs per head at G = 8, and at G = 32 they equal the shipped kernels. But the
+  engine runs neither. Decode verifies several speculative rows per step, which already spreads the work, and the
+  32-row prefill writes and re-reads 4× more partial records (rows × heads × groups × 528 B: 16 MB per layer at
+  15,000 positions instead of 4). G = 8 / 16 end to end: prefill 2–6% slower at every length (15,346 tokens 13.31
+  → 14.05 / 13.79 s, 9,342 7.16 → 7.43 / 7.43 s), decode +6–7% at 2,411 tokens (94.0 → 99.8 / 101.1 tok/s),
+  about even at 6,565 and 9,342 tokens, and −2 to −4% at 15,346 tokens.
   The int8 cache's dequantisation (both FA kernels) was 18 instructions per 8 values (bfe, cvt to f32, f32 multiply,
   cvt to f16 per value) and made `--kv8` decode slower than f16 at long contexts though it reads half the bytes
   (15,346 tokens: 157 µs per layer, 210 GB/s; f16 162 µs, 388 GB/s). Now a byte b ^ 0x80 placed under 0x64 (`prmt`)
