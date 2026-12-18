@@ -387,6 +387,9 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   (3.3% of GPU samples) and stays bit-identical (`test_gemm`), but the model is slower: B = 8 517.6 → 513.1,
   B = 16 805.0 → 800.3, B = 32 1181.1 → 1154.6 tok/s (5 interleaved runs each). The reduction then runs in one CTA per
   tile at the kernel's tail, where the separate launch spreads it over every SM. Not used.
+  A larger split for the 4096-row matrices (q, o; split 4 or 8 instead of 2, matvec and GEMM together so they stay
+  identical) left the B = 1 q matvec within noise (26.8–28.7 µs) and made the B = 32 q/o GEMMs slower (45 → 50 µs at
+  split 4, 60 µs at 8): the q matvec's 83% of bandwidth is not a CTA-count limit.
 - Independent GEMMs run side by side: at B = 8..64 the k and v GEMMs go on two side branches of the step beside q's
   (each split-K in its own workspace slice), and up's beside gate's. The q GEMM's last wave and the tails of gate/up
   otherwise leave SMs idle. Same kernels and inputs, so the same bits (`build/idcmp`-style id comparison over
