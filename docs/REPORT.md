@@ -157,7 +157,10 @@ Then a context whose token equals what the lookup falls back to (3 tokens → 2 
 2-token and 14,599 of the 3-token contexts. Every lookup of a context in the full table gives the same token with the
 pruned one (`build/ngeq.py`: 281,337 lookups, 0 differ), and the measured speed is the same (98.22 vs 98.21); the binary
 went 544 → 421 KB. The freed room was tried on 3-token contexts at ≥ 25% of ≥ 3 (+82 KB): single-stream +0.55%
-(98.21 → 98.76) but B = 4 −0.4% (314.9 → 313.5), so not used. Cost: binary 187 → 421 KB, 60% of the 703.5 KB the
+(98.21 → 98.76) but B = 4 −0.4% (314.9 → 313.5), so not used. A seventh round (323 prompts: writing tasks, arithmetic
+word problems, comparisons, everyday how-tos, programming concepts, SQL, Portuguese everyday questions) simulated +0.25%
+on held-out output and measured +0.1% (98.36 → 98.46), B = 4 unchanged (315.0), for +20 KB: within noise, not used;
+the table has stopped gaining from more of the same kind of corpus. Cost: binary 187 → 421 KB, 60% of the 703.5 KB the
 1000× size witness allows.
 
 Batched speculative decoding (graph batches ≤ 4, default; `QE_NOSPEC=1` off). Each sequence drafts as above, and one
