@@ -67,7 +67,12 @@ exactly the subtrees of its own butterfly (float addition commutes), so scores, 
 logits printed identical to 6 decimals at 2,600 positions, f16 and int8 KV); 9 shuffles replace 40. Attention at 3,800
 positions: 225 → 111 → 73 µs per layer. Attention CTAs now run the heads of a kv group first, then rows, then groups, so CTAs running together read the
 same K/V from L2: 3,400-token prefill 5.61 → 5.39 s (scheduling only; B = 32 decode unchanged within noise, while
-rows-first was 2% slower there). What remains is one SM's load throughput (score and V loops ~35 µs each):
+rows-first was 2% slower there). Prefill rows use `attn_decode_w2` (`tools/gen_attnw.py`): two copies of the kernel in one 512-thread CTA, each half
+running one head of the same kv group with its own shared arrays and named barrier, so both read each K/V row at
+the same time and L1 serves the second. Same instructions per (row, head): `test_kernels` checks it against
+`attn_decode` with memcmp. Prefill 1,062 tokens 1.085 → 1.031 s, 3,400 tokens 5.30 → 4.47 s; attention was 55% of
+that prefill (2.96 of 5.35 s). Four heads per CTA need 1,024 threads at ≤ 64 registers: capped, it spilled and was
+slower (3.34 vs 3.05 s at 2,580 tokens). Decode keeps one head per CTA (B = 32 −1% with two). What remains is one SM's load throughput (score and V loops ~35 µs each):
 32 or 8 active CTAs take the same time, and 16 positions per pass, other cache operators, or dropping the f16
 conversions changed it by ≤ 3%.
 

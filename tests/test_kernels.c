@@ -237,6 +237,15 @@ int main(int argc, char **argv) {
             }
         }
         check("attn_decode (333 positions)", ag, ar, QD, 1e-4);
+        {   // attn_decode_w2 (two heads per CTA, used by prefill) must equal attn_decode bit for bit
+            float *a2 = malloc(4 * QD);
+            cu.attn_w2 = 1; k_attn(&cu, 1, CTX, qd, kc, vc, state, att, c->n_head, c->n_kv, scale, NULL); cu.attn_w2 = 0;
+            CK(cuStreamSynchronize(cu.st)); cu_d2h(a2, att, 4 * QD);
+            int same = !memcmp(a2, ag, 4 * QD);
+            printf("%-34s %s\n", "attn_decode_w2 == attn_decode", same ? "ok" : "FAIL");
+            if (!same) fails++;
+            free(a2);
+        }
         free(s); cu_h2d(state, st, 16);
     }
 

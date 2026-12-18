@@ -21,7 +21,7 @@ static CUstream cu_stream;
 
 void cu_init(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv) { cu_ctx(cu); cu_modules(cu, ptx, ptx_mma, ptx_mv); }
 void cu_ctx(Cu *cu) {
-    cu->kv8 = 0;
+    cu->kv8 = 0; cu->attn_w2 = 0;
     CK(cuInit(0)); CUdevice dev; CK(cuDeviceGet(&dev, 0));
     CK(cuCtxCreate(&cu->ctx, NULL, 0, dev));
     // no kernel uses local memory, printf or device malloc (ptxas: 0-byte stack frames): drop their reservations (-34 MiB)
@@ -36,7 +36,7 @@ void cu_modules(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv
     CUresult r = cuModuleLoadDataEx(&cu->mod, ptx, 3, o, v);
     if (r != CUDA_SUCCESS) { fprintf(stderr, "PTX JIT failed:\n%s\n", log); exit(1); }
 #define F(f) CK(cuModuleGetFunction(&cu->f, cu->mod, #f))
-    F(embed_q4k); F(rmsnorm_q8); F(q8_act); F(qk_norm_rope); F(attn_decode); F(argmax_step); F(qk_norm_rope_kv8); F(attn_decode_kv8); F(attn_rope);
+    F(embed_q4k); F(rmsnorm_q8); F(q8_act); F(qk_norm_rope); F(attn_decode); F(argmax_step); F(qk_norm_rope_kv8); F(attn_decode_kv8); F(attn_rope); F(attn_decode_w2);
 #undef F
     r = cuModuleLoadDataEx(&cu->mod_mma, ptx_mma, 3, o, v);
     if (r != CUDA_SUCCESS) { fprintf(stderr, "PTX JIT (mma) failed:\n%s\n", log); exit(1); }
@@ -129,6 +129,10 @@ void k_attn(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr kc, CUdeviceptr v
     unsigned a = nkv, g = nh / nkv, c = ctx;
     CUdeviceptr zq = 0, xq = oq ? oq->q : zq, xd = oq ? oq->d : zq, xs = oq ? oq->s : zq;
     if (cu->kv8) L(attn_decode_kv8, nh, B, 256, &q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs);
+    else if (cu->attn_w2) {   // two heads of a group per CTA, shared memory sized for ctx (<= 41,088 B; tools/gen_attnw.py)
+        void *args[] = {&q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs};
+        CK(cuLaunchKernel(cu->attn_decode_w2, nh / 2, B, 1, 512, 1, 1, 2 * (4160 + 4 * ((c + 3) & ~3u)), cu->st, args, NULL));
+    }
     else L(attn_decode, nh, B, 256, &q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs);
 }
 void k_attn_rope(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr k, CUdeviceptr v, CUdeviceptr qn, CUdeviceptr kn,
