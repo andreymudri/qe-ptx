@@ -56,10 +56,11 @@ for B in (2, 3, 4, 6, 8):
     if B in (2, 3, 4):   # QE_R2POS=0: every step uses the long-context graphs (row pairs of one sequence share K/V
         # loads; a pair straddling two sequences runs two passes)
         args += ["--ctx", "2048"]   # shared memory past its floor, as above
-        a = run(dict(env, QE_R2POS="0"))
-        ok = a == b and len(a) == B and all(len(l.split()) == 161 for l in a)
-        fails += not ok
-        print(f"--batch {B} long-context steps ids: {'ok' if ok else 'FAIL'}")
+        for rows in ("", "16"):   # default row budget, and the largest (16-row graphs: 8 row pairs per head)
+            a = run(dict(env, QE_R2POS="0", **({"QE_BSPEC_ROWS": rows} if rows else {})))
+            ok = a == b and len(a) == B and all(len(l.split()) == 161 for l in a)
+            fails += not ok
+            print(f"--batch {B}{' rows ' + rows if rows else ''} long-context steps ids: {'ok' if ok else 'FAIL'}")
 # B = 16 (int8 GEMM rows, no speculation): the two-heads-per-CTA graphs from position 60 (switching mid-generation),
 # with ctx 1024 (its shared memory grows with ctx), give the step graphs' ids (f16 cache only: W2_POS does not apply to an int8 cache)
 if "--kv8" not in sys.argv[1:]:
