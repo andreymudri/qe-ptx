@@ -325,6 +325,10 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   per block. The results are bit-identical (`test_gemm` memcmp), ffn_up/gate/down_q4k at B = 32 are 2–5% faster,
   and the model is 1165 → 1184 tok/s at B = 32 (+1.6%, 4 interleaved runs), 792 → 796 at B = 16. In the Q6_K GEMM
   the same change made the output head 4% slower (1568 → 1638 µs) and is not used.
+  The gate/up GEMMs launch 96 CTAs of 128 rows (RG = 2) onto 68 resident slots, so the last wave is part-empty. Smaller CTAs
+  don't help: RG = 1 (64 rows, 192 CTAs) is 25–28% slower on every Q4_K shape (ffn_up 116 → 147 µs, attn_q 50 → 59 µs),
+  because each activation fragment read from shared memory then feeds one 8-row group instead of two. Bigger CTAs don't fit:
+  RG = 3 needs 128 registers with 408 B of spills, and 4096 rows don't divide by 192.
 - Independent GEMMs run side by side: at B = 8..64 the k and v GEMMs go on two side branches of the step beside q's
   (each split-K in its own workspace slice), and up's beside gate's. The q GEMM's last wave and the tails of gate/up
   otherwise leave SMs idle. Same kernels and inputs, so the same bits (`build/idcmp`-style id comparison over
