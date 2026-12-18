@@ -26,11 +26,12 @@ for n in (1, 2):   # no speculative step at n = 1; one at n = 2
     ok = a == b and len(a.split()) == n + 1
     fails += not ok
     print(f"-n {n} ids: {'ok' if ok else 'FAIL'}")
-# batched (B = 2, 3, 4): every sequence's ids against QE_NOSPEC=1 (one row per sequence per step), at the default row
-# budget and at the largest one (QE_BSPEC_ROWS=16: 3-token drafts for every sequence)
-for B in (2, 3, 4):
-    for rows in ("", "16"):
-        args = [os.path.join(ROOT, "qe"), "--batch", str(B), "-n", "160", "--bench", "--ids"] + sum([["-p", p] for p in PROMPTS[:B]], []) + sys.argv[1:]
+# batched (B = 2, 3, 4, 6, 8): every sequence's ids against QE_NOSPEC=1 (one row per sequence per step), at the default
+# row budget and at the largest one (QE_BSPEC_ROWS=16, 32 for B > 4: 3-token drafts for every sequence)
+BP = PROMPTS + [p + " Keep it short." for p in PROMPTS]
+for B in (2, 3, 4, 6, 8):
+    for rows in ("", "16" if B <= 4 else "32"):
+        args = [os.path.join(ROOT, "qe"), "--batch", str(B), "-n", "160", "--bench", "--ids"] + sum([["-p", p] for p in BP[:B]], []) + sys.argv[1:]
         run = lambda env: [l for l in subprocess.run(args, capture_output=True, cwd=ROOT, check=True, env=env).stdout.decode("utf-8", "replace").splitlines() if l.startswith("ids[")]
         env = {k: v for k, v in os.environ.items() if k not in ("QE_NOSPEC", "QE_BSPEC_ROWS")}
         a = run(dict(env, QE_BSPEC_ROWS=rows) if rows else env); b = run(dict(env, QE_NOSPEC="1"))
@@ -60,12 +61,12 @@ j = json.loads(subprocess.run([os.path.join(ROOT, "qe"), "-p", PROMPTS[3], "-n",
 ok = j["rss_kb"] < 400000
 fails += not ok
 print(f"single-stream RSS {j['rss_kb'] // 1024} MiB < 390 MiB: {'ok' if ok else 'FAIL'}")
-# so do batches of up to 4 (their speculative steps sync with the host anyway); the --batch ids above compare those
+# so do batches of up to 8 (their speculative steps sync with the host anyway); the --batch ids above compare those
 # staged rows, one per (sequence, position), against QE_NOSPEC=1, which falls back to the pinned table
-j = json.loads(subprocess.run([os.path.join(ROOT, "qe"), "--batch", "4", "-n", "16", "--bench", "--json"] + sum([["-p", p] for p in PROMPTS], [])
+j = json.loads(subprocess.run([os.path.join(ROOT, "qe"), "--batch", "8", "-n", "16", "--bench", "--json"] + sum([["-p", p] for p in BP], [])
                               + sys.argv[1:], capture_output=True, text=True, cwd=ROOT, check=True).stdout.strip().splitlines()[-1])
 ok = j["rss_kb"] < 400000
 fails += not ok
-print(f"--batch 4 RSS {j['rss_kb'] // 1024} MiB < 390 MiB: {'ok' if ok else 'FAIL'}")
+print(f"--batch 8 RSS {j['rss_kb'] // 1024} MiB < 390 MiB: {'ok' if ok else 'FAIL'}")
 print("speculative decode test" + (" " + " ".join(sys.argv[1:]) if sys.argv[1:] else "") + ":", "PASS" if not fails else "FAIL")
 sys.exit(fails != 0)

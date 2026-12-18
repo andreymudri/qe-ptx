@@ -734,7 +734,7 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
         arena = embd_off;
     }
     int serve = qe_resident == 1;
-    e->hfed = bmax <= 4 && !attach && !serve && !getenv("QE_PINEMBD");
+    e->hfed = bmax <= 8 && !attach && !serve && !getenv("QE_PINEMBD");
     int npf = attach ? 0 : getenv("QE_PREFETCH") ? atoi(getenv("QE_PREFETCH")) : 1;
     pthread_t pth[16]; if (npf > 16) npf = 16;
     if (npf > 0) {
@@ -914,12 +914,13 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
     return n;
 }
 
-// Batched speculative decoding (graph batches of <= 4, where a step is bound by reading the weights): every sequence
+// Batched speculative decoding (graph batches of <= 8, where a step is bound by reading the weights): every sequence
 // drafts as in single-stream (spec_draft) and one step runs all sequences' rows (slot s, positions len-1 .. len-1+d),
 // at most QE_BSPEC_ROWS rows (default 4 per sequence for B <= 2, else 2), padded to a graph size by repeating the
 // last row. Drafts are cut largest first when over the budget. Measured (bench prompts, 256 tokens): B = 2 152 -> 165
-// tok/s, B = 4 274 -> 282; at B = 8 every row budget was slower (16 rows: 505 -> 442), as the batch finishes with its
-// slowest sequence and a draft is accepted ~25% of the time against +7% (4 -> 8 rows) to +27% (8 -> 16) per step. Rows are bit-identical to single-row steps, so the output is
+// tok/s, B = 4 274 -> 282; B = 8 was slower then (16 rows: 505 -> 442, drafts accepted ~25%) and is faster since
+// the n-gram table and the 16-row GEMM (gemm_gu, two row groups): 537 -> 569 (B = 6: 401 -> 426); B = 16 with 32
+// rows is not (931 -> 749). Rows are bit-identical to single-row steps, so the output is
 // the plain greedy one. argmax_step writes row r's token to hist row r, not slot s, so the tokens are kept on the host.
 static void bspec_run(Engine *e, int B, const int *const *prompts, const int *np, int n_gen, int *out) {
     Cu *cu = &e->cu; int ctx = e->ctx, rmax = spec_rmax(e->bmax);
@@ -988,7 +989,7 @@ void engine_generate_batch(Engine *e, int B, const int *const *prompts, const in
     // prompt positions 0..np-2 by prefill, then every row steps from its last prompt token. QE_STEPWISE (tests): no
     // prefill, every row starts at position 0 and takes its prompt one token per step (maxnp - 1 extra steps)
     int stepwise = getenv("QE_STEPWISE") != NULL, steps = stepwise ? maxnp + n_gen - 1 : n_gen;
-    int bspec = !stepwise && !getenv("QE_NOSPEC") && Bg <= 4 && n_gen > 1;
+    int bspec = !stepwise && !getenv("QE_NOSPEC") && Bg <= 8 && n_gen > 1;
     if (e->hfed && !bspec) hfed_off(e);
     for (int s = 0; s < Bg; s++) {
         int src = s < B ? s : 0, j = stepwise ? 0 : np[src] - 1;
