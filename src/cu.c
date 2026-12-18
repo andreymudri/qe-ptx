@@ -52,6 +52,9 @@ void cu_modules(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv
             CK(cuModuleGetGlobal(&g, &gs, cu->mod_mma, n)); CK(cuMemcpyDtoH(&cu->gemm_rows[k][i], g, sizeof(unsigned)));
         }
     }
+    for (int i = 0; i < 3; i++) {
+        char n[32]; snprintf(n, sizeof n, "gemm_gu_nt%d", 1 << i); CK(cuModuleGetFunction(&cu->gemm_gu[i], cu->mod_mma, n));
+    }
     CK(cuModuleGetFunction(&cu->splitk_reduce, cu->mod_mma, "splitk_reduce"));
     r = cuModuleLoadDataEx(&cu->mod_mv, ptx_mv, 3, o, v);
     if (r != CUDA_SUCCESS) { fprintf(stderr, "PTX JIT (mv) failed:\n%s\n", log); exit(1); }
@@ -240,6 +243,13 @@ void k_ffn_gu(Cu *cu, int ntok, CUdeviceptr wg, CUdeviceptr wu, int F, int D, Q8
 }
 void k_matvec(Cu *cu, int type, CUdeviceptr w, int rows, int cols, Q8Buf x, CUdeviceptr y, int acc) {
     k_matvec_nt(cu, type, w, rows, cols, 1, x, y, acc);
+}
+void k_gemm_gu(Cu *cu, CUdeviceptr wg, CUdeviceptr wu, int F, int D, int ntok, Q8Buf x, Q8Buf h) {
+    int i = ntok == 8 ? 0 : ntok == 16 ? 1 : ntok == 32 ? 2 : -1;
+    unsigned r = F, nb = D / 256, a = 0, kc = nb;
+    if (i < 0 || F % 64 || D % 256 || split_for(F, nb) != 1) { fprintf(stderr, "k_gemm_gu: bad shape\n"); exit(1); }
+    void *args[] = {&wg, &x.q, &x.d, &x.s, &h.q, &r, &nb, &a, &kc, &wu, &h.d, &h.s};
+    CK(cuLaunchKernel(cu->gemm_gu[i], F / 64, 1, 1, 256, 1, 1, 0, cu->st, args, NULL));
 }
 void k_gemm(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf x, CUdeviceptr y, int acc) {
     int i = ntok == 8 ? 0 : ntok == 16 ? 1 : ntok == 32 ? 2 : ntok == 64 ? 3 : -1;

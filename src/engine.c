@@ -362,6 +362,8 @@ static int side_ok(Engine *e, int B) {
 }
 // Layer l for B rows whose residual stream is x ([B][dim] f32); state as in enqueue_body
 static void enqueue_layer(Engine *e, int B, CUdeviceptr state, int head, int l, CUdeviceptr x) {
+    // gate/up GEMMs + silu*up + q8 in one launch (k_gemm_gu) for B = 8..32 (QE_GUMAX: largest B, 0 = off)
+    const int gu_max = getenv("QE_GUMAX") ? atoi(getenv("QE_GUMAX")) : 32;
     Cu *cu = &e->cu; const Qwen3Cfg *c = &e->w.c;
     const int D = c->dim, F = c->ffn, HD = c->head_dim, QD = c->n_head * HD, KVD = c->n_kv * HD, ctx = e->ctx;
     DevLayer *L = &e->L[l];
@@ -428,6 +430,12 @@ static void enqueue_layer(Engine *e, int B, CUdeviceptr state, int head, int l, 
         prof(e, "rmsnorm");
         k_ffn_gu(cu, B, L->gate, L->up, F, D, hx, e->hq);
         prof(e, "ffn_gu");
+    } else if ((B == 8 || B == 16 || B == 32) && B <= gu_max && L->tg == GT_Q4_K && L->tu == GT_Q4_K) {
+        // gate, up, silu*up and q8 in one GEMM launch (k_gemm_gu): x's q8 goes to hx, h to hq
+        k_rmsnorm_q8(cu, B, x, L->ffn_norm, D, c->eps, e->hx);
+        prof(e, "rmsnorm");
+        k_gemm_gu(cu, L->gate, L->up, F, D, B, e->hx, e->hq);
+        prof(e, "gemm_gu");
     } else {
         k_rmsnorm_q8(cu, B, x, L->ffn_norm, D, c->eps, e->hq);
         prof(e, "rmsnorm");
@@ -536,6 +544,7 @@ static void swap_pair(Engine *e) {
     SW(q) SW(k) SW(v) SW(att) SW(gbuf) SW(ubuf)
 #undef SW
     Q8Buf t = e->hq; e->hq = e->p2.hq; e->p2.hq = t;
+    t = e->hx; e->hx = e->p2.hx; e->p2.hx = t;
     CUdeviceptr w = e->cu.ws; e->cu.ws = e->p2.ws; e->p2.ws = w;
     CUstream s = e->cu.st; e->cu.st = e->p2.st; e->p2.st = s;
     e->cu.set ^= 1;
@@ -546,7 +555,7 @@ static CUgraphExec prefill_pair_graph(Engine *e) {
     const int QD = c->n_head * c->head_dim, KVD = c->n_kv * c->head_dim;
     e->p2.x = cu_alloc(4 * B * D); e->p2.q = cu_alloc(4 * B * QD); e->p2.k = cu_alloc(4 * B * KVD); e->p2.v = cu_alloc(4 * B * KVD);
     e->p2.att = cu_alloc(4 * B * QD); e->p2.gbuf = cu_alloc(4 * B * F); e->p2.ubuf = cu_alloc(4 * B * F);
-    e->p2.hq = cu_q8_alloc(B * (F > QD ? F : QD)); e->p2.state = cu_alloc(16 * B); e->p2.ws = cu_alloc(cu->ws_bytes);
+    e->p2.hq = cu_q8_alloc(B * (F > QD ? F : QD)); e->p2.hx = cu_q8_alloc(B * D); e->p2.state = cu_alloc(16 * B); e->p2.ws = cu_alloc(cu->ws_bytes);
     CK(cuStreamCreate(&e->p2.st, CU_STREAM_NON_BLOCKING));
     CK(cuEventCreate(&e->p2.evf, CU_EVENT_DISABLE_TIMING)); CK(cuEventCreate(&e->p2.evk, CU_EVENT_DISABLE_TIMING));
     CK(cuEventCreate(&e->p2.evj, CU_EVENT_DISABLE_TIMING));
@@ -789,7 +798,7 @@ int engine_load(Engine *e, const char *path, int ctx, int bmax) {
     e->att = cu_alloc(4 * B * QD); e->gbuf = cu_alloc(4 * B * F); e->ubuf = cu_alloc(4 * B * F);
     int lb = spec_rmax(bmax);   // speculative steps run up to spec_rmax rows
     e->logits = cu_alloc(4 * (size_t)lb * c->vocab);
-    e->hq = cu_q8_alloc((int)B * (F > QD ? F : QD));
+    e->hq = cu_q8_alloc((int)B * (F > QD ? F : QD)); e->hx = cu_q8_alloc((int)B * D);
     e->state = cu_alloc(16 * (size_t)lb); e->pstate = cu_alloc(16 * PF_ROWS);
     double td = now();
     if (ctx > 0 && engine_ctx(e, ctx)) return -1;

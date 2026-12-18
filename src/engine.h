@@ -27,6 +27,7 @@ typedef struct {
     // activations, token-major [bmax][...]
     CUdeviceptr x, q, k, v, att, gbuf, ubuf, logits;
     Q8Buf hq;
+    Q8Buf hx;     // q8 of the FFN-normed x for k_gemm_gu (which writes h to hq)
     CUdeviceptr *kc, *vc, rope;            // kc[l]: [bmax][ctx][n_kv*128] fp16
     CUdeviceptr state, prompt, hist;       // [bmax][4], [bmax][ctx], [bmax][ctx]
     CUdeviceptr pstate;                    // [64][4] prefill rows
@@ -38,7 +39,7 @@ typedef struct {
     UpRun *up; double t_load0; int pipe_waited;   // pipelined load: upload still running after engine_load returns
     CUdeviceptr pbuf, pf_last;   // pipelined prefill: chunks 1.. residual streams + states; last prompt row's x
     // prefill pairs: the second chunk's residual stream, state, scratch, split-K workspace and stream (prefill_pair_graph)
-    struct { CUdeviceptr x, q, k, v, att, gbuf, ubuf, state, ws; Q8Buf hq; CUstream st; CUevent evf, evk, evj; CUgraphExec g; } p2;
+    struct { CUdeviceptr x, q, k, v, att, gbuf, ubuf, state, ws; Q8Buf hq, hx; CUstream st; CUevent evf, evk, evj; CUgraphExec g; } p2;
     CUevent kv_rec, kv_wait;   // enqueue_layer: record after the K/V write / wait before attention (prefill pairs)
     CUevent *wev;   // [2 * layer]: around each layer's upload wait in the pipelined prefill (excluded from prefill time)
 } Engine;

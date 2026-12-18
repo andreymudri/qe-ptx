@@ -20,6 +20,7 @@ typedef struct {
     int kv8;                 // 1: the KV cache is int8 rows of n_kv*136 bytes (see tools/gen_kv8.py), 0: f16
     CUfunction gemm[2][4];   // [0]=Q4_K [1]=Q6_K ; tiles of 8,16,32,64 tokens
     unsigned gemm_rows[2][4];   // weight rows per CTA of each gemm kernel (its <name>_rows global)
+    CUfunction gemm_gu[3];      // gate + up + silu*up + q8 for 8, 16, 32 tokens (Q4_K, 64 rows per CTA)
     CUfunction splitk_reduce;
     CUfunction ordmv_mix[3], ordmv_gu[3], ordmv_mixn;   // up to 3 Q4_K/Q6_K matrices on the same x in one launch; fused gate/up/q8 [1,2,4 tokens]
     CUfunction ordmv[2][3];  // matvecs in the GEMM's float order [Q4_K,Q6_K][1,2,4 tokens per lane]
@@ -81,6 +82,9 @@ void k_gemm(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf
 // h = q8(silu(Wg x) * (Wu x)), Q4_K Wg/Wu with split_for(F) == 1, x must not alias h; bit-identical to two
 // k_matvec_nt + k_q8_act op 1
 void k_ffn_gu(Cu *cu, int ntok, CUdeviceptr wg, CUdeviceptr wu, int F, int D, Q8Buf x, Q8Buf h);
+// ntok in {8, 16, 32}, Q4_K gate and up: h = q8(silu(x Wg^T) * (x Wu^T)) in one GEMM launch, bit-identical to two k_gemm
+// + k_q8_act op 1. x must not alias h.
+void k_gemm_gu(Cu *cu, CUdeviceptr wg, CUdeviceptr wu, int F, int D, int ntok, Q8Buf x, Q8Buf h);
 int split_for(int rows, int nb);   // split-K slices of a (rows x nb*256) matrix; a function of the shape only
 // Q8Buf view of token t of a token-major q8 buffer with n values per token
 Q8Buf q8_at(Q8Buf b, int n, int t);

@@ -139,6 +139,30 @@ static void run_gu(Cu *cu, const GTensor *g, const GTensor *u, int ntok) {
     cuMemFree(xd); cuMemFree(nw); cuMemFree(wg); cuMemFree(wu); cuMemFree(yg); cuMemFree(yu);
     Q8Buf all[3] = {q, h0, h1}; for (int i = 0; i < 3; i++) { cuMemFree(all[i].q); cuMemFree(all[i].d); cuMemFree(all[i].s); }
 }
+// k_gemm_gu (gate + up + silu*up + q8 in one GEMM launch) vs k_gemm gate, k_gemm up and k_q8_act op 1: every byte
+static void run_gemm_gu(Cu *cu, const GTensor *g, const GTensor *u, int ntok) {
+    int F = (int)g->dims[1], D = (int)g->dims[0], ok = 1; CUdeviceptr nw; Q8Buf q;
+    CUdeviceptr xd = x_random(ntok, D, &q, &nw);
+    Q8Buf h0 = cu_q8_alloc(ntok * F), h1 = cu_q8_alloc(ntok * F);
+    CUdeviceptr wg = cu_upload_weight(g), wu = cu_upload_weight(u), yg = cu_alloc(4 * (size_t)ntok * F), yu = cu_alloc(4 * (size_t)ntok * F);
+    CUevent e0, e1; cuEventCreate(&e0, 0); cuEventCreate(&e1, 0); float t0 = 1e9, t1 = 1e9, ms;
+    for (int i = 0; i < 10; i++) {
+        cuEventRecord(e0, cu->st);
+        k_gemm(cu, g->type, wg, F, D, ntok, q, yg, 0); k_gemm(cu, u->type, wu, F, D, ntok, q, yu, 0); k_q8_act(cu, ntok, 1, yg, yu, F, h0);
+        cuEventRecord(e1, cu->st); cuEventSynchronize(e1); cuEventElapsedTime(&ms, e0, e1); if (ms < t0) t0 = ms;
+        cuEventRecord(e0, cu->st); k_gemm_gu(cu, wg, wu, F, D, ntok, q, h1);
+        cuEventRecord(e1, cu->st); cuEventSynchronize(e1); cuEventElapsedTime(&ms, e0, e1); if (ms < t1) t1 = ms;
+    }
+    size_t n = (size_t)ntok * F; uint8_t *a = malloc(n), *b = malloc(n);
+    cu_d2h(a, h0.q, n); cu_d2h(b, h1.q, n); ok &= !memcmp(a, b, n);
+    cu_d2h(a, h0.d, n / 8); cu_d2h(b, h1.d, n / 8); ok &= !memcmp(a, b, n / 8);
+    cu_d2h(a, h0.s, n / 8); cu_d2h(b, h1.s, n / 8); ok &= !memcmp(a, b, n / 8);
+    printf("gemm_gu B=%-2d %dx%d bit-identical to 2x gemm + q8_act: %s | %6.1f us vs %6.1f us\n", ntok, F, D, ok ? "yes ok" : "NO FAIL", t1 * 1e3, t0 * 1e3);
+    fails += !ok;
+    free(a); free(b);
+    cuMemFree(xd); cuMemFree(nw); cuMemFree(wg); cuMemFree(wu); cuMemFree(yg); cuMemFree(yu);
+    Q8Buf all[3] = {q, h0, h1}; for (int i = 0; i < 3; i++) { cuMemFree(all[i].q); cuMemFree(all[i].d); cuMemFree(all[i].s); }
+}
 // the engine's bulk upload (pread chunks + GPU repack_q{4,6}k_il) vs the host repack of cu_upload_weight: every byte
 static void run_upload(Cu *cu, const GGUF *g, const GTensor *const *t, int n) {
     UpJob jobs[8]; CUdeviceptr ref[8];
@@ -217,6 +241,7 @@ int main(int argc, char **argv) {
     int lv6 = 0; while (lv6 < w.c.n_layer && w.L[lv6].v->type != 14) lv6++;   // a layer whose attn_v is Q6_K
     const GTensor *qkv6[3] = {w.L[lv6].q, w.L[lv6].k, w.L[lv6].v}, *mix[3] = {w.L[lv6].v, w.L[lv6].q, w.L[lv6].v};
     for (int b = 1; b <= 7; b++) run_gu(&cu, w.L[0].gate, w.L[0].up, b);
+    for (int b = 8; b <= 32; b *= 2) run_gemm_gu(&cu, w.L[0].gate, w.L[0].up, b);
     for (int b = 1; b <= 5; b++) { run_multi(&cu, 3, qkv, b); run_multi(&cu, 3, qkv6, b); run_multi(&cu, 3, mix, b); run_multi(&cu, 2, gu, b); }
     int ms[] = {1, 2, 3, 4, 7, 16};
     for (int i = 0; i < 6; i++) {

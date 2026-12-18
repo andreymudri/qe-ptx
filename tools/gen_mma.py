@@ -73,7 +73,8 @@ def header(name, NT, extra_regs, RG=1):
 SWAP = os.environ.get("QE_NOSWAP") is None   # Q4_K: activations as mma A, weights as B (see gen_q4k)
 
 
-def prologue(L, NT, swap=False, RG=1):
+def prologue(L, NT, swap=False, RG=1, rpc=None):
+    rpc = rpc or 64 * RG   # rows per CTA
     L += ["\tld.param.u64 %w, [p_w];", "\tld.param.u64 %xq, [p_xq];", "\tld.param.u64 %xd, [p_xd];",
           "\tld.param.u64 %xs, [p_xs];", "\tld.param.u64 %y, [p_y];", "\tld.param.u32 %rows, [p_rows];",
           "\tld.param.u32 %nb, [p_nb];", "\tld.param.u32 %accf, [p_acc];", "\tld.param.u32 %kc, [p_kc];",
@@ -81,7 +82,7 @@ def prologue(L, NT, swap=False, RG=1):
           "\tadd.u32 %bend, %b0, %kc;", "\tmin.u32 %bend, %bend, %nb;",
           "\tmov.u32 %tx, %tid.x;", "\tshr.u32 %warp, %tx, 5;", "\tand.b32 %lane, %tx, 31;",
           "\tshr.u32 %g, %lane, 2;", "\tand.b32 %q, %lane, 3;",
-          "\tmov.u32 %cta, %ctaid.x;", f"\tmul.lo.u32 %row, %cta, {64*RG};", f"\tmul.lo.u32 %t0, %warp, {8*RG};",
+          "\tmov.u32 %cta, %ctaid.x;", f"\tmul.lo.u32 %row, %cta, {rpc};", f"\tmul.lo.u32 %t0, %warp, {rpc // 8};",
           "\tadd.u32 %row, %row, %t0;", "\tadd.u32 %row, %row, %g;",
           "\tshl.b32 %K, %nb, 8;", "\tshl.b32 %KS4, %nb, 5;", "\tmov.b32 %zero, 0;", "\tmov.b32 %mg, 0x4B400000;",
           # this lane's read addresses in the tiles
@@ -191,20 +192,27 @@ def q4k_scales_u8(L, H, j, f):
 Q4K_RG = {4:int(os.environ.get("QE_Q4K_RG", "2"))}   # NT -> 8-row groups per warp in gemm_q4k (CTA = 64 * RG rows)
 
 
-def gen_q4k(NT, RG=None):
+def gen_q4k(NT, RG=None, gu=False):
     """The mma computes Y^T tiles: activations as A (s8, row = token), weights as B (u8, col = row), so lane (g,q)
     accumulates Y[token 8t+g][rows 2q, 2q+1] of each of its warp's RG 8-row groups. The activation fragment and the
     token's scales are loaded from shared memory once per (t, j) and used for all RG groups (shared-memory wavefronts
     were the limit: dropping the scale loads alone cut ffn_up B = 32 236 -> 147 us); each group's header words for
     rows 2q, 2q+1 come from lanes 8q and 8q+4 by shfl, once per block. Every output gets the same float operations
     in the same order as a one-row-per-lane layout."""
-    RG = RG or Q4K_RG.get(NT, 1)
-    L = header("gemm_q4k", NT, ["\t.reg .b64 %qo" + "".join(f", %hdr{r}, %qa{r}" for r in range(RG)) + ";",
+    RG = 2 if gu else (RG or Q4K_RG.get(NT, 1))
+    L = header("gemm_gu" if gu else "gemm_q4k", NT, ["\t.reg .b64 %qo" + "".join(f", %hdr{r}, %qa{r}" for r in range(RG)) + ";",
                                 f"\t.reg .b32 %W<{12*RG}>, %Hd<{8*RG}>, %sl<2>, %rowq;",
                                 f"\t.reg .f32 %fr<{8*RG}>, %de<{2*RG}>, %dm<{2*RG}>;"], RG)
-    if RG > 1:   # two CTAs per SM (65536 / 256 threads); costs 16 bytes of spill at NT = 4
-        L.insert(L.index("{"), ".maxnreg 128")
-    prologue(L, NT, True, RG)
+    if gu:   # group 0: gate rows, group 1: the same rows of up; 64 rows per CTA; h = silu(g) * u as q8 (see epilogue_gu)
+        L[1] = L[1].replace(f"= {64*RG};", "= 64;")
+        i = next(k for k, l in enumerate(L) if "p_kc)" in l)
+        L[i] = L[i].replace("p_kc)", "p_kc, .param .u64 p_wu, .param .u64 p_hd, .param .u64 p_hs)")
+        L.insert(i + 2, "\t.reg .b64 %wu, %hd, %hs, %u64;\n\t.reg .b32 %lo, %hi, %ci;\n\t.reg .pred %p2, %p3;")
+    if RG > 1 and not (gu and NT == 4):   # two CTAs per SM (65536 / 256 threads); costs 16 bytes of spill at NT = 4
+        L.insert(L.index("{"), ".maxnreg 128")   # (gemm_gu_nt4 capped spilled 44 bytes: uncapped, 1 CTA per SM, measured faster)
+    prologue(L, NT, True, RG, 64 if gu else None)
+    if gu:
+        L += ["\tld.param.u64 %wu, [p_wu];", "\tld.param.u64 %hd, [p_hd];", "\tld.param.u64 %hs, [p_hs];"]
     # interleaved layout (tools/gen_ord.py): block unit u = (row>>5)*nb + b at u*4608, chunk c of row r at c*512 + r*16;
     # this lane's qs bytes 32j + 8q .. +7 are in chunk 1 + 2j + (q>>1) at offset 8*(q&1)
     L += ["\tshr.u32 %t1, %q, 1;", "\tshl.b32 %t1, %t1, 9;", "\tand.b32 %t2, %q, 1;", "\tshl.b32 %t2, %t2, 3;", "\tadd.u32 %t1, %t1, %t2;",
@@ -213,8 +221,8 @@ def gen_q4k(NT, RG=None):
           "\tsub.u32 %rowq, %row, %g;", "\tshl.b32 %t1, %q, 1;", "\tadd.u32 %rowq, %rowq, %t1;",
           "\tshl.b32 %sl0, %q, 3;", "\tadd.u32 %sl1, %sl0, 4;"]
     for r in range(RG):   # group r: rows row + 8r
-        L += [f"\tadd.u32 %t2, %row, {8*r};", "\tshr.u32 %t0, %t2, 5;", "\tmul.lo.u32 %t0, %t0, %nb;", "\tadd.u32 %t0, %t0, %b0;",
-              "\tmul.wide.u32 %p0, %t0, 4608;", f"\tadd.u64 %hdr{r}, %w, %p0;", "\tand.b32 %t2, %t2, 31;", "\tmul.wide.u32 %p0, %t2, 16;",
+        L += [f"\tadd.u32 %t2, %row, {0 if gu else 8*r};", "\tshr.u32 %t0, %t2, 5;", "\tmul.lo.u32 %t0, %t0, %nb;", "\tadd.u32 %t0, %t0, %b0;",
+              "\tmul.wide.u32 %p0, %t0, 4608;", f"\tadd.u64 %hdr{r}, {'%wu' if gu and r else '%w'}, %p0;", "\tand.b32 %t2, %t2, 31;", "\tmul.wide.u32 %p0, %t2, 16;",
               f"\tadd.u64 %hdr{r}, %hdr{r}, %p0;"]
     W = lambda r, i: f"%W{12*r+i}"
     def wload_hdr(r):   # header v4 of group r's block at %hdr{r} (predicated on %pn); %qa{r} = its qs words for this lane
@@ -266,8 +274,44 @@ def gen_q4k(NT, RG=None):
                           f"\tfma.rn.f32 {a}, %f10, %f8, {a};", f"\tfma.rn.f32 {a}, %f11, %f9, {a};",
                           f"\tfma.rn.f32 {a}, {f2}, %f6, {a};", f"\tfma.rn.f32 {a}, {f3}, %f7, {a};"]
     L += ["\tadd.u32 %b, %b, 1;", "\tbra.uni LOOP;"]
-    epilogue(L, NT, True, RG)
+    if gu: epilogue_gu(L, NT)
+    else: epilogue(L, NT, True, RG)
     return L
+
+
+def epilogue_gu(L, NT):
+    """No split (gate/up are 12288 x 4096: split_for gives 1). Lane (g,q) holds gate and up of token 8t+g, row rowq+e.
+    h = silu(g) * u with q8_act op 1's instructions goes through the (now idle) activation tile, [token][64 rows] f32;
+    then warp w quantizes (token, 32-row block) pairs w, w+8, ...: lane = row in the block, q8_act's instructions
+    (amax by butterfly, d = amax/127, q = rni(h * 127/amax), s = d * sum q). Token t's h goes to y + t*rows, its d and
+    s to hd/hs + (t*rows + row)/32 floats: what the separate gate GEMM + up GEMM + q8_act write, bit for bit."""
+    # %t1 = tile base, %t2 = rowl = rowq - cta*64 (= warp*8 + 2q)
+    L += ["DONE:", "\tbar.sync 0;", "\tmov.u32 %t1, sx;", "\tmul.lo.u32 %t0, %cta, 64;", "\tsub.u32 %t2, %rowq, %t0;"]
+    for t in range(NT):
+        for e in range(2):
+            gv, uv = acc(0, t, e), acc(1, t, e)
+            L += [f"\tmul.f32 %f3, {gv}, 0fBFB8AA3B;", "\tex2.approx.ftz.f32 %f3, %f3;", "\tadd.f32 %f3, %f3, 0f3F800000;",
+                  f"\tdiv.rn.f32 %f1, {gv}, %f3;", f"\tmul.f32 %f1, %f1, {uv};",
+                  f"\tadd.u32 %t0, %g, {8*t};", "\tshl.b32 %t0, %t0, 6;", "\tadd.u32 %t0, %t0, %t2;", f"\tadd.u32 %t0, %t0, {e};",
+                  "\tshl.b32 %t0, %t0, 2;", "\tadd.u32 %t0, %t0, %t1;", "\tst.shared.f32 [%t0], %f1;"]
+    L += ["\tbar.sync 0;"]
+    for i in range(2 * NT):   # pair p = warp + 8i: token p >> 1, block p & 1
+        L += [f"\tadd.u32 %ci, %warp, {8*i};", "\tshr.u32 %t0, %ci, 1;", "\tand.b32 %ci, %ci, 1;",
+              "\tshl.b32 %t2, %ci, 5;", "\tadd.u32 %t2, %t2, %lane;",                      # row within the CTA
+              "\tshl.b32 %hi, %t0, 6;", "\tadd.u32 %hi, %hi, %t2;", "\tshl.b32 %hi, %hi, 2;", "\tadd.u32 %hi, %hi, %t1;",
+              "\tld.shared.f32 %f1, [%hi];", "\tabs.f32 %f7, %f1;"]
+        for k in (16, 8, 4, 2, 1):
+            L += [f"\tshfl.sync.bfly.b32 %f8, %f7, {k}, 31, -1;", "\tmax.f32 %f7, %f7, %f8;"]
+        L += ["\tdiv.rn.f32 %f9, %f7, 0f42FE0000;", "\tsetp.gt.f32 %p3, %f7, 0f00000000;", "\tdiv.rn.f32 %f10, 0f42FE0000, %f7;",
+              "\tselp.f32 %f10, %f10, 0f00000000, %p3;", "\tmul.f32 %f11, %f1, %f10;", "\tcvt.rni.s32.f32 %lo, %f11;",
+              "\tmul.lo.u32 %hi, %cta, 64;", "\tadd.u32 %t2, %t2, %hi;",                    # row
+              "\tmad.lo.u32 %t0, %rows, %t0, %t2;", "\tcvt.u64.u32 %u64, %t0;", "\tadd.u64 %u64, %y, %u64;", "\tst.global.u8 [%u64], %lo;"]
+        for k in (16, 8, 4, 2, 1):
+            L += [f"\tshfl.sync.bfly.b32 %hi, %lo, {k}, 31, -1;", "\tadd.s32 %lo, %lo, %hi;"]
+        L += ["\tsetp.ne.u32 %p2, %lane, 0;", f"\t@%p2 bra QG{i};", "\tshr.u32 %t0, %t0, 5;", "\tmul.wide.u32 %p0, %t0, 4;",
+              "\tadd.u64 %u64, %hd, %p0;", "\tst.global.f32 [%u64], %f9;", "\tcvt.rn.f32.s32 %f2, %lo;", "\tmul.f32 %f2, %f2, %f9;",
+              "\tadd.u64 %u64, %hs, %p0;", "\tst.global.f32 [%u64], %f2;", f"QG{i}:"]
+    L += ["\tret;", "}", ""]
 
 
 def gen_q6k(NT):
@@ -417,6 +461,8 @@ def main():
            ".version 8.0", ".target sm_75", ".address_size 64", REDUCE]
     for nt in (1, 2, 4, 8):
         out += gen_q4k(nt) + gen_q6k(nt)
+    for nt in (1, 2, 4):   # NT = 8 with two row groups would spill
+        out += gen_q4k(nt, gu=True)
     open(OUT, "w").write("\n".join(out) + "\n")
 
 
