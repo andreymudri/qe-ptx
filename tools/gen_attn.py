@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""One-shot rewrite, applied to the one-position-per-pass kernel of commit 113eac6, of the score loop (SLOOP..SDONE) and the V loop (VLOOP..VDONE) of attn_decode in src/kernels.ptx (re-run
+"""One-shot rewrite, applied to the one-position-per-pass kernel of commit 113eac6 (git show 113eac6:src/kernels.ptx;
+then run gen_kv8.py, gen_attn16.py, gen_fuse.py, gen_attnw.py), of the CTA order and of the score loop (SLOOP..SDONE) and the V loop (VLOOP..VDONE) of attn_decode in src/kernels.ptx (re-run
 tools/gen_kv8.py and tools/gen_fuse.py after it: they derive their kernels from attn_decode's text).
 
 Each loop takes US / UV positions per warp pass (t + 8u) in two register sets, software-pipelined: the loads of pass
@@ -25,6 +26,21 @@ def rep(k, old, new):
     assert k.count(old) == 1, old
     return k.replace(old, new)
 assert "%ru<" not in k, "attn_decode is already unrolled: run this on the one-position kernel (git show 113eac6:src/kernels.ptx)"
+# CTA order: the heads of a kv group fastest, then rows, then groups (scheduling only)
+k = rep(k, "\tmov.u32 %r41, %ctaid.y;                 // sequence\n", """\t// CTA order: the heads of a kv group fastest, then rows, then groups, so the CTAs running together share K/V in
+\t// L2 (a group's heads always; prefill rows of one sequence too). Scheduling only: same arithmetic.
+\tmov.u32 %r46, %ctaid.y;
+\tmov.u32 %r47, %nctaid.x;
+\tmov.u32 %r48, %ctaid.x;
+\tmad.lo.u32 %r46, %r46, %r47, %r48;      // linear CTA index
+\trem.u32 %r48, %r46, %r2;               // head within the group
+\tdiv.u32 %r46, %r46, %r2;
+\tmov.u32 %r47, %nctaid.y;
+\trem.u32 %r41, %r46, %r47;              // sequence
+\tdiv.u32 %r49, %r46, %r47;              // group
+\tmad.lo.u32 %r49, %r49, %r2, %r48;      // head
+""")
+k = rep(k, "\tmov.u32 %r4, %ctaid.x;                  // head\n", "\tmov.u32 %r4, %r49;                      // head\n")
 k = rep(k, "\t.reg .b16  %h<4>;\n", f"\t.reg .b16  %h<4>;\n\t.reg .b32  %ru<{8*U}>;\n\t.reg .b64  %rdu<{4*U}>;\n\t.reg .pred %pu<{2*U}>, %pv;\n\t.reg .f32  %fu<{2*U}>;\n"
                                          "\t.reg .f32  %fp<32>, %fs, %fk, %fr;\n\t.reg .pred %pb0, %pb1, %pb2, %pb3, %pb4, %pg0, %pl;\n\t.reg .b32  %rl8, %rpl;\n")
 R = lambda s, i: f"%ru{4*U*s + i}"          # set s: u = position, U+u = offset, 2U+2u(+1) = raw

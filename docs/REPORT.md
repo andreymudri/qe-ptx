@@ -72,7 +72,10 @@ running one head of the same kv group with its own shared arrays and named barri
 the same time and L1 serves the second. Same instructions per (row, head): `test_kernels` checks it against
 `attn_decode` with memcmp. Prefill 1,062 tokens 1.085 → 1.031 s, 3,400 tokens 5.30 → 4.47 s; attention was 55% of
 that prefill (2.96 of 5.35 s). Four heads per CTA need 1,024 threads at ≤ 64 registers: capped, it spilled and was
-slower (3.34 vs 3.05 s at 2,580 tokens). Decode keeps one head per CTA (B = 32 −1% with two). What remains is one SM's load throughput (score and V loops ~35 µs each):
+slower (3.34 vs 3.05 s at 2,580 tokens). Decode keeps one head per CTA (B = 32 −1% with two). Two other attempts on the loops were bit-identical but not kept: 16-byte K/V loads (a
+half-warp per 256-byte row, the score butterfly re-derived for two lane partials per lane and checked symbolically
+against the original tree) took the score loop from 34 to 30 µs, but the V loop, which then has 4 warps for its 8
+ordered chains, went from 36 to 40 µs; and 4 heads per CTA at 63 registers measured the same as 2. What remains is one SM's load throughput (score and V loops ~35 µs each):
 32 or 8 active CTAs take the same time, and 16 positions per pass, other cache operators, or dropping the f16
 conversions changed it by ≤ 3%.
 
