@@ -537,7 +537,12 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   `mma.m8n8k16` 100 TOPS, f16 `mma.m16n8k8` with f32 accumulation 25 TFLOP/s. The B = 32 gate/up GEMMs (6.44 GOP in
   245 µs) run at 26 TOPS: the int8 tensor pipe is a quarter used, so the fp32 epilogue per 32-weight block (8 FP32
   instructions per row, token and 2 blocks, on Turing's half-rate FP32 pipe) and the stalls above, not the tensor
-  cores, set the GEMM's time.
+  cores, set the GEMM's time. The FP32 count itself is not the limit: a scratch gemm_gu (build/gen_mma_x.py, not
+  bit-exact, speed only) that scales the integer sum by the 6-bit scale with one IMAD, keeps d and dmin out of the
+  loop and folds two per-block accumulators once per 256 weights (6 FP32 instructions instead of 8, two independent
+  FMA chains, 188 vs 168 registers, no spills) ran 142/150/239 µs at B = 8/16/32 vs 141–142/149–150/223–231 µs for
+  the shipped kernel. So the joint GEMM + matvec arithmetic change it would need (new ids, new llama.cpp agreement) was
+  not made.
   The gate/up GEMMs launch 96 CTAs of 128 rows (RG = 2) onto 68 resident slots, so the last wave is part-empty. Smaller CTAs
   don't help: RG = 1 (64 rows, 192 CTAs) is 25–28% slower on every Q4_K shape (ffn_up 116 → 147 µs, attn_q 50 → 59 µs),
   because each activation fragment read from shared memory then feeds one 8-row group instead of two. Bigger CTAs don't fit:
