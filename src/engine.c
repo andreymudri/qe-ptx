@@ -267,6 +267,16 @@ static void prof(Engine *e, const char *name) {
     prof_name[prof_n] = name; CK(cuEventRecord(prof_ev[prof_n++], e->cu.st));
 }
 
+// Independent GEMMs (k and v beside q, up beside gate) run on side branches of the step: at B = 32 the q GEMM's
+// last wave and gate/up's tails leave SMs idle (+0.8% each, B = 8 and 32). Only for the GEMM batch sizes whose q, k
+// and v split-K partials fit side by side in the workspace (the matvec path shares its arrival counters).
+// QE_NOPAR=1 keeps them serial. Same kernels and inputs, so the same bits.
+static int side_ok(Engine *e, int B) {
+    static int off = -1; if (off < 0) off = getenv("QE_NOPAR") != NULL;
+    const Qwen3Cfg *c = &e->w.c; int D = c->dim, QD = c->n_head * c->head_dim, KVD = c->n_kv * c->head_dim;
+    size_t need = (size_t)split_for(QD, D / 256) * B * QD * 4 + 256 + 2 * ((size_t)split_for(KVD, D / 256) * B * KVD * 4 + 256);
+    return !off && !prof_on && (B == 8 || B == 16 || B == 32 || B == 64) && need <= e->cu.ws_bytes;
+}
 // Layer l for B rows whose residual stream is x ([B][dim] f32); state as in enqueue_body
 static void enqueue_layer(Engine *e, int B, CUdeviceptr state, int head, int l, CUdeviceptr x) {
     Cu *cu = &e->cu; const Qwen3Cfg *c = &e->w.c;
@@ -280,12 +290,28 @@ static void enqueue_layer(Engine *e, int B, CUdeviceptr state, int head, int l, 
     } else {
         k_rmsnorm_q8(cu, B, x, L->attn_norm, D, c->eps, e->hq);
         prof(e, "rmsnorm");
+        if (side_ok(e, B)) {   // k and v GEMMs on side branches beside q's (independent; own workspace slices)
+            CUstream s0 = cu->st; CUdeviceptr w0 = cu->ws;
+            size_t oq = (size_t)split_for(QD, D / 256) * B * QD * 4, ok = (size_t)split_for(KVD, D / 256) * B * KVD * 4;
+            CK(cuEventRecord(cu->evf, s0));
+            for (int i = 0; i < 2; i++) {
+                CK(cuStreamWaitEvent(cu->st2[i], cu->evf, 0));
+                cu->st = cu->st2[i]; cu->ws = w0 + ((oq + i * ok + 255) & ~(size_t)255);
+                if (i == 0) mm(e, B, L->tk, L->k, KVD, D, e->k, 0); else mm(e, B, L->tv, L->v, KVD, D, e->v, 0);
+                CK(cuEventRecord(cu->evj[i], cu->st2[i]));
+            }
+            cu->st = s0; cu->ws = w0;
+            mm(e, B, L->tq, L->q, QD, D, e->q, 0);
+            for (int i = 0; i < 2; i++) CK(cuStreamWaitEvent(s0, cu->evj[i], 0));
+            prof(e, "mm_qkv");
+        } else {
         mm(e, B, L->tq, L->q, QD, D, e->q, 0);
         prof(e, "mm_q");
         mm(e, B, L->tk, L->k, KVD, D, e->k, 0);
         prof(e, "mm_k");
         mm(e, B, L->tv, L->v, KVD, D, e->v, 0);
         prof(e, "mm_v");
+        }
     }
     if (head && B == 1 && !cu->kv8 && !getenv("QE_NOFUSE") && !getenv("QE_NOFUSE2")) {   // rope + attention, one launch
         k_attn_rope(cu, B, ctx, e->q, e->k, e->v, L->q_norm, L->k_norm, e->rope, state, e->kc[l], e->vc[l], c->eps,
@@ -319,10 +345,20 @@ static void enqueue_layer(Engine *e, int B, CUdeviceptr state, int head, int l, 
     } else {
         k_rmsnorm_q8(cu, B, x, L->ffn_norm, D, c->eps, e->hq);
         prof(e, "rmsnorm");
+        if (side_ok(e, B)) {   // up's GEMM on a side branch beside gate's (split 1: no workspace)
+            CK(cuEventRecord(cu->evf, cu->st)); CK(cuStreamWaitEvent(cu->st2[0], cu->evf, 0));
+            CUstream s0 = cu->st; cu->st = cu->st2[0];
+            mm(e, B, L->tu, L->up, F, D, e->ubuf, 0);
+            CK(cuEventRecord(cu->evj[0], cu->st)); cu->st = s0;
+            mm(e, B, L->tg, L->gate, F, D, e->gbuf, 0);
+            CK(cuStreamWaitEvent(s0, cu->evj[0], 0));
+            prof(e, "mm_gate_up");
+        } else {
         mm(e, B, L->tg, L->gate, F, D, e->gbuf, 0);
         prof(e, "mm_gate");
         mm(e, B, L->tu, L->up, F, D, e->ubuf, 0);
         prof(e, "mm_up");
+        }
         k_q8_act(cu, B, 1, e->gbuf, e->ubuf, F, e->hq);
         prof(e, "silu_q8");
     }
