@@ -54,6 +54,18 @@ def deq(words, sc, dst):
 def fa(KV8=False):
     L = []
     e = L.extend
+
+    def kload():   # raw K of chunk position %r63 (+ this lane's 8w + g); zero past npass (%r50)
+        out = [*[f"\tmov.u32 %k{i}, 0;" for i in range(16)],
+               "\tadd.u32 %r63, %r43, %r63;", "\tsetp.lt.u32 %p7, %r63, %r50;", "\tmul.wide.u32 %rd16, %r63, %r15;", "\tadd.u64 %rd16, %rd12, %rd16;",
+               f"\tmul.wide.u32 %rd17, %r9, {8 if KV8 else 16};", "\tadd.u64 %rd17, %rd16, %rd17;"]
+        for j in range(4):
+            if KV8:   # dims 32j + 8q .. + 7: 8 int8 (words k 4j, 4j + 1) and the scale of block j (hk j)
+                out += [f"\tmov.b16 %hk{j}, 0;", f"\t@%p7 ld.global.v2.u32 {{%k{4 * j}, %k{4 * j + 1}}}, [%rd17+{32 * j}];",
+                        "\tcvt.u64.u32 %rd15, %r67;", "\tadd.u64 %rd15, %rd16, %rd15;", f"\t@%p7 ld.global.b16 %hk{j}, [%rd15+{2 * j}];"]
+            else:
+                out += [f"\t@%p7 ld.global.v4.u32 {{%k{4 * j}, %k{4 * j + 1}, %k{4 * j + 2}, %k{4 * j + 3}}}, [%rd17+{64 * j}];"]
+        return out
     e([f".visible .entry attn_fa{'_kv8' if KV8 else ''}(",
        "\t.param .u64 p_q, .param .u64 p_kc, .param .u64 p_vc, .param .u64 p_state, .param .u64 p_part,",
        "\t.param .u32 p_nkv, .param .f32 p_scale, .param .u32 p_ctx, .param .u32 p_rows, .param .u32 p_nch)",
@@ -63,7 +75,7 @@ def fa(KV8=False):
        "\t.reg .b32 %r<90>, %n<4>, %sl<4>, %ld<4>, %qa<16>, %qb<16>, %k<16>, %vv<16>, %la<4>, %lb<4>;",
        "\t.reg .f32 %f<64>, %s<4>, %o<8>, %fm<2>, %fx<2>, %fs<2>;",
        "\t.reg .b64 %rd<24>;",
-       "\t.reg .b16 %h<4>, %hs;", "\t.reg .b32 %kw<2>, %dq<4>;",
+       "\t.reg .b16 %h<4>, %hs, %hk<4>;", "\t.reg .b32 %kw<2>, %dq<4>;",
        f"\t.shared .align 16 .b8 fa_p[{16 * PS}];",
        f"\t.shared .align 16 .b8 fa_v[{C * VS}];",
        "\t.shared .align 16 .f32 fa_red[256];",
@@ -150,7 +162,7 @@ def fa(KV8=False):
            # running max (-inf: none yet), sum, O
            f"\tmov.f32 %fm0, {NINF};", f"\tmov.f32 %fm1, {NINF};", "\tmov.f32 %fs0, 0f00000000;", "\tmov.f32 %fs1, 0f00000000;",
            *[f"\tmov.f32 %o{i}, 0f00000000;" for i in range(8)],
-           "\tmov.u32 %r62, %r13;                     // p0 of the chunk", f"FA_CH{s}:"])
+           "\tmov.u32 %r62, %r13;                     // p0 of the chunk", "\tmov.u32 %r63, %r13;"] + (kload() if KV8 else []) + [f"FA_CH{s}:"])
         # V loads (to registers; stored after S)
         for u in range(4):
             e([*[f"\tmov.u32 %vv{4 * u + i}, 0;" for i in range(4)],
@@ -163,20 +175,20 @@ def fa(KV8=False):
             else:
                 e(["\tcvt.u64.u32 %rd15, %r41;", "\tadd.u64 %rd14, %rd14, %rd15;",
                    f"\t@%p6 ld.global.v4.u32 {{%vv{4 * u}, %vv{4 * u + 1}, %vv{4 * u + 2}, %vv{4 * u + 3}}}, [%rd14];"])
-        # K fragments
-        e([*[f"\tmov.u32 %k{i}, 0;" for i in range(16)],
-           "\tadd.u32 %r63, %r43, %r62;", "\tsetp.lt.u32 %p7, %r63, %r50;", "\tmul.wide.u32 %rd16, %r63, %r15;", "\tadd.u64 %rd16, %rd12, %rd16;",
-           f"\tmul.wide.u32 %rd17, %r9, {8 if KV8 else 16};", "\tadd.u64 %rd17, %rd16, %rd17;"])
-        for j in range(4):
-            if KV8:   # dims 32j + 8q .. + 7: 8 int8 and the scale of block j
-                e(["\tmov.u32 %kw0, 0;", "\tmov.u32 %kw1, 0;", "\tmov.b16 %hs, 0;",
-                   f"\t@%p7 ld.global.v2.u32 {{%kw0, %kw1}}, [%rd17+{32 * j}];", "\tcvt.u64.u32 %rd15, %r67;", "\tadd.u64 %rd15, %rd16, %rd15;",
-                   f"\t@%p7 ld.global.b16 %hs, [%rd15+{2 * j}];", *deq(("%kw0", "%kw1"), "%hs", [f"%k{4 * j + t}" for t in range(4)])])
-            else:
-                e([f"\t@%p7 ld.global.v4.u32 {{%k{4 * j}, %k{4 * j + 1}, %k{4 * j + 2}, %k{4 * j + 3}}}, [%rd17+{64 * j}];"])
+        # K fragments. int8: loaded raw during the previous chunk, right after its S (the registers are free then), so
+        # the load latency hides behind that chunk's softmax and PV, and dequantised here (one row at position 15,000:
+        # 160 -> 145 us). f16: loaded here (the same early load measured 2-7% slower)
+        if not KV8:
+            e(["\tmov.u32 %r63, %r62;"] + kload())
+        if KV8:
+            for j in range(4):
+                e([f"\tmov.b32 %kw0, %k{4 * j};", f"\tmov.b32 %kw1, %k{4 * j + 1};",
+                   *deq(("%kw0", "%kw1"), f"%hk{j}", [f"%k{4 * j + t}" for t in range(4)])])
         e([f"\tmov.f32 %s{i}, 0f00000000;" for i in range(4)])
         for ks in range(16):
             e([f"\t{MMA} {{%s0, %s1, %s2, %s3}}, {{%qa{ks}, %qb{ks}}}, {{%k{ks}}}, {{%s0, %s1, %s2, %s3}};"])
+        if KV8:
+            e([f"\tadd.u32 %r63, %r62, {C};"] + kload())
         # scale, mask (s0, s1: row A cols c, c + 1; s2, s3: row B)
         e(["\tadd.u32 %r64, %r44, %r62;", "\tadd.u32 %r65, %r64, 1;"])
         for i, (nn, col) in enumerate((("%r52", "%r64"), ("%r52", "%r65"), ("%r53", "%r64"), ("%r53", "%r65"))):

@@ -665,7 +665,10 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   hashes equal at 1 and 32 rows, positions 3,000 and 15,000) in 7 instructions per word. One row at position 15,000:
   192 → 160 µs; 32 rows at 3,000: 315 → 242 µs; `attn_fa_kv8` 132 → 122 registers (no spills under its 128 cap).
   `--kv8` at 9,342 tokens: prefill 7.39 → 7.00 s, decode 82.0 → 86.6 tok/s (f16: 7.3 s, 86.4); at 15,346: prefill
-  12.9 s and decode 72.7 tok/s against f16's 13.3 s and 70 tok/s; ids unchanged. A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
+  12.9 s and decode 72.7 tok/s against f16's 13.3 s and 70 tok/s; ids unchanged. `attn_fa_kv8` then loads the next chunk's raw K
+  right after S (those registers are free until the next chunk) and dequantises it at the next chunk, so the load
+  latency hides behind the softmax and PV: one row at position 15,000 160 → 145 µs (the same early load in the f16
+  kernel measured 2–7% slower, not used); `--kv8` decode 86.6 → 88.5 tok/s at 9,342 tokens, 72.7 → 74.6 at 15,346. A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
   decodes at 36.8 tok/s; at 6,720 tokens decode goes 58.3 → 67.1 tok/s with the 1-head row-sharing kernel for
   speculative steps, ids identical. `engine_ctx` checks free VRAM first and prints the largest ctx that fits
   (and the `--kv8` hint). The default KV cache is f16 (like
