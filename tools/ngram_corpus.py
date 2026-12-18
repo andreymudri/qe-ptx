@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Generate the n-gram draft table's corpus: qe's own greedy output (-n 384, --batch 32) for every prompt in
-tools/ngram_prompts.json (1,051 prompts on topics and tasks other than bench/prompts.json's), one line of ids per prompt.
+tools/ngram_prompts.json (1,528 prompts on topics and tasks other than bench/prompts.json's), one line of ids per prompt.
 
 usage: ngram_corpus.py OUT [qe binary [prompts.json]]"""
 import json, os, subprocess, sys

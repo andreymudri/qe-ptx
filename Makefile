@@ -15,7 +15,7 @@ build/%.cubin: src/%.ptx
 build/kernels.lz: build/kernels.cubin build/kernels_mma.cubin build/kernels_mv.cubin data/ngram.bin tools/pack_cubin.py
 	python3 -I tools/pack_cubin.py $@ build/kernels.cubin build/kernels_mma.cubin build/kernels_mv.cubin data/ngram.bin
 
-# needs the GPU (~7 min): qe's own output on tools/ngram_prompts.json, then the table
+# needs the GPU (~10 min): qe's own output on tools/ngram_prompts.json, then the table
 ngram: qe
 	python3 -I tools/ngram_corpus.py build/ngram_corpus.txt ./qe
 	python3 -I tools/gen_ngram.py data/ngram.bin build/ngram_corpus.txt

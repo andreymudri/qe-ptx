@@ -158,7 +158,7 @@ int engine_serve(Engine *e, const char *model) {
 // sequence, at most 32), so logits, state and history are sized for that many rows
 static int spec_rmax(int bmax) { return bmax <= 8 ? 4 * bmax : bmax; }
 // n-gram draft table (tools/gen_ngram.py, embedded after the cubins): the most frequent next token after 1 or 2
-// tokens in qe's own output on 1,051 prompts unrelated to the bench's. Sorted keys, binary search.
+// tokens in qe's own output on 1,528 prompts unrelated to the bench's. Sorted keys, binary search.
 static uint32_t ng_n1, ng_n2, *ng_k1, *ng_v1, *ng_v2; static uint64_t *ng_k2; static int ng_off, ng_last;
 static const uint8_t *ng_keys(const uint8_t *p, const uint8_t *e, uint32_t n, uint32_t *k32, uint64_t *k64) {
     uint64_t x = 0;   // n varint deltas of sorted keys
