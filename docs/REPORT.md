@@ -656,7 +656,16 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   its CTA covers 32 rows × 2,048 positions, so short prefixes leave SMs idle (146 → 289 µs at 2,000): prefill pairs
   use it once every row is past `QE_FAW_POS` = 2,048 (512–2,048 measured alike). 15,346 tokens: prefill 16.3 → 13.3 s
   (Ollama 14.6 s); 9,342: 8.2 → 7.3 s, `--kv8` 9.0 → 7.4 s; 6,565: 5.34 → 4.93 s; the 30,288-token `--kv8` prompt
-  56.0 → 35.0 s (864 tok/s); ids identical in each pair. A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
+  56.0 → 35.0 s (864 tok/s); ids identical in each pair.
+  The int8 cache's dequantisation (both FA kernels) was 18 instructions per 8 values (bfe, cvt to f32, f32 multiply,
+  cvt to f16 per value) and made `--kv8` decode slower than f16 at long contexts though it reads half the bytes
+  (15,346 tokens: 157 µs per layer, 210 GB/s; f16 162 µs, 388 GB/s). Now a byte b ^ 0x80 placed under 0x64 (`prmt`)
+  is the f16 1152 + b, `sub.f16x2` leaves b exactly and `mul.rn.f16x2` rounds the exact product b × scale to f16
+  once, which is what the f32 product (exact: 8 + 11 significant bits) then `cvt.rn.f16` did: the same bits (output
+  hashes equal at 1 and 32 rows, positions 3,000 and 15,000) in 7 instructions per word. One row at position 15,000:
+  192 → 160 µs; 32 rows at 3,000: 315 → 242 µs; `attn_fa_kv8` 132 → 122 registers (no spills under its 128 cap).
+  `--kv8` at 9,342 tokens: prefill 7.39 → 7.00 s, decode 82.0 → 86.6 tok/s (f16: 7.3 s, 86.4); at 15,346: prefill
+  12.9 s and decode 72.7 tok/s against f16's 13.3 s and 70 tok/s; ids unchanged. A 9,341-token prompt (this report) prefills in 30.8 s (303 tok/s, attention is O(n²)) and
   decodes at 36.8 tok/s; at 6,720 tokens decode goes 58.3 → 67.1 tok/s with the 1-head row-sharing kernel for
   speculative steps, ids identical. `engine_ctx` checks free VRAM first and prints the largest ctx that fits
   (and the `--kv8` hint). The default KV cache is f16 (like

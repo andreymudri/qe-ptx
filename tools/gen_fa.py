@@ -36,15 +36,19 @@ NINF = "0fFF800000"
 MMA = "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32"
 
 
-def deq(words, sc, dst):   # int8 cache: 8 int8 (two words) times the block's f16 scale -> 4 f16 pairs in dst
-    out = ["\tcvt.f32.f16 %f50, %hs;" if sc == "%hs" else ""]
-    for t in range(4):
-        for b in range(2):
-            i = 2 * t + b
-            out += [f"\tbfe.s32 %r70, {words[i >> 2]}, {8 * (i & 3)}, 8;", f"\tcvt.rn.f32.s32 %f51, %r70;", f"\tmul.f32 %f51, %f51, %f50;",
-                    f"\tcvt.rn.f16.f32 %h{b}, %f51;"]
-        out += [f"\tmov.b32 {dst[t]}, {{%h0, %h1}};"]
-    return [x for x in out if x]
+def deq(words, sc, dst):
+    """int8 cache: 8 int8 (two words) times the block's f16 scale -> 4 f16 pairs in dst. Byte b ^ 0x80 under 0x64 is
+    the f16 1152 + b (exact: spacing 1 in [1024, 2048)); sub.f16x2 1152 leaves b exactly, and mul.rn.f16x2 by the scale
+    rounds the exact product to f16 once: the bits of cvt.rn.f16(f32(b) * f32(scale)) (that f32 product is exact: 8 + 11
+    significant bits), in 7 instructions per word instead of 18."""
+    out = ["\tmov.b32 %dq2, {" + sc + ", " + sc + "};", "\tmov.b32 %dq1, 0x64646464;"]
+    for wi in range(2):
+        out += [f"\txor.b32 %dq0, {words[wi]}, 0x80808080;"]
+        for h, sel in ((0, "0x4140"), (1, "0x4342")):
+            d = dst[2 * wi + h]
+            out += [f"\tprmt.b32 {d}, %dq0, %dq1, {sel};", f"\tsub.rn.f16x2 {d}, {d}, 0x64806480;" if False else f"\tmov.b32 %dq3, 0x64806480;",
+                    f"\tsub.rn.f16x2 {d}, {d}, %dq3;", f"\tmul.rn.f16x2 {d}, {d}, %dq2;"]
+    return out
 
 
 def fa(KV8=False):
@@ -59,7 +63,7 @@ def fa(KV8=False):
        "\t.reg .b32 %r<90>, %n<4>, %sl<4>, %ld<4>, %qa<16>, %qb<16>, %k<16>, %vv<16>, %la<4>, %lb<4>;",
        "\t.reg .f32 %f<64>, %s<4>, %o<8>, %fm<2>, %fx<2>, %fs<2>;",
        "\t.reg .b64 %rd<24>;",
-       "\t.reg .b16 %h<4>, %hs;", "\t.reg .b32 %kw<2>;",
+       "\t.reg .b16 %h<4>, %hs;", "\t.reg .b32 %kw<2>, %dq<4>;",
        f"\t.shared .align 16 .b8 fa_p[{16 * PS}];",
        f"\t.shared .align 16 .b8 fa_v[{C * VS}];",
        "\t.shared .align 16 .f32 fa_red[256];",
@@ -261,7 +265,7 @@ def faw(KV8=False):
        "\t.reg .b32 %xk<16>, %xv<16>;",
        "\t.reg .f32 %f<64>, %s<32>, %o<64>, %fm<2>, %fs<2>;",
        "\t.reg .b64 %rd<24>;",
-       "\t.reg .b16 %h<4>, %hs, %hk, %hv;", "\t.reg .b32 %kw<2>;",
+       "\t.reg .b16 %h<4>, %hs, %hk, %hv;", "\t.reg .b32 %kw<2>, %dq<4>;",
        f"\t.shared .align 16 .b8 fw_k[{C * KS}];",
        f"\t.shared .align 16 .b8 fw_v[{C * VS}];",
        f"\t.shared .align 4 .u32 fw_n[{R}];", f"\t.shared .align 4 .u32 fw_sl[{R}];", f"\t.shared .align 4 .u32 fw_ld[{R}];",
