@@ -390,6 +390,14 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   A larger split for the 4096-row matrices (q, o; split 4 or 8 instead of 2, matvec and GEMM together so they stay
   identical) left the B = 1 q matvec within noise (26.8–28.7 µs) and made the B = 32 q/o GEMMs slower (45 → 50 µs at
   split 4, 60 µs at 8): the q matvec's 83% of bandwidth is not a CTA-count limit.
+- Batched decode attention (B = 32, `QE_PROFILE_POS`): 43 µs per layer at position 8, 84–88 at 128, 136–140 at 256,
+  170 at 320, i.e. ~40 µs fixed (1,024 CTAs of one head × sequence in ~10 waves of a ~4 µs dependent chain) plus
+  0.44 µs per position (131 KB of K/V, 300 GB/s). At the bench's positions it is ~14% of a step. CUPTI PC sampling
+  puts 38% of its stalls on long_scoreboard at the loop loads (load-queue throttling 7%): latency, not load
+  throughput. Four exact variants were slower: two heads per CTA (`attn_decode_w2`, 43.6 → 56.2 µs at position 8,
+  84 → 98 at 128, 139 → 146 at 256), an L2 prefetch of the head's K rows at kernel start (+3–4%) or K and V (+12%),
+  and `.maxnreg 64` for a 4th CTA per SM (spills 24 B, +4%; the 16 KB score array also caps it at 3). Splitting the
+  positions over more CTAs (flash-decoding) would change the softmax's float order, so it is out under exact numerics.
 - Independent GEMMs run side by side: at B = 8..64 the k and v GEMMs go on two side branches of the step beside q's
   (each split-K in its own workspace slice), and up's beside gate's. The q GEMM's last wave and the tails of gate/up
   otherwise leave SMs idle. Same kernels and inputs, so the same bits (`build/idcmp`-style id comparison over
