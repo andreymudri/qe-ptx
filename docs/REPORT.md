@@ -8,8 +8,8 @@ Date: 2026-12-17. Raw data: `results/*.json`.
 
 1000× over Ollama is **not physically reachable on this GPU for any throughput or energy metric**.
 `proofs/Roofline.lean` proves this from constants measured on this machine (table below). The only
-metric that reaches 1000× is binary size: `qe` is 572,336 B (kernels and an n-gram draft table embedded LZMA-compressed), against
-703,507,162 B for Ollama's binary and libraries (1,229×). The engine beats Ollama single-stream by 1.56× (1.24× at
+metric that reaches 1000× is binary size: `qe` is 629,944 B (kernels and an n-gram draft table embedded LZMA-compressed; 572,336 B before the HTTP server), against
+703,507,162 B for Ollama's binary and libraries (1,117×). The engine beats Ollama single-stream by 1.56× (1.24× at
 one pass per token, without its exact speculative decoding),
 batched by 2.96× (best vs best; 2.66× without prompt-prefix sharing), starts 8.2× faster (0.53 s spawn → first token), uses less VRAM
 (4,604 vs 4,744 MiB) and 4.6× less host memory single-stream (223 MB vs 1.02 GB RSS), reaching 82% of the one-pass-per-token bandwidth ceiling single-stream. Batched output is token-identical
@@ -31,7 +31,7 @@ Ceilings are the Lean theorems in `proofs/Roofline.lean`. "Needed" is 1000 × Ol
 | VRAM (per process) | 4,744 MiB (ctx 512/slot) | **4,604 MiB** (ctx sized per request) | 0.97× | 1000× less forces ≤ 3.44 tok/s | n/a | **No** at ≥ 1/10 of Ollama's speed | `vram_1000x_ceiling`, `vram_not_1000x` |
 | Longest context fully on the GPU (one sequence) | 24,576 with a q4_0 KV cache (28,672 already runs 9% on the CPU; measured 2026-12-10, vault note on Ollama with CUDA on this card) | **40,960**, the model's trained maximum (`--kv4`, or automatic with no flag; f16 18,586, `--kv8` 34,317); 43,737 with `--kv4 --yarn 1.34` (YaRN, opt-in) | 1.67× (1.78× with YaRN) | 40,960 (`QE_CTX_MAX`, trained context) | 1.67× | n/a | n/a |
 | Host RSS | 1.02 GB | **223 MB** single-stream (the upload staging buffers are unmapped after load, 248 → 232 MB; tokenizer pieces in one blob and its hash tables at ~0.58 load, 232 → 223 MB; a bare CUDA context alone is 193 MB; token_embd rows read from the file per position; also batches ≤ 8: 589 → 249 MB at B = 4, 602 → 272 MB at B = 8; larger batches keep the 350 MB table pinned: 596–608 MB) | 4.6× smaller | no proof (mostly the CUDA driver context) | n/a | not decided | n/a |
-| Binary + libraries | 703.5 MB | **572.3 KB** | **1,229× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
+| Binary + libraries | 703.5 MB | **629.9 KB** | **1,117× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
 
 Batched sweep (aggregate tok/s and tok/J, same 3 prompts cycled, 256 tokens each; run-to-run spread ~1.5%; N = 1 is
 the single-stream path with speculative decoding, prompt 0 only, prefill included):
