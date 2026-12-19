@@ -432,6 +432,15 @@ Cost of the draft:
 The acceptance check in `tests/test_draft.py` needs at least 20% of drafts accepted when drafting every round. With
 the gate/up race put back, the output stays exact but acceptance falls to 9.9%, and the check fails.
 
+Draft length and the draft's cost (2026-12-18, measured, nothing changed). `QE_DK` 2–6 on two prompts: k = 3
+was best by 2–3% there, but on the three bench prompts (2 runs each) k = 3 and k = 4 tie (131.6 / 154.8 / 118.3
+vs 132.7 / 150.5 / 118.6 tok/s; no draft 100.9 / 98.1 / 104.9). On a story prompt the bandit picks the n-gram path
+(draft rate 66.5 vs n-gram 87.3 tok/s) and the run still beats plain decoding (93.0 vs 89.6). Drafting is ~34% of a
+draft run's time at 1.92 ms per draft token. The 0.6B step profiled without graphs (2.19 ms): gate/up 15.0 µs,
+q/k/v 14.7, down 11.9, o 9.0 per layer (1–3.5 MB matvecs at 150–240 GB/s, latency-bound), the Q6_K head 313 µs
+(128 MB at 408 GB/s, 14%), rmsnorm 7.9 µs × 29. What is left there is fusing small kernels or a lighter head
+format for the draft only. The earlier truncated-vocabulary head was slower end to end.
+
 ## Full trained context: `--kv4` (int8 K, 4-bit V, 2026-12-18)
 
 The f16 cache holds ~18,600 positions next to the 8B's weights on this card, and `--kv8` holds ~34,000. The model's
