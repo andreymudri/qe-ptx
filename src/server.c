@@ -1112,6 +1112,7 @@ int serve_http(Engine *e, const char *addr) {
             perror("accept"); return 1;
         }
         struct timeval tv = {30, 0}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);   // a client that stops reading is dropped after 30 s without progress
         Buf r = {0}; char method[16], path[512], *body; const char *err = read_req(fd, &r, method, path, &body);
         if (err) reply_error(fd, 400, err); else handle(fd, method, path, body);
         free(r.p); close(fd);

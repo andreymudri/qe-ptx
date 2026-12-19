@@ -739,7 +739,9 @@ Not supported: images are refused with 400, as are `format` / `response_format` 
 and `"think": true` on /v1 (added later: stop strings, JSON mode and schemas, `think` on Ollama's endpoints; see
 below). Empty values (`"tools": []`, `"format": ""`, null), which Ollama's clients send on every call, are accepted.
 Ignored: `context`, `num_ctx` (the context is `--ctx`), `keep_alive`. A reply cut inside a UTF-8 character ends in U+FFFD. One request runs at
-a time: the server is meant for 127.0.0.1, since a client that stops reading holds it. An empty `messages` list
+a time: the server is meant for 127.0.0.1. A client that stops reading (or sending) is dropped after 30 s in which a
+send (or receive) makes no progress: a test client that never read a 6,000-token stream was dropped after 1,064
+tokens and the next request served 103 s in; without the send timeout it waited past 240 s. An empty `messages` list
 generates instead of Ollama's "load" no-op.
 
 Against Ollama through the same API (`bench/chat_bench.py` → `results/chat.json`, 2026-12-19). Each engine runs its
