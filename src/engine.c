@@ -812,7 +812,7 @@ int engine_ctx(Engine *e, int ctx) {
     } else {
         e->kc = calloc(c->n_layer, sizeof(CUdeviceptr)); e->vc = calloc(c->n_layer, sizeof(CUdeviceptr));
     }
-    {   // the KV cache must fit in what is free (after freeing the old one): say how far it can go
+    for (int kv0 = e->cu.kv8;;) {   // the KV cache must fit in what is free (after freeing the old one): say how far it can go
         // K + V bytes per position and layer: f16; int8 + an f16 scale per 32 (--kv8); int8 K, 4-bit V (--kv4)
         size_t fr, tot, row = e->cu.kv8 == 2 ? (size_t)(KVD + KVD / 16) + (KVD / 2 + KVD / 16) : e->cu.kv8 ? (size_t)2 * (KVD + KVD / 16) : (size_t)4 * KVD, per = (size_t)c->n_layer * row * bmax;
         if (lng) per += 4 * arows * c->n_head;   // + the attention scores of every activation row
@@ -823,15 +823,20 @@ int engine_ctx(Engine *e, int ctx) {
         // 2,411- and 15,346/30,288-token prompts run with f16 and --kv8; 100 MiB ran out of memory with f16)
         size_t rsv = ((size_t)160 << 20) + (e->hfed ? (size_t)bmax * 1024 * e->erowb : 0);   // + the token_embd staging ring
         size_t need = per * ctx + rsv, have = fr;
-        if (need > have) {
-            size_t fixed = rsv;
-            long fit = have > fixed ? (long)((have - fixed) / per) : 0;
-            fprintf(stderr, "ctx %d x %d sequence%s: the %s KV cache needs %zu MiB, %zu MiB of VRAM free: ctx <= %ld fits%s\n",
-                    ctx, bmax, bmax > 1 ? "s" : "", e->cu.kv8 == 2 ? "int8 K / 4-bit V" : e->cu.kv8 ? "int8" : "f16", need >> 20, have >> 20, fit,
-                    e->cu.kv8 == 2 ? "" : e->cu.kv8 ? " (--kv4: 4-bit V, 24% less)" : " (--kv8 halves the cache, --kv4 to 41%)");
-            engine_upload_join(e);
-            return -1;
+        if (need <= have) {
+            if (e->cu.kv8 != kv0)
+                fprintf(stderr, "[qe] ctx %d: the f16 KV cache does not fit in free VRAM; using the %s one (%s)\n", ctx,
+                        e->cu.kv8 == 2 ? "int8 K / 4-bit V" : "int8", e->cu.kv8 == 2 ? "--kv4" : "--kv8");
+            break;
         }
+        if (e->kv_auto && (e->cu.kv8 == 0 || (e->cu.kv8 == 1 && fa))) { e->cu.kv8++; continue; }   // no cache flag: smaller kinds
+        size_t fixed = rsv;
+        long fit = have > fixed ? (long)((have - fixed) / per) : 0;
+        fprintf(stderr, "ctx %d x %d sequence%s: the %s KV cache needs %zu MiB, %zu MiB of VRAM free: ctx <= %ld fits%s\n",
+                ctx, bmax, bmax > 1 ? "s" : "", e->cu.kv8 == 2 ? "int8 K / 4-bit V" : e->cu.kv8 ? "int8" : "f16", need >> 20, have >> 20, fit,
+                e->cu.kv8 == 2 ? "" : e->cu.kv8 ? (fa ? " (--kv4: 4-bit V, 24% less)" : "") : fa ? " (--kv8 halves the cache, --kv4 to 41%)" : " (--kv8 halves the cache)");
+        engine_upload_join(e);
+        return -1;
     }
     e->ctx = ctx;
     if (lng) e->cu.asc = cu_alloc(fa ? 528 * arows * c->n_head * (((size_t)ctx + 2047) / 2048) : 4 * arows * c->n_head * (((size_t)ctx + 3) & ~(size_t)3));

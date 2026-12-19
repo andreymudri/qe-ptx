@@ -4,6 +4,8 @@
 // Batched decode is token-identical to single-stream: every matmul sums in the same fp32 order at every B
 // (--exact is accepted and ignored, for scripts written when it was not).
 // --kv8: int8 KV cache (per-32 f16 scales, ~47% less KV memory; attention numerics differ slightly from f16)
+// --kv4: K as --kv8, V in 4 bits (59% less than f16; the model's whole 40,960 fits). With neither, a context whose f16
+// cache does not fit in free VRAM takes --kv8, then --kv4 (a note on stderr) instead of failing.
 // With --batch B, sequence s uses prompt s % (number of -p) and all B run in lock-step.
 // --serve: load the weights, export them to other qe processes (CUDA IPC, handle in $XDG_RUNTIME_DIR/qe-resident) and
 // wait for SIGINT/SIGTERM (keeps ~4.7 GB of VRAM). --attach: map a running server's weights instead of uploading them
@@ -110,6 +112,7 @@ int main(int argc, char **argv) {
     Engine e;
     if (engine_load(&e, model, 0, batch)) return 1;
     e.cu.kv8 = kv8; (void)exact;   // before engine_ctx allocates the KV cache and captures the graphs
+    e.kv_auto = !kv8;
     const int cap = QE_CTX_MAX;
     size_t fr, tot;
     if (batch == 1 && nprompts == 1) {

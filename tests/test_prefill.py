@@ -87,5 +87,12 @@ bout, _ = run(["--batch", "2", "-p", text(k), "-p", text(k) + " zebras"], dict(o
 ok = np_ > 1024 + 24 and single == ids(bout)[0].split(":", 1)[1].split() and ids(bat) == ids(bout) and len(single) == 24
 fails += not ok
 print(f"{k} words -> {np_} prompt tokens (past the staging ring), single and batch == stepwise: {'ok' if ok else 'FAIL'}")
+# no cache flag and an f16 cache that cannot fit on this card (4 x 7,000 positions: 4.1 GB; ~2.9 GB free next to the
+# weights): the engine takes the int8 one, says so, and gives --kv8's ids
+auto, aerr = run(["--batch", "4", "--ctx", "7000"] + ps)
+kv8o, _ = run(["--kv8", "--batch", "4", "--ctx", "7000"] + ps)
+ok = "using the int8 one" in aerr and ids(auto) == ids(kv8o) and len(ids(auto)) == 4
+fails += not ok
+print(f"batch 4 x ctx 7000, no cache flag: falls back to --kv8: {'ok' if ok else 'FAIL'}")
 print("prefill test:", "PASS" if not fails else "FAIL")
 sys.exit(fails != 0)

@@ -29,6 +29,7 @@ Ceilings are the Lean theorems in `proofs/Roofline.lean`. "Needed" is 1000 × Ol
 | Batched tok/J (best N) | 2.246 (N=16) | **6.419** (N=32) | 2.86× | 161 | 72× | **No** (needs 2,246) | `batched_energy_not_1000x` |
 | Start → first token (spawn, warm page cache) | 4.358 s | **0.536 s** | 8.1× faster | ≥ 46.6 ms | 94× | **No** (needs 4.4 ms) | `startup_floor`, `startup_not_1000x` |
 | VRAM (per process) | 4,744 MiB (ctx 512/slot) | **4,604 MiB** (ctx sized per request) | 0.97× | 1000× less forces ≤ 3.44 tok/s | n/a | **No** at ≥ 1/10 of Ollama's speed | `vram_1000x_ceiling`, `vram_not_1000x` |
+| Longest context fully on the GPU (one sequence) | 24,576 with a q4_0 KV cache (28,672 already runs 9% on the CPU; measured 2026-12-10, vault note on Ollama with CUDA on this card) | **40,960**, the model's trained maximum (`--kv4`, or automatic with no flag; f16 18,586, `--kv8` 34,317) | 1.67× | 40,960 (`QE_CTX_MAX`, trained context) | 1.67× | n/a | n/a |
 | Host RSS | 1.02 GB | **223 MB** single-stream (the upload staging buffers are unmapped after load, 248 → 232 MB; tokenizer pieces in one blob and its hash tables at ~0.58 load, 232 → 223 MB; a bare CUDA context alone is 193 MB; token_embd rows read from the file per position; also batches ≤ 8: 589 → 249 MB at B = 4, 602 → 272 MB at B = 8; larger batches keep the 350 MB table pinned: 596–608 MB) | 4.6× smaller | no proof (mostly the CUDA driver context) | n/a | not decided | n/a |
 | Binary + libraries | 703.5 MB | **572.3 KB** | **1,229× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
 
@@ -476,6 +477,11 @@ that mode.
 
 Decode differences come from different generated tokens (speculation acceptance). The 15k run stopped at EOS after
 47 tokens.
+
+Without a cache flag, a context whose f16 cache does not fit in free VRAM now takes `--kv8`, then `--kv4`, with a
+note on stderr, instead of exiting with the fit message. Runs that fit are unchanged. The 30,288- and
+40,517-token prompts now run with no flags (int8, then int8 K / 4-bit V; answers right). `tests/test_prefill.py`
+checks that `--batch 4 --ctx 7000` with no flag gives `--kv8`'s ids.
 
 ## Energy: clocks and power limits (`bench/power_sweep.sh`, `results/power.json`)
 
