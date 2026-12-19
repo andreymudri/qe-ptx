@@ -566,6 +566,16 @@ static void enqueue_layer(Engine *e, int B, CUdeviceptr state, int head, int l, 
         prof(e, "rmsnorm");
         k_gemm_gu(cu, L->gate, L->up, F, D, B, e->hx, e->hq);
         prof(e, "gemm_gu");
+    } else if (B == 64 && 32 <= gu_max && L->tg == GT_Q4_K && L->tu == GT_Q4_K && split_for(F, D / 256) == 1) {
+        // B = 64: two 32-row k_gemm_gu launches (gate + up 584 + silu 28 -> 510 us per layer, the same bits)
+        k_rmsnorm_q8(cu, B, x, L->ffn_norm, D, c->eps, e->hx);
+        prof(e, "rmsnorm");
+        for (int h = 0; h < 2; h++) {
+            Q8Buf xh = {e->hx.q + (size_t)h * 32 * D, e->hx.d + (size_t)h * 32 * D / 32 * 4, e->hx.s + (size_t)h * 32 * D / 32 * 4};
+            Q8Buf hh = {e->hq.q + (size_t)h * 32 * F, e->hq.d + (size_t)h * 32 * F / 32 * 4, e->hq.s + (size_t)h * 32 * F / 32 * 4};
+            k_gemm_gu(cu, L->gate, L->up, F, D, 32, xh, hh);
+        }
+        prof(e, "gemm_gu");
     } else {
         k_rmsnorm_q8(cu, B, x, L->ffn_norm, D, c->eps, e->hq);
         prof(e, "rmsnorm");

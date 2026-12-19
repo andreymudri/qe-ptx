@@ -352,6 +352,12 @@ void k_gemm_gu(Cu *cu, CUdeviceptr wg, CUdeviceptr wu, int F, int D, int ntok, Q
     CK(cuLaunchKernel(cu->gemm_gu[i], F / 64, 1, 1, 256, 1, 1, 0, cu->st, args, NULL));
 }
 void k_gemm(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf x, CUdeviceptr y, int acc) {
+    if (ntok == 64) {   // two 32-token GEMMs (the same bits): B = 64 1179-1196 -> 1272-1285 tok/s, 48 889-908 -> 958-977
+        k_gemm(cu, type, w, rows, cols, 32, x, y, acc);
+        Q8Buf x2 = {x.q + (size_t)32 * cols, x.d + (size_t)32 * cols / 32 * 4, x.s + (size_t)32 * cols / 32 * 4};
+        k_gemm(cu, type, w, rows, cols, 32, x2, y + (size_t)32 * rows * 4, acc);
+        return;
+    }
     int i = ntok == 8 ? 0 : ntok == 16 ? 1 : ntok == 32 ? 2 : ntok == 64 ? 3 : -1;
     int rc = (int)cu->gemm_rows[type == GT_Q6_K][i < 0 ? 0 : i];
     if (i < 0 || rows % rc || (type != GT_Q4_K && type != GT_Q6_K)) { fprintf(stderr, "k_gemm: bad shape/type\n"); exit(1); }

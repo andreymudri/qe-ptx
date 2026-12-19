@@ -1089,6 +1089,13 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   13–15% faster than three serial GEMMs in `test_gemm`, but the engine already runs k and v on side branches beside q:
   B = 8 537.0 → 539.6, B = 16 927.3 → 929.9, B = 32 1194.0 → 1191.2 (5 interleaved runs), within noise. Not used.
   Nor a larger split for the 4096 × 4096 matrices at B = 16 (split 4: q 38.9 → 40.5 µs, o 34.6 → 36.8 µs).
+  Batches past 32 (2026-12-19): B = 48 rounds up to the B = 64 graphs, and the 64-token GEMMs were slower than two
+  32-token ones. `k_gemm` now runs a 64-token GEMM as two 32-token launches, and B = 64 runs gate/up as two 32-row
+  `k_gemm_gu` launches (gate 293 + up 291 + silu_q8 28 → 510 µs per layer; the profiled step 51.9 → 47.1 ms). The
+  rows are the same bits (each row's result does not depend on the batch; `tests/test_batch.py` checks B = 64 against
+  single-stream). One prompt × 256 tokens, two interleaved runs: B = 64 1173–1196 → 1276–1289 tok/s (+8%), B = 48
+  880–904 → 976–984 (+10%). B = 32 (1,335 on this prompt) stays the best batch: a 64-row step still reads the weights
+  twice. The `nt8` (64-token) GEMM kernels are now unused.
   `gemm_gu` at B = 32 (36% of a step) is not short of warps: its loop is 1,013 SASS instructions per block, 576 of
   them FP32 (the float operations the exact matvec order fixes), so the FMA pipe alone needs ~1,150 cycles per
   warp-block, about as long as the 56.6 MB of gate/up take from memory. 4-warp CTAs (32 rows, 166 registers, 3 CTAs

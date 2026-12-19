@@ -10,12 +10,12 @@ QE = os.path.join(ROOT, "qe")
 prompts = json.load(open(os.path.join(ROOT, "tests", "batch_prompts.json")))
 def ids_of(out, key):
     return [[int(x) for x in l.split(":", 1)[1].split()] for l in out.splitlines() if l.startswith(key)]
-single = [ids_of(subprocess.run([QE, "-p", p, "-n", "64", "--bench", "--ids"], capture_output=True, text=True, check=True).stdout,
+single = [ids_of(subprocess.run([QE, "-p", p, "-n", "64", "--bench", "--ids"], capture_output=True, text=True, errors="replace", check=True).stdout,
                  "ids:")[0] for p in prompts]
 fails = 0
 for B in [int(x) for x in (sys.argv[1:] or ["2", "3", "4", "8", "16", "24", "32", "64"])]:
     args = [QE, "--batch", str(B), "-n", "64", "--bench", "--ids"] + sum([["-p", p] for p in prompts[:B]], [])
-    seqs = ids_of(subprocess.run(args, capture_output=True, text=True, check=True).stdout, "ids[")
+    seqs = ids_of(subprocess.run(args, capture_output=True, text=True, errors="replace", check=True).stdout, "ids[")
     div = [next((k for k, (a, b) in enumerate(zip(got, single[s % len(prompts)])) if a != b), 64) for s, got in enumerate(seqs)]
     same = sum(d == 64 for d in div)
     ok = len(seqs) == B and same == B
