@@ -53,6 +53,7 @@ Optimisations in qe never change the tokens it generates:
   - JSON mode and JSON schemas (`format: "json"` or a schema; `response_format` `json_object` / `json_schema`). A grammar mask is applied on the GPU.
   - Ollama-style context truncation for chats that don't fit.
   - A KV cache reused across requests, so a client that resends the conversation pays only for the new part.
+  - A prompt stash in host RAM: a long cached prompt, such as an agent's system prompt, survives unrelated requests. A new OpenCode session's first turn drops from 11.6 s to 0.19 s.
 - **Interactive chat** (`--chat`). The KV cache is kept between turns.
 - **Sampling** with temperature, top-k, top-p, min-p, a seed and repeat, presence and frequency penalties.
 - **Long context**: f16 KV (about 18.6k tokens), `--kv8` (int8, about 34k) or `--kv4` (int8 K + 4-bit V). `--kv4` fits the model's full 40,960-token trained context in 8 GiB. YaRN is available as an opt-in.
@@ -97,6 +98,30 @@ curl -s localhost:11500/api/chat -d '{
   "messages": [{"role": "user", "content": "Give me a JSON object describing a cat."}]
 }'
 ```
+
+### Using it from OpenCode (or any OpenAI-compatible client)
+
+Start the server with the full context, then add it as a provider in `~/.config/opencode/opencode.json`:
+
+```sh
+./qe -m model.gguf --listen 127.0.0.1:11500 --kv4 --ctx 40960
+```
+
+```json
+{
+  "provider": {
+    "qe": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "qe",
+      "options": { "baseURL": "http://127.0.0.1:11500/v1" },
+      "models": { "qe": { "name": "qe", "tools": true, "limit": { "context": 40960, "output": 4096 } } }
+    }
+  },
+  "model": "qe/qe"
+}
+```
+
+Ollama clients can point at the same port: `GET /`, `HEAD /`, `/api/show`, `/api/tags`, `/api/chat` and `/api/generate` answer as Ollama does.
 
 ## Tests and proofs
 
