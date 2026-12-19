@@ -5,7 +5,8 @@ sets, so the step graphs are captured again between them. Also: a later turn kee
 (and still equals the CLI); streamed chunks are valid NDJSON and UTF-8 whose concatenation is the non-streamed reply;
 a client that disconnects mid-stream ends the generation and the next request is still exact; JSON escapes (\\u,
 surrogate pairs) decode to the same prompt; tool calls (Ollama and OpenAI, streamed and not) equal the JSON the CLI
-generates for a conversation rendered here from Qwen3's template, and so do replies after tool results; bad JSON, images
+generates for a conversation rendered here from Qwen3's template, and so do replies after tool results; stop strings cut
+the CLI's text at their first occurrence; bad JSON, images
 and unknown paths are refused. With the draft model
 (when present) the greedy reply is the same."""
 import http.client, json, os, re, socket, subprocess, sys, time
@@ -244,6 +245,26 @@ try:
     check("/v1 streamed text == non-streamed, role first, usage last",
           txt == json.loads(b2)["choices"][0]["message"]["content"] and ev[0]["choices"][0]["delta"].get("role") == "assistant" and ev[-1]["usage"]["completion_tokens"] > 0)
     expect("/v1/chat/completions text: == the CLI", render(msgs), [], 60, txt)
+    # stop strings (cut from the middle of the greedy reply, so they span tokens): the reply == the CLI's text up to the
+    # first one, done_reason stop, streamed == non-streamed; a string whose prefix appears but which never completes
+    # holds text back and then releases it
+    st, b = s.post("/api/chat", {"messages": msgs, "stream": False, "options": dict(GREEDY, num_predict=60)})
+    R = json.loads(b)["message"]["content"]; stp = R[12:18]
+    def cut(want, stops):
+        k = min([want.find(x) for x in stops if x in want] or [len(want)]); return want[:k]
+    for name, body, path in [("Ollama", {"messages": msgs, "options": dict(GREEDY, num_predict=60, stop=["never-there", stp])}, "/api/chat"),
+                             ("OpenAI, a string", {"messages": msgs, "temperature": 0, "repeat_penalty": 1, "max_tokens": 60, "stop": stp}, "/v1/chat/completions"),
+                             ("Ollama, only a prefix", {"messages": msgs, "options": dict(GREEDY, num_predict=60, stop=[stp + "\u0001"])}, "/api/chat")]:
+        oa = path.startswith("/v1")
+        st, b = s.post(path, dict(body, stream=False)); r = json.loads(b)
+        txt, why = (r["choices"][0]["message"]["content"], r["choices"][0]["finish_reason"]) if oa else (r["message"]["content"], r["done_reason"])
+        st, b = s.post(path, dict(body, stream=True))
+        if oa: stxt = "".join(e["choices"][0]["delta"].get("content") or "" for e in (json.loads(l[6:]) for l in b.decode().split("\n\n") if l.startswith("data: {")))
+        else: stxt = "".join(json.loads(l)["message"]["content"] for l in b.decode().splitlines())
+        stops = [body["stop"]] if oa else body["options"]["stop"]
+        prefix = "prefix" in name
+        expect(f"stop {stops!r} ({name}): == the CLI's text up to it, finish {why}, streamed == non-streamed", render(msgs), [], 60, txt,
+               stxt == txt and (why == "stop") != (prefix and why == "length") and (txt == R if prefix else len(txt) < len(R)), lambda want, got, stops=stops: cut(want, stops) == got)
     # refusals
     st1, _ = s.post("/api/chat", "{bad", raw=True)
     st2, _ = s.post("/api/chat", {"messages": msgs, "images": ["aGk="]})
@@ -261,6 +282,12 @@ if os.path.exists(DRAFT):
         m = [{"role": "user", "content": "Write a Python function that prints a 5x5 multiplication table."}]
         st, b = s.post("/api/chat", {"messages": m, "stream": False, "options": dict(GREEDY, num_predict=120)})
         expect("--draft: == the CLI", render(m), [], 120, json.loads(b)["message"]["content"])
+        # a stop string while a speculative step accepts several tokens: the tokens after it are dropped
+        R = json.loads(b)["message"]["content"]; stp = R[40:46]
+        st, b = s.post("/api/chat", {"messages": m, "stream": False, "options": dict(GREEDY, num_predict=120, stop=[stp])})
+        r = json.loads(b)
+        expect(f"--draft, stop {stp!r}: == the CLI's text up to it", render(m), [], 120, r["message"]["content"],
+               r["done_reason"] == "stop" and r["message"]["content"] == R[:R.find(stp)], lambda want, got, stp=stp: want[:want.find(stp)] == got)
     finally:
         s.stop()
 for name, conv, extra, n, got, other, cmp in PENDING:   # the server has stopped: the CLI can load the model

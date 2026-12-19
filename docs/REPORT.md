@@ -629,6 +629,9 @@ over repeat_last_n 64 (−1 means 256 here), a random seed, and num_predict −1
 0 is greedy. The step graphs hold the sampling parameters, so a request whose options differ from the previous one's
 re-captures them on first use (`engine_sampling`). Streamed chunks carry whole UTF-8 characters only. When the client
 disconnects, the generation ends after the current step. `--ctx` (default 8,192) and `--draft` apply.
+Stop strings (`options.stop`, OpenAI's `stop` as a string or an array, up to 16) end the reply before their first
+occurrence, with done_reason / finish_reason `stop`. When streaming, a tail that could still become one is held back.
+Tokens that a speculative step accepted after the stop are dropped. Stop strings apply to text before a tool call.
 Tools (function calling, 2026-12-19) work on `/api/chat` and on OpenAI's `POST /v1/chat/completions` (with
 `GET /v1/models`; SSE streaming ending in `data: [DONE]`, `stream_options.include_usage`, `max_tokens`, and top-level
 sampling fields, temperature and top_p 1 by default as in Ollama's OpenAI layer). Rendering follows Qwen3's template:
@@ -685,6 +688,10 @@ equal the CLI's text:
 - `/api/generate`, templated and raw;
 - a prompt sent with `\u` escapes and a surrogate pair;
 - the request after a client that disconnected after 5 of 1,500 streamed tokens;
+- stop strings cut from the middle of a greedy reply (spanning tokens): the reply equals the CLI's text up to the
+  first one, on both APIs, streamed and not; one whose prefix appears but which never completes leaves the reply
+  whole. With `--draft` too. Streaming without the hold-back, or keeping the tokens a speculative step accepted
+  after the stop, each fails a check;
 - the server with `--draft`.
 Streamed chunks must parse as NDJSON whose UTF-8 concatenation (Chinese, Japanese, Russian and Arabic text) equals
 the non-streamed reply, and a streamed tool call equals the non-streamed one with no content. Bad JSON, images,

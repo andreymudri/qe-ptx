@@ -5,7 +5,7 @@
 // prefills only the rest; replies stream as NDJSON (chunked) unless "stream": false. Options follow Ollama's defaults
 // (temperature 0.8, top_k 40, top_p 0.9, min_p 0, repeat_penalty 1.1 over repeat_last_n 64, seed random, num_predict
 // -1 = until EOS or the context is full); temperature 0 is greedy. Not supported: images, "think": true,
-// "format", stop strings, "context" and num_ctx (the context is --ctx, default 8,192).
+// "format", "context" and num_ctx (the context is --ctx, default 8,192).
 #include "engine.h"
 #include <arpa/inet.h>
 #include <errno.h>
@@ -210,6 +210,7 @@ static struct {
     Engine *e; int ctx, *p, *kv, nkv, *out; const char *model;
     int fd, stream, failed, api, tools, tpos;   // tpos: offset of the first <tool_call> in text (-1: none)
     Buf text; size_t sent; char id[40]; long created;
+    char *stop[16]; int nstop, hit;   // stop strings; hit: one was found (the text ends before it, generation halted)
 } S;
 static void now_iso(char *t, size_t n) {
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); struct tm tm; gmtime_r(&ts.tv_sec, &tm);
@@ -239,13 +240,26 @@ static void emit(const char *s, size_t l) {   // streamed reply text
     send_obj(&b); free(b.p);
 }
 static void on_tok(Engine *e, int t) {
+    if (S.hit) return;   // tokens a speculative step accepted after a stop string
     int l; const char *p = tok_piece(e->tok, t, &l);
     int call = S.tools && tok_is_special(e->tok, t) && ((l == 11 && !memcmp(p, "<tool_call>", 11)) || (l == 12 && !memcmp(p, "</tool_call>", 12)));
     if (tok_is_special(e->tok, t) && !call) return;   // EOS / <|im_end|> and other control tokens are not text
     if (call && S.tpos < 0) S.tpos = (int)S.text.n;
+    size_t n0 = S.text.n;
     bput(&S.text, p, l);
+    size_t hold = 0;   // a tail that may still become a stop string
+    for (int i = 0; i < S.nstop && S.tpos < 0; i++) {   // stop strings apply to the text before any tool call
+        size_t sl = strlen(S.stop[i]), from = n0 + 1 > sl ? n0 + 1 - sl : 0;
+        if (from >= S.text.n) continue;
+        char *m = memmem(S.text.p + from, S.text.n - from, S.stop[i], sl);
+        if (m && (!S.hit || (size_t)(m - S.text.p) < S.text.n)) { S.text.n = m - S.text.p; S.text.p[S.text.n] = 0; S.hit = 1; e->halt = 1; }
+    }
+    for (int i = 0; i < S.nstop && !S.hit && S.tpos < 0; i++)
+        for (size_t k = strlen(S.stop[i]) - 1; k > hold; k--)
+            if (k <= S.text.n && !memcmp(S.text.p + S.text.n - k, S.stop[i], k)) { hold = k; break; }
     if (!S.stream) return;
     size_t w = S.tpos >= 0 ? (size_t)S.tpos : utf8_whole(S.text.p, S.text.n);   // whole UTF-8 characters, no tool calls
+    if (w > S.text.n - hold) w = S.text.n - hold;
     if (S.tools) while (w > S.sent && (S.text.p[w - 1] == '\n' || S.text.p[w - 1] == ' ')) w--;   // trimmed if a call follows
     if (w > S.sent) { emit(S.text.p + S.sent, w - S.sent); S.sent = w; }
 }
@@ -397,6 +411,13 @@ static void handle(int fd, const char *method, const char *path, const char *bod
     int topk = (int)jnum(o, "top_k", 40), rl = (int)jnum(o, "repeat_last_n", 64);
     int np_ = (int)(oa ? jnum(o, "max_completion_tokens", jnum(o, "max_tokens", -1)) : jnum(o, "num_predict", -1));
     double sd = jnum(o, "seed", -1);
+    J *st = jget(o, "stop"); int nstop = 0;   // a string or an array of strings (Ollama: options.stop; OpenAI: stop)
+    for (J *x = st && st->t == 4 ? st->kid : st; x; x = st->t == 4 ? x->next : NULL) {
+        if (x->t != 3) { if (x->t == 0 && st->t != 4) break; jfree(req); free(conv.p); reply_error(fd, 400, "stop: a string or an array of strings"); return; }
+        if (!*x->s) continue;
+        if (nstop == 16) { jfree(req); free(conv.p); reply_error(fd, 400, "stop: at most 16 strings"); return; }
+        free(S.stop[nstop]); S.stop[nstop++] = strdup(x->s);
+    }
     if (rl < 0) rl = 256;   // -1: Ollama's "the whole context"; the kernel's window holds 256
     if (rl > 256) rl = 256;
     if (topk < 0) topk = 0;
@@ -421,7 +442,7 @@ static void handle(int fd, const char *method, const char *path, const char *bod
     int room = S.ctx - np, gen_n = np_ > 0 && np_ < room ? np_ : room;
     if (gen_n < 1) { free(mcopy); reply_error(fd, 400, "the prompt fills the context (raise --ctx)"); return; }
     int np0 = 0; while (np0 < S.nkv && np0 < np - 1 && S.kv[np0] == S.p[np0]) np0++;   // the last prompt token always runs
-    S.fd = fd; S.stream = stream; S.failed = 0; S.text.n = 0; S.sent = 0; S.model = mcopy; S.api = api; S.tpos = -1;
+    S.fd = fd; S.stream = stream; S.failed = 0; S.text.n = 0; S.sent = 0; S.model = mcopy; S.api = api; S.tpos = -1; S.nstop = nstop; S.hit = 0;
     S.created = (long)time(NULL); snprintf(S.id, sizeof S.id, "chatcmpl-%08x%06x", (unsigned)rand(), (unsigned)S.created & 0xffffff);
     if (S.text.p) S.text.p[0] = 0;
     if (stream) {
@@ -451,7 +472,7 @@ static void handle(int fd, const char *method, const char *path, const char *bod
     size_t cl = S.tpos >= 0 ? (size_t)S.tpos : S.text.n;
     if (ncall) while (cl && (S.text.p[cl - 1] == '\n' || S.text.p[cl - 1] == ' ')) cl--;
     if (!ncall && S.tpos >= 0) cl = S.text.n;   // nothing parsed: the markers stay text
-    const char *fin = ncall ? "tool_calls" : eos ? "stop" : "length";
+    const char *fin = ncall ? "tool_calls" : eos || S.hit ? "stop" : "length";
     Buf b = {0};
     if (stream) {
         if (cl > S.sent) emit(S.text.p + S.sent, cl - S.sent);
@@ -481,7 +502,7 @@ static void handle(int fd, const char *method, const char *path, const char *bod
             bstr(&b, "},");
         } else { bstr(&b, "\"response\":"); bjson(&b, ct, ctl); bstr(&b, ","); }
         bfmt(&b, "\"done\":true,\"done_reason\":\"%s\",\"total_duration\":%lld,\"load_duration\":0,\"prompt_eval_count\":%d,"
-             "\"prompt_eval_duration\":%lld,\"eval_count\":%d,\"eval_duration\":%lld}", eos || ncall ? "stop" : "length", tot, np - np0,
+             "\"prompt_eval_duration\":%lld,\"eval_count\":%d,\"eval_duration\":%lld}", eos || ncall || S.hit ? "stop" : "length", tot, np - np0,
              (long long)(tp * 1e9), got, (long long)(td * 1e9));
     }
     if (stream) {
