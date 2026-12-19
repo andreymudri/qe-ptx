@@ -386,6 +386,24 @@ static void hfed_off(Engine *e) {
     close(e->efd); e->hfed = 0;
 }
 
+// Sampling and penalties for the next engine_generate calls (qe --listen: per request). The step graphs hold them as
+// kernel parameters, so a change drops those graphs (captured again on first use, a few ms each); the tree leaf runs
+// only greedy without penalties.
+void engine_sampling(Engine *e, float invt, float lminp, unsigned seed, unsigned topk, float topp, int pwin, float rep,
+                     float freq, float pres) {
+    if (!(invt > 0)) invt = 0, lminp = 0, seed = 0, topk = 0, topp = 0;
+    if (!pwin) rep = freq = pres = 0;
+    if (e->invt == invt && e->lminp == lminp && e->seed == seed && e->topk == topk && e->topp == topp && e->pwin == pwin &&
+        e->prep == rep && e->pfreq == freq && e->ppres == pres) return;
+    e->invt = invt; e->lminp = lminp; e->seed = seed; e->topk = topk; e->topp = topp;
+    e->pwin = pwin; e->prep = rep; e->pfreq = freq; e->ppres = pres;
+    if (pwin && !e->penw) e->penw = cu_alloc(4 * (size_t)spec_rmax(e->bmax) * 256);
+    e->cu.leaf = e->bmax == 1 && !e->cu.kv8 && !e->cu.fa && !invt && !pwin && !getenv("QE_NOTREE");
+    CK(cuStreamSynchronize(e->cu.st));
+    for (int i = 0; i < QE_NGRAPH; i++) if (e->step[i]) { CK(cuGraphExecDestroy(e->step[i])); e->step[i] = 0; }
+    for (int m = 0; m < 2; m++) for (int i = 0; i < QE_NGRAPH; i++) if (e->lstep[m][i]) { CK(cuGraphExecDestroy(e->lstep[m][i])); e->lstep[m][i] = 0; }
+}
+
 // y[B][rows] (+)= W x. The int8 tensor-core GEMM for B in {8, 16, 32, 64}, the ordered lane-per-row matvec otherwise;
 // both sum every output in the same fp32 order (tools/gen_ord.py), so a sequence's tokens do not depend on B.
 static void mm(Engine *e, int B, int type, CUdeviceptr w, int rows, int cols, CUdeviceptr y, int acc) {
@@ -1102,7 +1120,7 @@ int engine_generate(Engine *e, const int *prompt, int np0, int np, int n_gen, in
         cu_d2h(&h[np], e->hist + 4 * np, 4); out[0] = h[np];
         if (on_token) on_token(e, out[0]);
         int stop = stop_eos && out[0] == tok_eos(e->tok);
-        while (n < n_gen && !stop) {
+        while (n < n_gen && !stop && !e->halt) {
             double tq0 = now();
             if (bm >= 0) {   // the previous choosable round's tokens and time (its sync ended it), decayed sums per mode
                 if (!(bm == 1 && !b_d1++)) {   // (not the first draft round: it waits for the draft's prefill)
@@ -1187,7 +1205,7 @@ int engine_generate(Engine *e, const int *prompt, int np0, int np, int n_gen, in
         if (on_token) on_token(e, t);
         int *hh = e->pwin ? malloc(sizeof(int) * (size_t)(np + n_gen)) : NULL;   // penalty windows: prompt + output
         if (hh) memcpy(hh, prompt, sizeof(int) * np), hh[np] = t;
-        while (n < n_gen && !(stop_eos && t == tok_eos(e->tok))) {
+        while (n < n_gen && !(stop_eos && t == tok_eos(e->tok)) && !e->halt) {
             if (e->hfed) { int s4[4] = {embd_at(e, t, 0, np + n - 1), np + n - 1, 0, np}; CK(cuMemcpyHtoDAsync(e->state, s4, 16, cu->st)); }
             if (hh) pen_upload(e, hh, np + n - 1, NULL, 0, 1);
             CK(cuGraphLaunch(g, cu->st));

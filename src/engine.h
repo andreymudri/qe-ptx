@@ -31,6 +31,7 @@ typedef struct {
     // --top-p (>= 1 off), --top-k (0 off), --seed)
     float prep, pfreq, ppres; int pwin; CUdeviceptr penw;   // repetition penalties (single stream; pwin = window, 0 off):
     // --repeat-penalty, --frequency-penalty, --presence-penalty over the last pwin tokens; penw: each row's window
+    volatile int halt;   // set (e.g. by on_token) to end engine_generate after the current step
     double yarn;   // YaRN RoPE scaling factor (--yarn F; 0: off): ctx up to F x QE_YARN_ORIG
     int kv_auto;   // no --kv8 / --kv4: engine_ctx takes int8, then int8 K / 4-bit V, when the f16 cache does not fit
     int hfed, efd, ering; size_t eoff, erowb; uint8_t *estage;   // ering: device staging rows per slot
@@ -81,6 +82,10 @@ void engine_upload_join(Engine *e);   // allocate / grow to ctx slots (<= QE_CTX
 // the one np0 = 0 gives.
 int engine_generate(Engine *e, const int *prompt, int np0, int n_prompt, int n_gen, int stop_eos, int *out,
                     double *t_prefill, double *t_decode, void (*on_token)(Engine *, int));
+// Sampling (invt = 1 / T, 0 greedy; lminp = ln min-p; seed; topk; topp) and penalties (pwin = window, 0 off) for the next
+// single-stream calls; drops the step graphs when anything changed.
+void engine_sampling(Engine *e, float invt, float lminp, unsigned seed, unsigned topk, float topp, int pwin, float rep,
+                     float freq, float pres);
 // B independent sequences in lock-step (B <= bmax). out[s*n_gen + i] = i-th generated token of sequence s.
 // *t_total = GPU time of all steps (prefill + generation).
 void engine_generate_batch(Engine *e, int B, const int *const *prompts, const int *n_prompt, int n_gen, int *out,

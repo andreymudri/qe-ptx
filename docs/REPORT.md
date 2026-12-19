@@ -616,6 +616,43 @@ prompt prefix, so this is parity for chat use, not a new margin. `tests/test_pre
 from an offset), greedy and at T 0.8, and requires every turn's ids, each a full 40 tokens or ending in `<|im_end|>`, to
 equal a fresh run of its rendered conversation, under all three attention configurations of `make test`. Starting the prefill one position late (stale K/V at the boundary) fails both checks.
 
+## Ollama-compatible HTTP API (`--listen`, 2026-12-19)
+
+`qe --listen [HOST:]PORT` (default host 127.0.0.1; the tests use a free port, and the system Ollama on 11434 is left
+alone) serves Ollama's `POST /api/chat` and `POST /api/generate`, streamed as chunked NDJSON or with `"stream": false`,
+plus `GET /api/tags`, `/api/version` and `/api/ps`, on the single-stream engine, one request at a time (`src/server.c`:
+a small JSON parser and writer, HTTP/1.1, no dependencies). Each request is rendered in Qwen3's template, and an
+assistant message in the history is rendered as its text after any `</think>`, as the template does. The longest token
+prefix already in the KV cache is kept, as in `--chat`, so a client that resends the conversation every turn pays only
+for the new part. Options follow Ollama's defaults: temperature 0.8, top_k 40, top_p 0.9, min_p 0, repeat_penalty 1.1
+over repeat_last_n 64 (−1 means 256 here), a random seed, and num_predict −1 (until EOS or a full context). Temperature
+0 is greedy. The step graphs hold the sampling parameters, so a request whose options differ from the previous one's
+re-captures them on first use (`engine_sampling`). Streamed chunks carry whole UTF-8 characters only. When the client
+disconnects, the generation ends after the current step. `--ctx` (default 8,192) and `--draft` apply.
+Not supported yet: tools, images, `format` and `"think": true` are refused with 400 when a request asks for them. Empty
+values (`"tools": []`, `"format": ""`, null), which Ollama's clients send on every call, are accepted. Ignored: stop
+strings, `context`, `num_ctx`, `keep_alive`. A reply cut inside a UTF-8 character ends in U+FFFD. One request runs at
+a time: the server is meant for 127.0.0.1, since a client that stops reading holds it. An empty `messages` list
+generates instead of Ollama's "load" no-op.
+
+`tests/test_server.py` uses the CLI as its oracle. It records the server's replies, stops the server (two copies of
+the weights do not fit in 8 GiB), then runs `qe --raw` on each request's rendered conversation, and every reply must
+equal the CLI's text:
+- greedy, sampled (T 0.8, seed 7) and with penalties, alternating between requests, so the graphs are re-captured
+  between them; then requests changing only the seed, only one penalty value and only the window; one with no options
+  (Ollama's defaults, against the CLI with the same values);
+- an assistant message with a think block in the history;
+- a raw continuation (the previous prompt + response) that keeps 24 of 25 tokens, the generated ones' K/V included;
+- empty `tools` / `format` and a null `images`;
+- a second turn that keeps 24 of 65 tokens (`prompt_eval_count` = 41);
+- `/api/generate`, templated and raw;
+- a prompt sent with `\u` escapes and a surrogate pair;
+- the request after a client that disconnected after 5 of 1,500 streamed tokens;
+- the server with `--draft`.
+Streamed chunks must parse as NDJSON whose UTF-8 concatenation (Chinese, Japanese, Russian and Arabic text) equals
+the non-streamed reply. Bad JSON, `tools` and unknown paths are refused. Keeping the previous graphs when the options
+change fails three of the checks.
+
 ## Energy: clocks and power limits (`bench/power_sweep.sh`, `results/power.json`)
 
 At stock settings the card runs at its 200 W cap even for single-stream decode. Locking the SM clock

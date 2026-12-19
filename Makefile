@@ -6,7 +6,7 @@ MODEL   ?= /var/lib/ollama/blobs/sha256-d3d1f4bba1791055f8906f95aa63fc80d03ddde9
 # draft model for --draft (tests/test_draft.py skips when missing): Qwen3-0.6B Q4_K_M, huggingface.co/unsloth/Qwen3-0.6B-GGUF
 DRAFT   ?= build/draft/Qwen3-0.6B-Q4_K_M.gguf
 
-SRC = src/main.c src/engine.c src/cu.c src/gguf.c src/tokenizer.c src/quant.c src/ref.c
+SRC = src/main.c src/server.c src/engine.c src/cu.c src/gguf.c src/tokenizer.c src/quant.c src/ref.c
 
 # the hand-written PTX is assembled for sm_75 at build time (no JIT at start: 0.38 s cold, <1 ms for cubin)
 build/%.cubin: src/%.ptx
@@ -72,6 +72,7 @@ test: qe build/test_tokenizer build/test_kernels build/test_gemm ptxcheck
 	python3 -I tests/test_resident.py
 	QE_DRAFT_MODEL=$(DRAFT) python3 -I tests/test_draft.py
 	QE_DRAFT_MODEL=$(DRAFT) python3 -I tests/test_penalty.py
+	QE_DRAFT_MODEL=$(DRAFT) python3 -I tests/test_server.py
 
 test-ref: build/test_ref
 	python3 -I tests/ref_case.py 0 | nice -n 19 build/test_ref $(MODEL) 32 8

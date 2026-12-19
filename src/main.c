@@ -20,6 +20,8 @@
 // (same model file and qe build, else a normal load with a warning); the output is identical. Stop the server only
 // when no attached client is running.
 // --chat: a multi-turn conversation that keeps the KV cache between turns (chat_run below).
+// --listen [HOST:]PORT: an Ollama-compatible HTTP API (/api/chat, /api/generate; src/server.c), the KV cache kept across
+// requests; --ctx (default 8,192) and --draft apply; sampling comes from each request's options.
 // --eco[=MHz]: lock the GPU core clock to <= MHz (default 1200) for this run with `sudo -n nvidia-smi -lgc 300,MHz`
 // and reset it with `nvidia-smi -rgc` on exit or on a fatal signal. Decode is DRAM-bound, so the lower clock costs
 // little speed and saves a lot of power (results/power.json: 1200 MHz single 91.2 tok/s at 0.798 tok/J vs 99.1 at
@@ -85,6 +87,7 @@ static char *chat(const char *p, int raw) {
 // conversation in Qwen3's template (earlier replies as their text, without the empty think block), keeps the longest
 // token prefix the KV cache already holds and prefills only the rest: a turn's reply is the one a fresh run of the
 // rendered conversation gives (--raw), token for token. The context (--ctx, default 4,096) holds the conversation.
+int serve_http(Engine *e, const char *addr);
 static void sappend(char **b, size_t *n, size_t *cap, const char *p, size_t l) {
     if (*n + l + 1 > *cap) { *cap = 2 * (*n + l + 1); *b = realloc(*b, *cap); }
     memcpy(*b + *n, p, l); *n += l; (*b)[*n] = 0;
@@ -164,7 +167,7 @@ static int chat_run(Engine *e, const char *const *msgs, int nmsg, int n, int ctx
 
 int main(int argc, char **argv) {
     const char *model = DEFAULT_MODEL, *prompts[64]; int nprompts = 0;
-    double yarn = 0, temp = 0, minp = 0.05, topp = 0.95, rpen = 1, fpen = 0, ppen = 0; int rlast = 64; int topk = 40; unsigned seed = 0; int seeded = 0; int n = 256, ctx = 0, raw = 0, chatm = 0, bench = 0, ids = 0, json = 0, batch = 1, kv8 = 0, exact = 0, eco = 0, serve = 0;
+    double yarn = 0, temp = 0, minp = 0.05, topp = 0.95, rpen = 1, fpen = 0, ppen = 0; int rlast = 64; int topk = 40; unsigned seed = 0; int seeded = 0; int n = 256, ctx = 0, raw = 0, chatm = 0; const char *listen_at = NULL; int bench = 0, ids = 0, json = 0, batch = 1, kv8 = 0, exact = 0, eco = 0, serve = 0;
     const char *draft = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-m") && i + 1 < argc) model = argv[++i];
@@ -175,6 +178,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--raw")) raw = 1;
         else if (!strcmp(argv[i], "--chat")) chatm = 1;
+        else if (!strcmp(argv[i], "--listen") && i + 1 < argc) listen_at = argv[++i];
         else if (!strcmp(argv[i], "--bench")) bench = 1;
         else if (!strcmp(argv[i], "--ids")) ids = 1;
         else if (!strcmp(argv[i], "--json")) json = 1;
@@ -196,7 +200,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--attach")) qe_resident = 2;
         else if (!strncmp(argv[i], "--eco=", 6) && atoi(argv[i] + 6) >= 300) eco = atoi(argv[i] + 6);
         else {
-            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8 | --kv4] [--yarn F] [--temp T [--top-k K] [--top-p Q] [--min-p P] [--seed S]] [--repeat-penalty R] [--repeat-last-n N] [--presence-penalty P] [--frequency-penalty F] [--exact] [--eco[=MHz]] [--serve | --attach] [--draft model] [--chat]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8 | --kv4] [--yarn F] [--temp T [--top-k K] [--top-p Q] [--min-p P] [--seed S]] [--repeat-penalty R] [--repeat-last-n N] [--presence-penalty P] [--frequency-penalty F] [--exact] [--eco[=MHz]] [--serve | --attach] [--draft model] [--chat | --listen [HOST:]PORT]\n", argv[0]);
             return 2;
         }
     }
@@ -231,6 +235,11 @@ int main(int argc, char **argv) {
     if (pen) e.pwin = rlast, e.prep = (float)rpen, e.pfreq = (float)fpen, e.ppres = (float)ppen;   // before engine_ctx (no tree)
     const int cap = yarn * QE_YARN_ORIG > QE_CTX_MAX ? (int)(yarn * QE_YARN_ORIG) : QE_CTX_MAX;
     size_t fr, tot;
+    if (listen_at) {   // the Ollama-compatible HTTP API (src/server.c)
+        if (engine_ctx(&e, ctx ? ctx : 8192)) return 1;
+        if (draft) draft_load(&e, draft, e.ctx, 1024);
+        return serve_http(&e, listen_at);
+    }
     if (chatm) return chat_run(&e, prompts, nprompts, n, ctx ? ctx : 4096, ids, draft);
     if (batch == 1 && nprompts == 1) {
         int *p = malloc(sizeof(int) * cap), *out = malloc(sizeof(int) * (n + 1));
