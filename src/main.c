@@ -1,6 +1,6 @@
 // qe: qwen3 inference with hand-written PTX kernels.
 //   qe [-m model.gguf] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8 | --kv4] [--yarn F]
-//      [--temp T [--min-p P] [--seed S]] [--exact] [--eco[=MHz]] [--serve | --attach]
+//      [--temp T [--top-k K] [--top-p Q] [--min-p P] [--seed S]] [--exact] [--eco[=MHz]] [--serve | --attach]
 // Batched decode is token-identical to single-stream: every matmul sums in the same fp32 order at every B
 // (--exact is accepted and ignored, for scripts written when it was not).
 // --kv8: int8 KV cache (per-32 f16 scales, ~47% less KV memory; attention numerics differ slightly from f16)
@@ -8,8 +8,9 @@
 // cache does not fit in free VRAM takes --kv8, then --kv4 (a note on stderr) instead of failing.
 // --yarn F (1 < F <= 64): YaRN RoPE scaling (Qwen's recipe, original context 32,768) for contexts up to F x 32,768, past the trained
 // 40,960; static, so short texts lose a little accuracy (use the smallest F that covers --ctx; 43,737 fits with --kv4).
-// --temp T: sample instead of the greedy argmax (min-p P, default 0.05: tokens below P x the top one's probability are
-// left out; --seed S, default from the clock and printed). The noise is a hash of (seed, sequence, position), so
+// --temp T: sample instead of the greedy argmax, from the tokens that pass top-k K (default 40; 0 off), top-p Q (the
+// smallest set of top tokens holding Q of the probability, default 0.95; 1 off) and min-p P (probability >= P x the top
+// one's, default 0.05; 0 off), llama.cpp's defaults; --seed S, default from the clock and printed. The noise is a hash of (seed, sequence, position), so
 // speculation, batching and the KV cache layout do not change which tokens come out; T <= 1e-4 is greedy.
 // With --batch B, sequence s uses prompt s % (number of -p) and all B run in lock-step.
 // --serve: load the weights, export them to other qe processes (CUDA IPC, handle in $XDG_RUNTIME_DIR/qe-resident) and
@@ -79,7 +80,7 @@ static char *chat(const char *p, int raw) {
 
 int main(int argc, char **argv) {
     const char *model = DEFAULT_MODEL, *prompts[64]; int nprompts = 0;
-    double yarn = 0, temp = 0, minp = 0.05; unsigned seed = 0; int seeded = 0; int n = 256, ctx = 0, raw = 0, bench = 0, ids = 0, json = 0, batch = 1, kv8 = 0, exact = 0, eco = 0, serve = 0;
+    double yarn = 0, temp = 0, minp = 0.05, topp = 0.95; int topk = 40; unsigned seed = 0; int seeded = 0; int n = 256, ctx = 0, raw = 0, bench = 0, ids = 0, json = 0, batch = 1, kv8 = 0, exact = 0, eco = 0, serve = 0;
     const char *draft = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-m") && i + 1 < argc) model = argv[++i];
@@ -96,6 +97,8 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--kv4")) kv8 = 2;
         else if (!strcmp(argv[i], "--temp") && i + 1 < argc) temp = atof(argv[++i]);
         else if (!strcmp(argv[i], "--min-p") && i + 1 < argc) minp = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--top-k") && i + 1 < argc) topk = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--top-p") && i + 1 < argc) topp = atof(argv[++i]);
         else if (!strcmp(argv[i], "--seed") && i + 1 < argc) seed = strtoul(argv[++i], NULL, 0), seeded = 1;
         else if (!strcmp(argv[i], "--yarn") && i + 1 < argc && atof(argv[i + 1]) > 1 && atof(argv[i + 1]) <= 64) yarn = atof(argv[++i]);
         else if (!strcmp(argv[i], "--exact")) exact = 1;
@@ -104,12 +107,13 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--attach")) qe_resident = 2;
         else if (!strncmp(argv[i], "--eco=", 6) && atoi(argv[i] + 6) >= 300) eco = atoi(argv[i] + 6);
         else {
-            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8 | --kv4] [--yarn F] [--temp T [--min-p P] [--seed S]] [--exact] [--eco[=MHz]] [--serve | --attach] [--draft model]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8 | --kv4] [--yarn F] [--temp T [--top-k K] [--top-p Q] [--min-p P] [--seed S]] [--exact] [--eco[=MHz]] [--serve | --attach] [--draft model]\n", argv[0]);
             return 2;
         }
     }
     if (!nprompts) prompts[nprompts++] = "Hello! Who are you?";
     if (minp < 0 || minp > 1) { fprintf(stderr, "--min-p must be in 0..1\n"); return 2; }
+    if (topk < 0 || !(topp > 0 && topp <= 1)) { fprintf(stderr, "--top-k must be >= 0 and --top-p in (0, 1]\n"); return 2; }
     if (batch < 1 || batch > 64) { fprintf(stderr, "--batch must be 1..64\n"); return 2; }
     if (draft && (batch > 1 || nprompts > 1)) fprintf(stderr, "[qe] --draft: single stream only; ignored\n");
     if (serve) {
@@ -129,6 +133,7 @@ int main(int argc, char **argv) {
     if (temp > 1e-4) {   // sampling (a smaller T is greedy: 1 / T would overflow the scores): before engine_ctx, which decides on tree speculation
         if (!seeded) seed = (unsigned)time(NULL) ^ (unsigned)getpid() * 2654435761u, fprintf(stderr, "[qe] --seed %u\n", seed);
         e.invt = (float)(1 / temp); e.lminp = minp > 0 ? logf((float)minp) : -INFINITY; e.seed = seed;
+        e.topk = (unsigned)topk; e.topp = (float)topp;
     }
     const int cap = yarn * QE_YARN_ORIG > QE_CTX_MAX ? (int)(yarn * QE_YARN_ORIG) : QE_CTX_MAX;
     size_t fr, tot;

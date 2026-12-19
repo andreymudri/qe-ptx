@@ -563,34 +563,36 @@ int main(int argc, char **argv) {
     int pr[8] = {0, 0, 0, 0, 0, 0, 0, 4242};
     cu_h2d(prompt, pr, sizeof pr);
     int st2[4] = {0, 5, 0, 8}; cu_h2d(state, st2, 16);  // pos 5 -> 6 < 8: forced prompt[6]=0
-    k_argmax_step(&cu, 1, CTX, lgd, V, state, prompt, hist, 0, 0, 0); CK(cuStreamSynchronize(cu.st));
+    k_argmax_step(&cu, 1, CTX, lgd, V, state, prompt, hist, 0, 0, 0, 0, 1); CK(cuStreamSynchronize(cu.st));
     int sg[4], hg6; cu_d2h(sg, state, 16); cu_d2h(&hg6, hist + 4 * 6, 4);
     int ok = hg6 == 123 && sg[1] == 6 && sg[0] == 0;
-    k_argmax_step(&cu, 1, CTX, lgd, V, state, prompt, hist, 0, 0, 0); CK(cuStreamSynchronize(cu.st));
+    k_argmax_step(&cu, 1, CTX, lgd, V, state, prompt, hist, 0, 0, 0, 0, 1); CK(cuStreamSynchronize(cu.st));
     cu_d2h(sg, state, 16); ok = ok && sg[1] == 7 && sg[0] == 4242;          // pos 7 < 8: forced prompt[7]
-    k_argmax_step(&cu, 1, CTX, lgd, V, state, prompt, hist, 0, 0, 0); CK(cuStreamSynchronize(cu.st));
+    k_argmax_step(&cu, 1, CTX, lgd, V, state, prompt, hist, 0, 0, 0, 0, 1); CK(cuStreamSynchronize(cu.st));
     cu_d2h(sg, state, 16); ok = ok && sg[1] == 8 && sg[0] == 123;           // free-running
     float big = 6.0f; cu_h2d(lgd + 4 * (size_t)(V - 1), &big, 4);           // unique max at the last element
-    k_argmax_step(&cu, 1, CTX, lgd, V, state, prompt, hist, 0, 0, 0); CK(cuStreamSynchronize(cu.st));
+    k_argmax_step(&cu, 1, CTX, lgd, V, state, prompt, hist, 0, 0, 0, 0, 1); CK(cuStreamSynchronize(cu.st));
     cu_d2h(sg, state, 16); ok = ok && sg[1] == 9 && sg[0] == V - 1;
     printf("%-34s %s\n", "argmax_step (ties, forcing)", ok ? "ok" : "FAIL"); if (!ok) fails++;
 
     // 7. sample_step: 4,096 draws (512 rows x 8 launches, every (slot 0, position) its own noise) over 4 live tokens
-    // of a 3,000-entry row (the rest -1e30) against softmax(l / T); min-p drops the tokens below P x the top one's;
+    // of a 5,000-entry row (the rest -1e30) against softmax(l / T); min-p drops the tokens below P x the top one's;
     // the same (seed, slot, position) gives the same token, another seed or slot other ones; prompt positions forced
     {
-        const int R = 512, N = 3000, SC = 8192;   // N > 2,048: each thread's strided loops run 3 times
+        const int R = 512, N = 5000, SC = 8192;   // N > 4,096: each thread's strided loops run 5 times, and with min-p
+        // off every token survives it, more than the kernel's shared list holds (the passes read the row again)
         float *l7 = malloc(4 * (size_t)R * N);
         for (int r = 0; r < R; r++) for (int i = 0; i < N; i++) l7[(size_t)r * N + i] = -1e30f;
-        const int tk[4] = {17, 1400, 2401, 2999}; const float lv[4] = {2, 1, 0, -1};
+        const int tk[4] = {17, 1400, 2401, 4999}; const float lv[4] = {2, 1, 0, -1};
         for (int r = 0; r < R; r++) for (int j = 0; j < 4; j++) l7[(size_t)r * N + tk[j]] = lv[j];
         CUdeviceptr ld7 = cu_alloc(4 * (size_t)R * N), st7 = cu_alloc(16 * R), h7 = cu_alloc(4 * (size_t)R * SC), p7 = cu_alloc(4 * (size_t)R * SC);
         cu_h2d(ld7, l7, 4 * (size_t)R * N);
         int *s7 = malloc(16 * R), *o7 = malloc(4 * 4096), *o7b = malloc(4 * 4096);
         // draws: T, ln P, seed, slot -> o (the 4,096 sampled tokens)
-        #define DRAW(T, LP, SEED, SLOT, o) do { for (int la = 0; la < 8; la++) { \
+        #define DRAW(T, LP, SEED, SLOT, o) DRAWK(T, LP, SEED, SLOT, o, 0u, 1.0f)
+        #define DRAWK(T, LP, SEED, SLOT, o, TK, TP) do { for (int la = 0; la < 8; la++) { \
             for (int r = 0; r < R; r++) s7[4 * r] = 0, s7[4 * r + 1] = la * R + r, s7[4 * r + 2] = (SLOT), s7[4 * r + 3] = 0; \
-            cu_h2d(st7, s7, 16 * R); k_argmax_step(&cu, R, SC, ld7, N, st7, p7, h7, 1.0f / (T), (LP), (SEED)); \
+            cu_h2d(st7, s7, 16 * R); k_argmax_step(&cu, R, SC, ld7, N, st7, p7, h7, 1.0f / (T), (LP), (SEED), (TK), (TP)); \
             CK(cuStreamSynchronize(cu.st)); cu_d2h(s7, st7, 16 * R); \
             for (int r = 0; r < R; r++) (o)[la * R + r] = s7[4 * r]; } } while (0)
         double pa[4], pb[4], z = 0, worst = 0; int okd = 1;
@@ -616,14 +618,75 @@ int main(int argc, char **argv) {
         DRAW(1.0f, -INFINITY, 1234u, 3, o7b); int dslot = 0; for (int i = 0; i < 4096; i++) dslot += o7[i] != o7b[i];
         // prompt forcing: row 0 at position 5 of a 8-token prompt takes prompt[6] and still writes the sample to hist[6]
         int pr7[8] = {0, 0, 0, 0, 0, 0, 4242, 0}, sf[4] = {0, 5, 0, 8}, hf; cu_h2d(p7, pr7, sizeof pr7); cu_h2d(st7, sf, 16);
-        k_argmax_step(&cu, 1, SC, ld7, N, st7, p7, h7, 1.0f, -INFINITY, 1234u); CK(cuStreamSynchronize(cu.st));
+        k_argmax_step(&cu, 1, SC, ld7, N, st7, p7, h7, 1.0f, -INFINITY, 1234u, 0, 1.0f); CK(cuStreamSynchronize(cu.st));
         cu_d2h(sf, st7, 16); cu_d2h(&hf, h7 + 4 * 6, 4);
         int okf = sf[0] == 4242 && sf[1] == 6 && (hf == tk[0] || hf == tk[1] || hf == tk[2] || hf == tk[3]);
         // two independent draws from these probabilities differ with probability 1 - sum p^2 = 0.52 (~2,130 of 4,096)
         ok = okd && same && dseed > 1500 && dslot > 1500 && okf;
         printf("    worst |z| %.2f, repeat identical %d, differ: other seed %d, other slot %d of 4096, forcing %d\n", worst, same, dseed, dslot, okf);
         printf("%-34s %s\n", "sample_step (distribution, min-p)", ok ? "ok" : "FAIL"); if (!ok) fails++;
+        // top-k / top-p: 10 live tokens per row (the rest -1e30), in descending order. Expected kept set from a host
+        // oracle: the shortest prefix holding K tokens or Q of softmax(l / T)'s mass (over every token), extended over
+        // ties at the cut, then only the tokens passing min-p; the counts must match softmax(l / T) over that set.
+        // Set A: l_j = 0.5 - 0.3 j (keys of both signs, distinct in their top byte). Set B: floats 1 ulp apart below
+        // 1.0 with tokens 2 and 3 equal (keys differ only in the last byte: the cut falls in the 4th radix level, at a
+        // tie). Min-p off: all 5,000 tokens survive it (the row read again); 1e-6: the 10 live ones (the shared list).
+        int tk8[10], okk = 1; float lv8[10];
+        for (int j = 0; j < 10; j++) tk8[j] = 37 + 290 * j;
+        double cA1[11], cA05[11];   // set A's cumulative masses at T 1 and 0.5 (count n -> mass of the top n)
+        for (int t = 0; t < 2; t++) {
+            double z = 0, w[10], *c = t ? cA05 : cA1;
+            for (int j = 0; j < 10; j++) z += w[j] = exp((-0.3 * j) / (t ? 0.5 : 1.0));
+            c[0] = 0; for (int j = 0; j < 10; j++) c[j + 1] = c[j] + w[j] / z;
+        }
+        const float QA45 = (float)((cA1[4] + cA1[5]) / 2), QA67 = (float)((cA1[6] + cA1[7]) / 2), QB3 = (float)((cA05[3] + cA05[4]) / 2);
+        const float OFF = -INFINITY, LIST = logf(1e-6f);
+        struct { int set; unsigned k; float q, t, lp; } cs[] = {
+            {0, 3, 1, 1, OFF}, {0, 0, QA45, 1, OFF}, {0, 7, QA45, 1, OFF}, {0, 2, QA45, 1, OFF},
+            {0, 3, 1, 1, LIST}, {0, 0, QA45, 1, LIST}, {0, 7, QA45, 1, LIST}, {0, 2, QA45, 1, LIST},
+            {0, 40, 1, 1, LIST},          // neither cut reached: all kept
+            {0, 0, QB3, 0.5f, LIST},      // top-p on the T-scaled masses (4 at T 0.5; at T 1 that Q would keep 6)
+            {0, 0, QA67, 1, logf(0.3f)},  // top-p's 7 (Z over every token) cut to min-p's 5
+            {1, 3, 1, 1, LIST}, {1, 2, 1, 1, LIST}, {1, 3, 1, 1, OFF}};
+        int curset = -1;
+        for (unsigned c8 = 0; c8 < sizeof cs / sizeof *cs; c8++) {
+            if (cs[c8].set != curset) {
+                curset = cs[c8].set;
+                for (int j = 0; j < 10; j++) {
+                    if (curset == 0) lv8[j] = 0.5f - 0.3f * j;
+                    else { uint32_t b = 0x3F7FFFF0u - (uint32_t)j + (j >= 3); memcpy(&lv8[j], &b, 4); }   // 2 and 3 equal
+                }
+                for (int r = 0; r < R; r++) { for (int i = 0; i < N; i++) l7[(size_t)r * N + i] = -1e30f;
+                                              for (int j = 0; j < 10; j++) l7[(size_t)r * N + tk8[j]] = lv8[j]; }
+                cu_h2d(ld7, l7, 4 * (size_t)R * N);
+            }
+            double w[10], z = 0, cum = 0; int n = 10;
+            for (int j = 0; j < 10; j++) z += w[j] = exp(((double)lv8[j] - lv8[0]) / cs[c8].t);
+            for (int j = 0; j < 10; j++) {
+                cum += w[j] / z;
+                if ((cs[c8].k && (unsigned)j + 1 >= cs[c8].k) || (cs[c8].q < 1 && cum >= cs[c8].q)) { n = j + 1; break; }
+            }
+            while (n < 10 && lv8[n] == lv8[n - 1]) n++;   // ties at the cut stay
+            int keep[10], nk = 0; double zk = 0, wz = 0;
+            volatile float invt = 1.0f / cs[c8].t, th = lv8[0] * invt; th = th + cs[c8].lp;   // the kernel's min-p test
+            for (int j = 0; j < 10; j++) { volatile float sj = lv8[j] * invt; keep[j] = j < n && sj >= th; nk += keep[j]; if (keep[j]) zk += w[j]; }
+            DRAWK(cs[c8].t, cs[c8].lp, 555u, 0, o7, cs[c8].k, cs[c8].q);
+            int cnt8[10] = {0}, other = 0;
+            for (int i = 0; i < 4096; i++) { int f = 0; for (int j = 0; j < 10; j++) if (o7[i] == tk8[j]) cnt8[j]++, f = 1; other += !f; }
+            for (int j = 0; j < 10; j++) {
+                double pj = keep[j] ? w[j] / zk : 0, sd = sqrt(4096 * pj * (1 - pj)) + 1e-9, zz = fabs(cnt8[j] - 4096 * pj) / sd;
+                if (pj == 0 ? cnt8[j] != 0 : zz > 4.5) okk = 0;
+                if (pj > 0 && zz > wz) wz = zz;
+            }
+            if (other) okk = 0;
+            printf("    set %c %s T %.1f top-k %2u top-p %.4f min-p %-5s: %d %d %d %d %d %d (+%d) of 4096, keep %d, worst |z| %.2f\n",
+                   'A' + cs[c8].set, cs[c8].lp == OFF ? "row " : "list", cs[c8].t, cs[c8].k, cs[c8].q,
+                   cs[c8].lp == OFF ? "off" : cs[c8].lp == LIST ? "1e-6" : "0.3", cnt8[0], cnt8[1], cnt8[2], cnt8[3], cnt8[4],
+                   cnt8[5], cnt8[6] + cnt8[7] + cnt8[8] + cnt8[9], nk, wz);
+        }
+        printf("%-34s %s\n", "sample_step (top-k, top-p)", okk ? "ok" : "FAIL"); if (!okk) fails++;
         #undef DRAW
+        #undef DRAWK
         free(l7); free(s7); free(o7); free(o7b);
     }
 

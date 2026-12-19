@@ -109,6 +109,7 @@ void k_qk_norm_rope(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr k, CUdevi
                     CUdeviceptr rope, CUdeviceptr state, CUdeviceptr kc, CUdeviceptr vc, float eps, int nh, int nkv);
 void k_attn(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr kc, CUdeviceptr vc, CUdeviceptr state, CUdeviceptr out,
             int nh, int nkv, float scale, const Q8Buf *oq);   // oq != NULL: also write out as q8 (== k_q8_act op 0)
-// invt > 0: sample_step (temperature 1 / invt, min-p cut lminp = ln P or -inf, seed) instead of the greedy argmax
+// invt > 0: sample_step (temperature 1 / invt, min-p cut lminp = ln P or -inf, seed, top-k (0: off), top-p (>= 1:
+// off)) instead of the greedy argmax
 void k_argmax_step(Cu *cu, int B, int ctx, CUdeviceptr logits, int n, CUdeviceptr state, CUdeviceptr prompt, CUdeviceptr hist,
-                   float invt, float lminp, unsigned seed);
+                   float invt, float lminp, unsigned seed, unsigned topk, float topp);

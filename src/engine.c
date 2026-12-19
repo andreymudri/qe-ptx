@@ -533,7 +533,7 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int head) {
     prof(e, "rmsnorm");
     mm(e, B, e->t_out, e->out, c->vocab, D, e->logits, 0);
     prof(e, "mm_output");
-    k_argmax_step(cu, B, e->ctx, e->logits, c->vocab, state, e->prompt, e->hist, e->invt, e->lminp, e->seed);
+    k_argmax_step(cu, B, e->ctx, e->logits, c->vocab, state, e->prompt, e->hist, e->invt, e->lminp, e->seed, e->topk, e->topp);
     prof(e, "argmax");
 }
 static void enqueue_step(Engine *e, int B) { enqueue_body(e, B, e->state, 1); }
@@ -1040,7 +1040,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
         prefill(e, 1, &prompt, &np1, NULL, NULL);           // KV of positions 0..np-1; pf_last = the step's x
         k_rmsnorm_q8(cu, 1, e->pf_last, e->out_norm, c->dim, c->eps, e->hq);
         mm(e, 1, e->t_out, e->out, c->vocab, c->dim, e->logits, 0);
-        k_argmax_step(cu, 1, e->ctx, e->logits, c->vocab, e->state, e->prompt, e->hist, e->invt, e->lminp, e->seed);
+        k_argmax_step(cu, 1, e->ctx, e->logits, c->vocab, e->state, e->prompt, e->hist, e->invt, e->lminp, e->seed, e->topk, e->topp);
     } else {
         prefill(e, 1, &prompt, &np, NULL, NULL);            // KV of positions 0..np-2
         embd_at(e, prompt[np - 1], 0, np - 1);   // again: the prefill staged position np - 1 - ering into its ring row

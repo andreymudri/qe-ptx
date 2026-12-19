@@ -523,26 +523,44 @@ so it stays opt-in, with the smallest factor that covers the context (`tools/kl_
 
 ## Sampling (`--temp`, 2026-12-18)
 
-`--temp T [--min-p P] [--seed S]` samples instead of taking the argmax. `sample_step` (src/kernels.ptx, beside
-`argmax_step`; greedy runs still launch `argmax_step`) uses the Gumbel-max trick: the token is the argmax of
-logit / T + g with g = −ln(−ln u), u uniform from a hash of (seed, KV slot, position, token id), over the tokens whose
-probability is at least P × the top one's (min-p, default 0.05 as in llama.cpp; a first pass takes the row's max). The
-noise is a function of the sequence and position only, not of the row that computes it, so a speculative step
-samples at every row exactly what a one-token step would, and keeping drafts only where they equal the sample is the
-usual speculative-sampling rule for a deterministic draft: the output is the target distribution's, and it is the same
+`--temp T [--top-k K] [--top-p Q] [--min-p P] [--seed S]` samples instead of taking the argmax, with llama.cpp's
+defaults (top-k 40, top-p 0.95, min-p 0.05). `sample_step` (tools/gen_sample.py, beside `argmax_step`; greedy runs
+still launch `argmax_step`) uses the Gumbel-max trick: the token is the argmax of logit / T + g with g = −ln(−ln u),
+u uniform from a hash of (seed, KV slot, position, token id), over the tokens that pass all three cuts. The noise is a
+function of the sequence and position only, not of the row that computes it, so a speculative step samples at every
+row exactly what a one-token step would, and keeping drafts only where they equal the sample is the usual
+speculative-sampling rule for a deterministic draft: the output is the target distribution's, and it is the same
 with and without speculation, in a batch or alone, with the draft model or without (tree leaves are off while
-sampling). Tests: `test_kernels` draws 4,096 samples over 4 live tokens and checks the counts against softmax(l / T)
-(|z| ≤ 1 there, 4.5 allowed) with and without the min-p cut, repeatability per (seed, slot, position) and independence
-across seeds and slots; `tests/test_spec.py` checks speculative == plain ids and streamed text at T 0.8, batch
-sequence 0 == the single stream == the stepwise batch, and a repeated prompt sampled apart in another slot (keying the
-noise by row instead of slot fails 3 of those 4 checks). Cost, 256 tokens (stock clocks):
+sampling).
 
-| Prompt | greedy, speculative | greedy, plain | T 0.8, speculative | T 0.8, plain |
-|---|---|---|---|---|
-| story | 93.1 | 80.0 | 89.0 | 79.8 |
-| Python + C function | 118.2 | 79.9 | 114.9 | 79.8 |
+The cuts must be exact and order-independent too, or a speculative and a plain run could cut differently. Top-k and
+top-p each keep a prefix of the logits in descending order; the kernel finds the shorter one with a 4-level radix
+select on order-preserving keys (8-bit digits), with per-digit counts and masses exp((l − max) / T) in 32.32 fixed
+point summed with integer atomics, so any order of the adds gives the same cut. Since every cut keeps a prefix, only
+the min-p survivors are counted (one pass over the row collects them, up to 4,096, into shared memory, with the
+total mass for top-p); the select and the Gumbel pass then run on that list. A first version that counted all 151,936
+tokens per level in shared-memory atomics cost 2.9% per token (contention in a few top digits), one that counted
+only survivors but re-read the row per level 1.5%; the list version 0.6%.
 
-The kernel costs ~0.2% per token; speculation gains less when sampling, since fewer drafts match a sample than the argmax.
+Tests: `test_kernels` draws 4,096 samples per case and checks the counts against the kept tokens' softmax(l / T)
+(|z| ≤ 2 measured, 4.5 allowed): T 1 and T 0.5 with min-p 0.1; 14 top-k/top-p cases against a host oracle (the
+shortest prefix by count or mass, extended over ties, intersected with min-p): top-k 3, top-p between the 4- and
+5-token masses, both with top-k 7 (top-p's 5 wins) and top-k 2, each through the shared list (min-p 1e-6) and
+through the row re-read (min-p off: 5,000 survivors, more than the list); no cut reached (top-k 40 of 10); top-p on
+T 0.5's masses; top-p cut further by min-p 0.3 (Z over every token); logits 1 ulp apart with a tie at the cut
+(the 4th radix level decides; both tied tokens stay); repeatability per (seed, slot, position) and independence
+across seeds and slots. Dropping the key's sign handling fails every top-k/top-p case, stopping the select after 2
+levels fails the 1-ulp cases, and reading the list slot instead of its token index fails both sampling checks. −0.0
+keys as +0.0 (same weight, so a tie). `tests/test_spec.py` checks speculative == plain ids and
+streamed text at T 0.8, batch sequence 0 == the single stream == the stepwise batch, and a repeated prompt sampled
+apart in another slot (keying the noise by row instead of slot fails 3 of those 4 checks). tok/s, 256 tokens:
+
+| Prompt | greedy, speculative | greedy, plain | T 0.8 defaults, speculative | T 0.8 defaults, plain | T 0.8 min-p only, plain |
+|---|---|---|---|---|---|
+| story | 93.3 | 80.1 | 88.6 | 79.6 | 80.0 |
+| Python + C function | 118.6 | 80.0 | 114.7 | 79.5 | 79.8 |
+
+Speculation gains less when sampling, since fewer drafts match a sample than the argmax.
 
 ## Energy: clocks and power limits (`bench/power_sweep.sh`, `results/power.json`)
 
@@ -976,7 +994,8 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
 - The tok/J rows of the main table are at stock clocks (200 W cap); see the energy section for locked clocks.
 - Batched GEMMs reach 8–20% of int8 peak. There is no profiler on this machine (ncu/nsys are absent), so the
   remaining limit was found by ablation only.
-- Sampling: greedy by default; `--temp T` samples (min-p, top-k/top-p not implemented; section "Sampling").
+- Sampling: greedy by default; `--temp T` samples with top-k, top-p and min-p (section "Sampling"); no repetition
+  penalties.
 - The greedy reference is llama.cpp's `llama-server` (the binary Ollama ships), not Ollama's API: Ollama
   doesn't return token ids. Ollama's response text matches that reference up to tokens 47 / 37 / 56,
   the same divergence points as qe.

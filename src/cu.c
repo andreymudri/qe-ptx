@@ -229,9 +229,9 @@ void k_attn_rope(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr k, CUdevicep
       &q, &k, &v, &qn, &kn, &rope, &state, &kc, &vc, &eps, &h, &a, &c);
 }
 void k_argmax_step(Cu *cu, int B, int ctx, CUdeviceptr logits, int n, CUdeviceptr state, CUdeviceptr prompt, CUdeviceptr hist,
-                   float invt, float lminp, unsigned seed) {
+                   float invt, float lminp, unsigned seed, unsigned topk, float topp) {
     unsigned nn = n, c = ctx;
-    if (invt > 0) L(sample_step, B, 1, 1024, &logits, &nn, &state, &prompt, &hist, &c, &invt, &lminp, &seed);
+    if (invt > 0) L(sample_step, B, 1, 1024, &logits, &nn, &state, &prompt, &hist, &c, &invt, &lminp, &seed, &topk, &topp);
     else L(argmax_step, B, 1, 1024, &logits, &nn, &state, &prompt, &hist, &c);
 }
 
