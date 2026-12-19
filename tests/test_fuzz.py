@@ -6,7 +6,10 @@ endpoint and feature (chat, generate, /v1, tools, think, stop, format json / sch
 conversations) plus mutations: JSON values swapped or deleted, bytes inserted, dropped or repeated, deep nesting.
 4 seeds x 5,000 mutations at ctx 300, 1,200 and 8,192: no sanitizer report, no mask that allows nothing, and every
 request handled; the runs must reach generation on all three endpoints, context truncation and the prompt stash
-(saves and restores), so a harness that stops reaching them fails too."""
+(saves and restores), so a harness that stops reaching them fails too. The HTTP framing (read_req) gets 2 x 4,000
+requests (Content-Length or chunked bodies up to 200 KB, header case and spacing, Expect: 100-continue) written in
+random fragments: valid ones decode to exactly their body, mutated ones (bytes flipped, dropped, stream cut) only
+must not trip a sanitizer."""
 import os, re, subprocess, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 B = os.path.join(ROOT, "build", "fuzz_server")
@@ -27,6 +30,14 @@ for seed, ctx in [(11, 300), (12, 1200), (13, 8192), (14, 1200)]:
     ok = p.returncode == 0 and not err and done and int(done.group(1)) == n
     fails += not ok
     print(f"seed {seed}, ctx {ctx}: {done.group(1) if done else '?'} of {n} requests, {'ok' if ok else 'FAIL'}")
+    for l in err[:5]: print("   ", l)
+for seed in (21, 22):   # the HTTP framing (read_req): valid requests in random fragments decode to their bodies
+    p = subprocess.run([B, "--http", "4000", str(seed)], capture_output=True, env=env, text=True, errors="replace")
+    err = [l for l in p.stderr.splitlines() if re.search(r"ERROR: |runtime error|HTTP FUZZ:|SUMMARY", l)]
+    m = re.search(r"http fuzz: (\d+) requests, (\d+) parsed, (\d+) refused, (\d+) valid ones wrong", p.stderr)
+    ok = p.returncode == 0 and not err and m and m.group(4) == "0" and int(m.group(2)) > 1000 and int(m.group(3)) > 100
+    fails += not ok
+    print(f"http framing, seed {seed}: {m.group(0) if m else '?'}: {'ok' if ok else 'FAIL'}")
     for l in err[:5]: print("   ", l)
 cov = all(seen[k] > 0 for k in seen)
 fails += not cov

@@ -6,6 +6,7 @@
 // (temperature 0.8, top_k 40, top_p 0.9, min_p 0, repeat_penalty 1.1 over repeat_last_n 64, seed random, num_predict
 // -1 = until EOS or the context is full); temperature 0 is greedy. "think": true (Ollama's endpoints) returns the
 // reasoning as "thinking"; "format": "json" or a JSON schema (a subset: see js_comp) masks every step to valid JSON.
+// Request bodies: Content-Length or Transfer-Encoding: chunked, with Expect: 100-continue answered (read_req).
 // Not supported: images, "context" and num_ctx (the context is --ctx, default 8,192).
 #include "engine.h"
 #include <arpa/inet.h>
@@ -1032,6 +1033,60 @@ static void handle(int fd, const char *method, const char *path, const char *bod
 }
 
 // e: loaded, engine_ctx done (and the draft attached, if any)
+// one HTTP/1.1 request from fd into r: headers (<= 1 MiB), then a body of Content-Length bytes (<= 64 MiB) or chunked
+// (decoded in place); "Expect: 100-continue" gets its interim reply. NULL, or why the request is refused
+static const char *read_req(int fd, Buf *r, char *method, char *path, char **body) {
+    char tmp[65536], *he = NULL; ssize_t k;
+    while (!he) {
+        if (r->n > (1 << 20)) return "request headers too large";
+        if ((k = recv(fd, tmp, sizeof tmp, 0)) <= 0) return "bad request";
+        bput(r, tmp, k); he = memmem(r->p, r->n, "\r\n\r\n", 4);
+    }
+    size_t hl = he + 4 - r->p; long clen = -1; int chunked = 0, cont = 0;
+    for (char *h = memmem(r->p, hl, "\r\n", 2); h && h + 2 < he; h = memmem(h + 2, he + 2 - (h + 2), "\r\n", 2)) {
+        const char *v = h + 2;
+        if (!strncasecmp(v, "Content-Length:", 15)) {
+            char *e; long n = strtol(v + 15, &e, 10);
+            while (*e == ' ' || *e == '\t') e++;
+            if (e == v + 15 || n < 0 || (*e != '\r') || (clen >= 0 && n != clen)) return "bad Content-Length";
+            clen = n;
+        } else if (!strncasecmp(v, "Transfer-Encoding:", 18)) {
+            const char *e = v + 18; while (*e == ' ') e++;
+            if (strncasecmp(e, "chunked\r", 8)) return "Transfer-Encoding: only chunked is supported";
+            chunked = 1;
+        } else if (!strncasecmp(v, "Expect:", 7)) {
+            const char *e = v + 7; while (*e == ' ') e++;
+            cont = !strncasecmp(e, "100-continue\r", 13);
+        }
+    }
+    if (chunked && clen >= 0) return "both Content-Length and chunked";
+    if (clen > (64L << 20)) return "request body too large";
+    if (sscanf(r->p, "%15s %511s", method, path) != 2) return "bad request line";
+    char *q = strchr(path, '?'); if (q) *q = 0;
+    if (cont && (clen > 0 || chunked)) wall(fd, "HTTP/1.1 100 Continue\r\n\r\n", 25);
+    if (!chunked) {
+        if (clen < 0) clen = 0;
+        while (r->n < hl + clen) { if ((k = recv(fd, tmp, sizeof tmp, 0)) <= 0) return "bad request"; bput(r, tmp, k); }
+        r->p[hl + clen] = 0; *body = r->p + hl; return NULL;
+    }
+    size_t rd = hl, wr = hl;   // chunked: size line, data, CRLF; decoded over the raw bytes (wr <= rd)
+    for (;;) {
+        char *nl;
+        while (!(nl = memmem(r->p + rd, r->n - rd, "\r\n", 2))) {
+            if (r->n - rd > 1024) return "bad chunk size";
+            if ((k = recv(fd, tmp, sizeof tmp, 0)) <= 0) return "bad request";
+            bput(r, tmp, k);
+        }
+        char *e; unsigned long n = strtoul(r->p + rd, &e, 16);
+        if (e == r->p + rd || (*e != '\r' && *e != ';')) return "bad chunk size";
+        if (n > (64UL << 20) || wr - hl + n > (64UL << 20)) return "request body too large";
+        size_t ds = nl + 2 - r->p;   // data start
+        if (!n) { r->p[wr] = 0; *body = r->p + hl; return NULL; }   // the last chunk (trailers are not read)
+        while (r->n < ds + n + 2) { if ((k = recv(fd, tmp, sizeof tmp, 0)) <= 0) return "bad request"; bput(r, tmp, k); }
+        if (memcmp(r->p + ds + n, "\r\n", 2)) return "bad chunk";
+        memmove(r->p + wr, r->p + ds, n); wr += n; rd = ds + n + 2;
+    }
+}
 int serve_http(Engine *e, const char *addr) {
     char host[256] = "127.0.0.1"; int port = 11435;
     const char *c = strrchr(addr, ':');
@@ -1057,27 +1112,8 @@ int serve_http(Engine *e, const char *addr) {
             perror("accept"); return 1;
         }
         struct timeval tv = {30, 0}; setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-        Buf r = {0}; char tmp[65536]; char *he = NULL; long clen = 0; int bad = 0;
-        while (!he) {   // headers
-            ssize_t k = recv(fd, tmp, sizeof tmp, 0);
-            if (k <= 0 || r.n > (1 << 20)) { bad = 1; break; }
-            bput(&r, tmp, k); he = strstr(r.p, "\r\n\r\n");
-        }
-        if (!bad) {
-            for (char *h = strstr(r.p, "\r\n"); h && h < he; h = strstr(h + 2, "\r\n"))
-                if (!strncasecmp(h + 2, "Content-Length:", 15)) clen = atol(h + 17);
-            size_t hl = he + 4 - r.p;
-            if (clen < 0 || clen > (64L << 20)) bad = 1;
-            while (!bad && r.n < hl + clen) { ssize_t k = recv(fd, tmp, sizeof tmp, 0); if (k <= 0) { bad = 1; break; } bput(&r, tmp, k); }
-            if (!bad) {
-                char method[16] = "", path[512] = "";
-                sscanf(r.p, "%15s %511s", method, path);
-                char *q = strchr(path, '?'); if (q) *q = 0;
-                char *body = r.p + hl; body[clen] = 0;
-                handle(fd, method, path, body);
-            }
-        }
-        if (bad) reply_error(fd, 400, "bad request");
+        Buf r = {0}; char method[16], path[512], *body; const char *err = read_req(fd, &r, method, path, &body);
+        if (err) reply_error(fd, 400, err); else handle(fd, method, path, body);
         free(r.p); close(fd);
     }
 }

@@ -668,7 +668,12 @@ emits canned replies, or random tokens the JSON mask allows, through the server'
 deleted, bytes inserted, dropped or repeated, deep nesting). 4 seeds × 5,160 requests at ctx 300, 1,200 and 8,192
 (2 s): no report, and the runs reach generation on all three endpoints, truncation, and stash saves and restores.
 About 51,000 requests over 10 seeds found nothing; a planted one-int overflow in the stash's token copy is reported
-at its line.
+at its line. The HTTP framing is its own function, `read_req` (Content-Length, duplicated only if equal;
+`Transfer-Encoding: chunked`, the form streaming clients send; `Expect: 100-continue`, which curl sends for large bodies
+and then waits up to a second for), fuzzed by `fuzz_server --http`: requests with random header case and spacing,
+bodies up to 200 KB, half of them mutated, written into a socket in random fragments. 2 × 4,000 requests in
+`make test`: each valid one decodes to exactly its body, and no sanitizer report; a planted off-by-one in the chunk
+copy gives 55 wrong bodies in 3,000.
 JSON mode (2026-12-19): Ollama's `"format": "json"` and OpenAI's `"response_format": {"type": "json_object"}` (not
 with `think` or tools; JSON schemas below). Before every step the host builds a bit mask over the vocabulary: the tokens
 whose bytes keep the reply a valid prefix of one JSON object under llama.cpp's json grammar (root an object; ws ::=

@@ -431,6 +431,23 @@ try:
     check("bad JSON 400, images 400, unknown path 404, tools on /api/generate 400, response_format json_schema 400, think on /v1 400", (st1, st2, st3, st4, st5, st6) == (400, 400, 404, 400, 400, 400))
     c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=10); c.request("GET", "/v1/models"); r = c.getresponse(); ms = json.loads(r.read())
     check("GET /v1/models", r.status == 200 and ms["object"] == "list" and len(ms["data"]) == 1)
+    # request bodies: chunked (as streaming HTTP clients send them) and with Expect: 100-continue (curl, large bodies):
+    # the same reply as a Content-Length request; the 100 Continue comes before the body is sent
+    pl = json.dumps({"messages": msgs, "stream": False, "options": dict(GREEDY, num_predict=10)}).encode()
+    c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=60)
+    c.request("POST", "/api/chat", body=iter([pl[:7], pl[7:100], pl[100:]]), encode_chunked=True); rc = c.getresponse(); cb = rc.read()
+    st0, b0 = s.post("/api/chat", json.loads(pl))
+    so = socket.create_connection(("127.0.0.1", s.port), timeout=60)
+    so.sendall(b"POST /api/chat HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: %d\r\n\r\n" % len(pl))
+    interim = so.recv(64); so.sendall(pl); eb = b""
+    while True:
+        x = so.recv(65536)
+        if not x: break
+        eb += x
+    so.close()
+    same = lambda raw: json.loads(raw)["message"]["content"] == json.loads(b0)["message"]["content"]
+    check("chunked request body and Expect: 100-continue: the same reply as with Content-Length",
+          rc.status == 200 and st0 == 200 and same(cb) and interim.startswith(b"HTTP/1.1 100 Continue") and same(eb.split(b"\r\n\r\n", 1)[1]))
     # what Ollama clients probe: GET / (the exact text), HEAD / (the CLI's heartbeat), /api/show (context length and
     # capabilities), /api/tags with modified_at
     def get(method, path, body=None):
