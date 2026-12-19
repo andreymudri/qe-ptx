@@ -735,9 +735,10 @@ In the reply, `<tool_call>` and `</tool_call>` are single tokens, user-defined, 
 keeps them when a request has tools. Text before the first call streams as content; the calls are parsed at the end
 and returned as Ollama's `tool_calls` (arguments as an object) or OpenAI's (an id, arguments as a JSON string,
 finish_reason `tool_calls`). A call that does not parse stays in the content as text.
-Not supported yet: images, `format` / `response_format` and `"think": true` are refused with 400 when a request asks
-for them. Empty values (`"tools": []`, `"format": ""`, null), which Ollama's clients send on every call, are accepted. Ignored: stop
-strings, `context`, `num_ctx`, `keep_alive`. A reply cut inside a UTF-8 character ends in U+FFFD. One request runs at
+Not supported: images are refused with 400, as are `format` / `response_format` together with `think` or tools,
+and `"think": true` on /v1 (added later: stop strings, JSON mode and schemas, `think` on Ollama's endpoints; see
+below). Empty values (`"tools": []`, `"format": ""`, null), which Ollama's clients send on every call, are accepted.
+Ignored: `context`, `num_ctx` (the context is `--ctx`), `keep_alive`. A reply cut inside a UTF-8 character ends in U+FFFD. One request runs at
 a time: the server is meant for 127.0.0.1, since a client that stops reading holds it. An empty `messages` list
 generates instead of Ollama's "load" no-op.
 
