@@ -635,7 +635,12 @@ Tokens that a speculative step accepted after the stop are dropped. Stop strings
 Large contexts (2026-12-19): `qe --listen PORT --kv4 --ctx 40960` serves the model's whole trained context. A
 27,822-token needle prompt (6,000 numbered words around one code) prefilled in 28.8 s (967 tok/s) and answered
 "PINEAPPLE-42" at 94.5 tok/s; the follow-up reused 27,818 tokens and answered in 0.2 s. A prompt longer than `--ctx` gets
-a 400 ("the prompt fills the context"); Ollama truncates it instead.
+a 400 ("the prompt fills the context") on `/api/generate`. A chat (`/api/chat`, `/v1/chat/completions`) longer than
+the context drops its oldest messages as Ollama does: it keeps the system messages before index i and messages i..,
+for the smallest i that fits, found by bisection (fewer messages, fewer tokens). The last message is always kept,
+and a 400 remains when even that does not fit. The log names the cut (`context: kept messages i.. of n`). Tested
+with `--ctx 512` and an 18-message conversation: it keeps 11.. (489 tokens, 512 with one more), the prompt equals the
+template's for the kept messages and the reply the CLI's; an over-cautious fit test fails it.
 `"think": true` on `/api/chat` and `/api/generate` (Qwen3's thinking mode) ends the prompt at
 `<|im_start|>assistant\n`, with no empty think block. The text between the `<think>` and `</think>` tokens comes back
 as `thinking` (streamed as thinking chunks), with its newlines trimmed as the template does. The content follows with

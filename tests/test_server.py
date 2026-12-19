@@ -6,7 +6,7 @@ sets, so the step graphs are captured again between them. Also: a later turn kee
 a client that disconnects mid-stream ends the generation and the next request is still exact; JSON escapes (\\u,
 surrogate pairs) decode to the same prompt; tool calls (Ollama and OpenAI, streamed and not) equal the JSON the CLI
 generates for a conversation rendered here from Qwen3's template, and so do replies after tool results; stop strings cut
-the CLI's text at their first occurrence; bad JSON, images
+the CLI's text at their first occurrence; a conversation longer than --ctx drops its oldest messages; bad JSON, images
 and unknown paths are refused. With the draft model
 (when present) the greedy reply is the same."""
 import http.client, json, os, re, socket, subprocess, sys, time
@@ -342,6 +342,27 @@ try:
     check("bad JSON 400, images 400, unknown path 404, tools on /api/generate 400, response_format 400, think on /v1 400", (st1, st2, st3, st4, st5, st6) == (400, 400, 404, 400, 400, 400))
     c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=10); c.request("GET", "/v1/models"); r = c.getresponse(); ms = json.loads(r.read())
     check("GET /v1/models", r.status == 200 and ms["object"] == "list" and len(ms["data"]) == 1)
+finally:
+    s.stop()
+# a conversation longer than the context: the oldest messages are dropped (system messages kept), as Ollama does; the
+# fewest that fit (one more message would not), the prompt == the template's for the kept ones, the reply == the CLI's
+s = Server(["--ctx", "512"])
+try:
+    colors = ["red", "green", "blue", "amber", "violet", "teal", "ochre", "silver"]
+    lm = [{"role": "system", "content": "You are a helpful assistant. Keep answers short."}]
+    for i, c in enumerate(colors):
+        lm += [{"role": "user", "content": f"Message {i}: " + " ".join(f"word{i}{k}" for k in range(25)) + f" My favourite colour today is {c}."},
+               {"role": "assistant", "content": f"Noted: your favourite colour is {c}. " + " ".join(f"ack{i}{k}" for k in range(10))}]
+    lm.append({"role": "user", "content": "What is my favourite colour today? One word."})
+    st, b = s.post("/api/chat", {"messages": lm, "stream": False, "options": dict(GREEDY, num_predict=10)})
+    k = re.findall(r"context: kept messages (\d+)\.\. of (\d+) \((\d+) tokens; (\d+) with one more\)", s.stderr())
+    i, n, npk, npm = map(int, k[-1]) if k else (0, 0, 0, 0)
+    kept = [m for m in lm[:i] if m["role"] == "system"] + lm[i:]
+    check(f"--ctx 512: kept messages {i}.. of {n} ({npk} tokens, {npm} with one more): the template's prompt for them",
+          st == 200 and n == len(lm) and 1 < i < n - 1 and npk < 512 <= npm and s.prompt() == qwen3(kept))
+    expect("--ctx 512, cut conversation: == the CLI", qwen3(kept), [], 10, json.loads(b)["message"]["content"] if st == 200 else None)
+    st, b = s.post("/api/chat", {"messages": [lm[0], {"role": "user", "content": "x " * 2000}], "stream": False})
+    check("--ctx 512, one message longer than the context: 400", st == 400)
 finally:
     s.stop()
 if os.path.exists(DRAFT):

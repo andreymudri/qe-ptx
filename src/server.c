@@ -323,6 +323,18 @@ static const char *TOOLS_HEAD = "# Tools\n\nYou may call one or more functions t
 static const char *TOOLS_TAIL = "\n</tools>\n\nFor each function call, return a json object with function name and arguments "
     "within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n";
 // Qwen3's chat template (non-thinking generation prompt). NULL, or the error.
+// the messages a conversation keeps when it is cut to fit the context (Ollama's rule): the system messages before
+// index i, then messages i..; shallow copies relinked in a fresh array (free the returned pointer; the list is at [n])
+static J *keep_from(const J *msgs, int i, int n) {
+    J *a = calloc(n + 1, sizeof(J)); int k = 0, idx = 0;
+    for (const J *x = msgs->kid; x; x = x->next, idx++) {
+        const char *r = jstr(x, "role");
+        if (idx >= i || (r && !strcmp(r, "system"))) a[k++] = *x;
+    }
+    for (int j = 0; j < k; j++) a[j].next = j + 1 < k ? &a[j + 1] : NULL;
+    a[n].t = 4; a[n].kid = k ? &a[0] : NULL;
+    return a;
+}
 static const char *render(Buf *conv, const J *msgs, const J *tools, int think) {
     const J *m = msgs->kid, *lq = NULL; Buf c = {0};
     for (const J *x = m; x; x = x->next) {   // the last user query (not a tool_response wrapper): ns.last_query_index
@@ -449,11 +461,29 @@ static void handle(int fd, const char *method, const char *path, const char *bod
     if (think && api == OPENAI_CHAT) { jfree(req); reply_error(fd, 400, "think: use /api/chat or /api/generate"); return; }
     J *tools = jget(req, "tools");
     if (api == OLLAMA_GEN && given(tools)) { jfree(req); reply_error(fd, 400, "/api/generate: tools need /api/chat"); return; }
-    Buf conv = {0};
+    Buf conv = {0}; int np = -1;
     if (api != OLLAMA_GEN) {
         J *m = jget(req, "messages");
         const char *err = !m || m->t != 4 ? "messages: an array is required" : render(&conv, m, tools, think);
         if (err) { free(conv.p); jfree(req); reply_error(fd, 400, err); return; }
+        np = tok_encode(S.e->tok, conv.p, 1, S.p, S.ctx);
+        int n = 0; for (J *x = m->kid; x; x = x->next) n++;
+        if (np >= S.ctx && n > 1) {   // too long: drop the oldest messages (keeping system ones) as Ollama does, the
+            int lo = 1, hi = n - 1, best = -1, npb = 0, npf = np;    // fewest that fit, by bisection (fewer messages,
+            while (lo <= hi) {                                       // fewer tokens); npf: one more message than kept
+                int mid = (lo + hi) / 2; J *a = keep_from(m, mid, n); Buf t = {0};
+                err = render(&t, &a[n], tools, think); free(a);
+                int k = err ? S.ctx : tok_encode(S.e->tok, t.p, 1, S.p, S.ctx); free(t.p);
+                if (k < S.ctx) { best = mid; npb = k; hi = mid - 1; } else { npf = k; lo = mid + 1; }
+            }
+            if (best > 0) {
+                if (best > 1) { J *a = keep_from(m, best - 1, n); Buf t = {0}; render(&t, &a[n], tools, think); free(a);
+                                npf = tok_encode(S.e->tok, t.p, 1, S.p, S.ctx); free(t.p); }
+                J *a = keep_from(m, best, n); conv.n = 0; render(&conv, &a[n], tools, think); free(a);
+                np = tok_encode(S.e->tok, conv.p, 1, S.p, S.ctx);
+                fprintf(stderr, "[qe] context: kept messages %d.. of %d (%d tokens; %d with one more)\n", best, n, npb, npf);
+            }
+        }
     } else {
         const char *pr = jstr(req, "prompt"), *sys = jstr(req, "system");
         if (!pr) { jfree(req); reply_error(fd, 400, "prompt: a string is required"); return; }
@@ -500,7 +530,8 @@ static void handle(int fd, const char *method, const char *path, const char *bod
     if (getenv("QE_PROMPT")) {   // tests/test_server.py: the rendered prompt of the last request, byte for byte
         FILE *f = fopen(getenv("QE_PROMPT"), "wb"); if (f) { fwrite(conv.p, 1, conv.n, f); fclose(f); }
     }
-    int np = tok_encode(S.e->tok, conv.p, 1, S.p, S.ctx); free(conv.p);
+    if (np < 0) np = tok_encode(S.e->tok, conv.p, 1, S.p, S.ctx);
+    free(conv.p);
     int room = S.ctx - np, gen_n = np_ > 0 && np_ < room ? np_ : room;
     if (gen_n < 1) { free(mcopy); reply_error(fd, 400, "the prompt fills the context (raise --ctx)"); return; }
     int np0 = 0; while (np0 < S.nkv && np0 < np - 1 && S.kv[np0] == S.p[np0]) np0++;   // the last prompt token always runs
