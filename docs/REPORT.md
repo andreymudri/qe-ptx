@@ -658,6 +658,9 @@ it off). A continued 2,223-token conversation after an unrelated one: prefill 1.
 `tests/test_server.py` runs long conversation A, long unrelated B, A continued (a swap) and B continued on the f16, the
 `--draft` and the `--kv4` server; both continuations reuse > 1,000 tokens and equal the CLI. The first version loaded
 n of the ns stored positions with n-position strides, garbage from the first V row on; this test caught it.
+Two OpenCode sessions in a row on one `--kv4 --ctx 40960` server: the second session's title request restored its
+554 positions (stashing the 15.9k live ones), and its first agent turn restored the 14,124-position system prompt in
+0.153 s and prefilled 0.033 s, against 11.6 s in the first session.
 JSON mode (2026-12-19): Ollama's `"format": "json"` and OpenAI's `"response_format": {"type": "json_object"}` (not
 with `think` or tools; JSON schemas below). Before every step the host builds a bit mask over the vocabulary: the tokens
 whose bytes keep the reply a valid prefix of one JSON object under llama.cpp's json grammar (root an object; ws ::=
