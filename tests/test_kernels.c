@@ -690,6 +690,39 @@ int main(int argc, char **argv) {
         free(l7); free(s7); free(o7); free(o7b);
     }
 
+    // 9. penalize: 3 rows of 1,000 logits (both signs), windows of 64 and 256 tokens drawn from 40 values (repeats),
+    // with -1 and out-of-range slots skipped; bit-exact against a host oracle in llama.cpp's order
+    {
+        const int N = 1000, RB = 3; int okp = 1;
+        for (int wv = 0; wv < 2; wv++) {
+            int W = wv ? 256 : 64; float rep = 1.3f, fq = 0.25f, pr = 0.75f;
+            float *l = malloc(4 * N * RB), *ref = malloc(4 * N * RB), *got = malloc(4 * N * RB); int *win = malloc(4 * W * RB);
+            unsigned r = 12345u + wv;
+            for (int i = 0; i < N * RB; i++) { r = r * 1664525u + 1013904223u; l[i] = ((int)(r >> 8) % 20000) / 1000.0f - 10.0f; }
+            for (int i = 0; i < W * RB; i++) { r = r * 1664525u + 1013904223u; win[i] = (r >> 16) % 40 * 23; }
+            win[0] = -1; win[5] = -1; win[W + 7] = N + 3; win[2 * W + W - 1] = 7 * 23;
+            memcpy(ref, l, 4 * N * RB);
+            for (int b = 0; b < RB; b++)
+                for (int j = 0; j < W; j++) {
+                    int t = win[b * W + j], first = 1, c = 0;
+                    if (t < 0 || t >= N) continue;
+                    for (int k = 0; k < W; k++) { if (win[b * W + k] == t) { c++; if (k < j) first = 0; } }
+                    if (!first) continue;
+                    volatile float x = ref[b * N + t], y = x > 0 ? x / rep : x * rep, cf = (float)c * fq, s2 = cf + pr;
+                    ref[b * N + t] = y - s2;
+                }
+            CUdeviceptr ld = cu_alloc(4 * N * RB), wd = cu_alloc(4 * W * RB);
+            cu_h2d(ld, l, 4 * N * RB); cu_h2d(wd, win, 4 * W * RB);
+            k_penalize(&cu, RB, ld, N, wd, W, rep, fq, pr);
+            CK(cuStreamSynchronize(cu.st)); cu_d2h(got, ld, 4 * N * RB);
+            int changed = 0; for (int i = 0; i < N * RB; i++) changed += l[i] != ref[i];
+            if (memcmp(got, ref, 4 * N * RB) || changed < 60) okp = 0;
+            printf("    window %3d: %d logits changed, %s\n", W, changed, memcmp(got, ref, 4 * N * RB) ? "differs" : "bit-exact");
+            free(l); free(ref); free(got); free(win);
+        }
+        printf("%-34s %s\n", "penalize (repeat, freq, presence)", okp ? "ok" : "FAIL"); if (!okp) fails++;
+    }
+
     printf("%s: %d failure(s)\n", fails ? "FAILED" : "ALL KERNELS OK", fails);
     return fails != 0;
 }

@@ -1,6 +1,6 @@
 // qe: qwen3 inference with hand-written PTX kernels.
 //   qe [-m model.gguf] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8 | --kv4] [--yarn F]
-//      [--temp T [--top-k K] [--top-p Q] [--min-p P] [--seed S]] [--exact] [--eco[=MHz]] [--serve | --attach] [--chat]
+//      [--temp T [--top-k K] [--top-p Q] [--min-p P] [--seed S]] [--repeat-penalty R] [--repeat-last-n N] [--presence-penalty P] [--frequency-penalty F] [--exact] [--eco[=MHz]] [--serve | --attach] [--chat]
 // Batched decode is token-identical to single-stream: every matmul sums in the same fp32 order at every B
 // (--exact is accepted and ignored, for scripts written when it was not).
 // --kv8: int8 KV cache (per-32 f16 scales, ~47% less KV memory; attention numerics differ slightly from f16)
@@ -12,6 +12,8 @@
 // smallest set of top tokens holding Q of the probability, default 0.95; 1 off) and min-p P (probability >= P x the top
 // one's, default 0.05; 0 off), llama.cpp's defaults; --seed S, default from the clock and printed. The noise is a hash of (seed, sequence, position), so
 // speculation, batching and the KV cache layout do not change which tokens come out; T <= 1e-4 is greedy.
+// --repeat-penalty R --frequency-penalty F --presence-penalty P (default off) over the last --repeat-last-n N (64, <= 256)
+// tokens of prompt + output, in llama.cpp's order; single stream and --chat only, exact under speculation.
 // With --batch B, sequence s uses prompt s % (number of -p) and all B run in lock-step.
 // --serve: load the weights, export them to other qe processes (CUDA IPC, handle in $XDG_RUNTIME_DIR/qe-resident) and
 // wait for SIGINT/SIGTERM (keeps ~4.7 GB of VRAM). --attach: map a running server's weights instead of uploading them
@@ -162,7 +164,7 @@ static int chat_run(Engine *e, const char *const *msgs, int nmsg, int n, int ctx
 
 int main(int argc, char **argv) {
     const char *model = DEFAULT_MODEL, *prompts[64]; int nprompts = 0;
-    double yarn = 0, temp = 0, minp = 0.05, topp = 0.95; int topk = 40; unsigned seed = 0; int seeded = 0; int n = 256, ctx = 0, raw = 0, chatm = 0, bench = 0, ids = 0, json = 0, batch = 1, kv8 = 0, exact = 0, eco = 0, serve = 0;
+    double yarn = 0, temp = 0, minp = 0.05, topp = 0.95, rpen = 1, fpen = 0, ppen = 0; int rlast = 64; int topk = 40; unsigned seed = 0; int seeded = 0; int n = 256, ctx = 0, raw = 0, chatm = 0, bench = 0, ids = 0, json = 0, batch = 1, kv8 = 0, exact = 0, eco = 0, serve = 0;
     const char *draft = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-m") && i + 1 < argc) model = argv[++i];
@@ -182,6 +184,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--min-p") && i + 1 < argc) minp = atof(argv[++i]);
         else if (!strcmp(argv[i], "--top-k") && i + 1 < argc) topk = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--top-p") && i + 1 < argc) topp = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--repeat-penalty") && i + 1 < argc) rpen = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--repeat-last-n") && i + 1 < argc) rlast = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--frequency-penalty") && i + 1 < argc) fpen = atof(argv[++i]);
+        else if (!strcmp(argv[i], "--presence-penalty") && i + 1 < argc) ppen = atof(argv[++i]);
         else if (!strcmp(argv[i], "--seed") && i + 1 < argc) seed = strtoul(argv[++i], NULL, 0), seeded = 1;
         else if (!strcmp(argv[i], "--yarn") && i + 1 < argc && atof(argv[i + 1]) > 1 && atof(argv[i + 1]) <= 64) yarn = atof(argv[++i]);
         else if (!strcmp(argv[i], "--exact")) exact = 1;
@@ -190,7 +196,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--attach")) qe_resident = 2;
         else if (!strncmp(argv[i], "--eco=", 6) && atoi(argv[i] + 6) >= 300) eco = atoi(argv[i] + 6);
         else {
-            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8 | --kv4] [--yarn F] [--temp T [--top-k K] [--top-p Q] [--min-p P] [--seed S]] [--exact] [--eco[=MHz]] [--serve | --attach] [--draft model] [--chat]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8 | --kv4] [--yarn F] [--temp T [--top-k K] [--top-p Q] [--min-p P] [--seed S]] [--repeat-penalty R] [--repeat-last-n N] [--presence-penalty P] [--frequency-penalty F] [--exact] [--eco[=MHz]] [--serve | --attach] [--draft model] [--chat]\n", argv[0]);
             return 2;
         }
     }
@@ -198,6 +204,9 @@ int main(int argc, char **argv) {
     if (!nprompts && !chatm) prompts[nprompts++] = "Hello! Who are you?";
     if (minp < 0 || minp > 1) { fprintf(stderr, "--min-p must be in 0..1\n"); return 2; }
     if (topk < 0 || !(topp > 0 && topp <= 1)) { fprintf(stderr, "--top-k must be >= 0 and --top-p in (0, 1]\n"); return 2; }
+    int pen = rpen != 1 || fpen != 0 || ppen != 0;
+    if (!(rpen > 0) || rlast < 1 || rlast > 256) { fprintf(stderr, "--repeat-penalty must be > 0 and --repeat-last-n 1..256\n"); return 2; }
+    if (pen && !chatm && (batch > 1 || nprompts > 1)) { fprintf(stderr, "the repetition penalties are single stream only\n"); return 2; }
     if (batch < 1 || batch > 64) { fprintf(stderr, "--batch must be 1..64\n"); return 2; }
     if (draft && !chatm && (batch > 1 || nprompts > 1)) fprintf(stderr, "[qe] --draft: single stream only; ignored\n");
     if (serve) {
@@ -219,6 +228,7 @@ int main(int argc, char **argv) {
         e.invt = (float)(1 / temp); e.lminp = minp > 0 ? logf((float)minp) : -INFINITY; e.seed = seed;
         e.topk = (unsigned)topk; e.topp = (float)topp;
     }
+    if (pen) e.pwin = rlast, e.prep = (float)rpen, e.pfreq = (float)fpen, e.ppres = (float)ppen;   // before engine_ctx (no tree)
     const int cap = yarn * QE_YARN_ORIG > QE_CTX_MAX ? (int)(yarn * QE_YARN_ORIG) : QE_CTX_MAX;
     size_t fr, tot;
     if (chatm) return chat_run(&e, prompts, nprompts, n, ctx ? ctx : 4096, ids, draft);

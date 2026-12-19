@@ -71,6 +71,7 @@ test: qe build/test_tokenizer build/test_kernels build/test_gemm ptxcheck
 	python3 -I tests/test_spec.py --kv4
 	python3 -I tests/test_resident.py
 	QE_DRAFT_MODEL=$(DRAFT) python3 -I tests/test_draft.py
+	QE_DRAFT_MODEL=$(DRAFT) python3 -I tests/test_penalty.py
 
 test-ref: build/test_ref
 	python3 -I tests/ref_case.py 0 | nice -n 19 build/test_ref $(MODEL) 32 8

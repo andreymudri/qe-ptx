@@ -533,6 +533,7 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int head) {
     prof(e, "rmsnorm");
     mm(e, B, e->t_out, e->out, c->vocab, D, e->logits, 0);
     prof(e, "mm_output");
+    if (e->pwin) k_penalize(cu, B, e->logits, c->vocab, e->penw, e->pwin, e->prep, e->pfreq, e->ppres);
     k_argmax_step(cu, B, e->ctx, e->logits, c->vocab, state, e->prompt, e->hist, e->invt, e->lminp, e->seed, e->topk, e->topp);
     prof(e, "argmax");
 }
@@ -846,7 +847,7 @@ int engine_ctx(Engine *e, int ctx) {
     e->ctx = ctx;
     if (lng) e->cu.asc = cu_alloc(fa ? 528 * arows * c->n_head * (((size_t)ctx + 2047) / 2048) : 4 * arows * c->n_head * (((size_t)ctx + 3) & ~(size_t)3));
     e->cu.fa = fa;
-    e->cu.leaf = bmax == 1 && !e->cu.kv8 && !fa && !e->invt && !getenv("QE_NOTREE");   // tree speculation (single stream, f16 cache, greedy)
+    e->cu.leaf = bmax == 1 && !e->cu.kv8 && !fa && !e->invt && !e->pwin && !getenv("QE_NOTREE");   // tree speculation (single stream, f16 cache, greedy)
     {   // no zeroing: attention reads only written slots. One allocation: 72 per-layer ones each rounded up to 2 MiB
         // wasted up to 144 MiB (--kv8 ctx 32,500 -> 32,900 took 152 MiB more VRAM, not 30), the check reserved that
         // int8 + f16 per 32, or f16 with one more row: the scratch K/V of a tree-speculation leaf (row bmax * ctx)
@@ -885,6 +886,7 @@ int engine_ctx(Engine *e, int ctx) {
     e->rope = cu_alloc(sizeof(float) * 2 * ctx * (HD / 2)); cu_h2d(e->rope, rope, sizeof(float) * 2 * ctx * (HD / 2)); free(rope);
     size_t hb = spec_rmax(bmax);   // argmax_step row r uses prompt/hist r (speculative steps)
     e->prompt = cu_alloc(4 * hb * ctx); e->hist = cu_alloc(4 * hb * ctx);
+    if (e->pwin && !e->penw) e->penw = cu_alloc(4 * hb * 256);
     if (e->hfed) {   // one staged token_embd row per (KV slot, position)
         if (e->estage) { CK(cuMemFree(e->embd)); CK(cuMemFreeHost(e->estage)); }
         e->ering = ctx < 1024 ? ctx : 1024;
@@ -1015,6 +1017,19 @@ static int draft_run(Engine *e, const int *h, int len, int *d, int k) {
     return k;
 }
 
+// Penalty windows of rows 0..R-1 at positions P..P+R-1 (penalize): row i's window is the pwin tokens at positions up to
+// P + i, those up to P from h (h[pos]) and later ones from d (d[pos - P - 1], the row's preceding drafts), -1 before 0.
+// Rows past nd (padding) get row nd's window, as they repeat its state.
+static void pen_upload(Engine *e, const int *h, int P, const int *d, int nd, int R) {
+    int w = e->pwin, buf[SPEC_LONG * 256];
+    for (int r = 0; r < R; r++)
+        for (int j = 0, i = r < nd ? r : nd; j < w; j++) {   // rows past nd repeat row nd
+            int pos = P + i - w + 1 + j;
+            buf[r * w + j] = pos < 0 ? -1 : pos <= P ? h[pos] : d[pos - P - 1];
+        }
+    CK(cuMemcpyHtoDAsync(e->penw, buf, sizeof(int) * (size_t)(R * w), e->cu.st));   // pageable: staged before return
+}
+
 int engine_generate(Engine *e, const int *prompt, int np0, int np, int n_gen, int stop_eos, int *out,
                     double *t_prefill, double *t_decode, void (*on_token)(Engine *, int)) {
     if (np < 1 || n_gen < 1 || np + n_gen > e->ctx) {
@@ -1029,6 +1044,7 @@ int engine_generate(Engine *e, const int *prompt, int np0, int np, int n_gen, in
     int st[4] = {embd_at(e, prompt[np - 1], 0, np - 1), np - 1, 0, np};
     cu_h2d(e->prompt, prompt, sizeof(int) * np);
     cu_h2d(e->state, st, 16);
+    if (e->pwin) pen_upload(e, prompt, np - 1, NULL, 0, 1);   // the first generated token's row: the last prompt token
     // pipelined load: the last prompt token rides in the first prefill chunk, so the first token waits for the last
     // layer and the head after the upload, not for a whole decode pass (prefill rows are bit-identical to steps)
     int fold = e->up && !np0 && np <= PF_PIPE * PF_ROWS && !getenv("QE_PROFILE") && !getenv("QE_NOFOLD");
@@ -1042,6 +1058,7 @@ int engine_generate(Engine *e, const int *prompt, int np0, int np, int n_gen, in
         prefill(e, 1, &prompt, &np1, NULL, NULL);           // KV of positions 0..np-1; pf_last = the step's x
         k_rmsnorm_q8(cu, 1, e->pf_last, e->out_norm, c->dim, c->eps, e->hq);
         mm(e, 1, e->t_out, e->out, c->vocab, c->dim, e->logits, 0);
+        if (e->pwin) k_penalize(cu, 1, e->logits, c->vocab, e->penw, e->pwin, e->prep, e->pfreq, e->ppres);
         k_argmax_step(cu, 1, e->ctx, e->logits, c->vocab, e->state, e->prompt, e->hist, e->invt, e->lminp, e->seed, e->topk, e->topp);
     } else {
         prefill(e, 1, &prompt, &np, &np0, NULL);            // KV of positions np0..np-2
@@ -1125,6 +1142,7 @@ int engine_generate(Engine *e, const int *prompt, int np0, int np, int n_gen, in
             t_host += now() - tq0; t_steps++;
             l_steps += R == SPEC_LONG;
             CK(cuMemcpyHtoDAsync(e->state, st4, 16 * (size_t)R, cu->st));
+            if (e->pwin) pen_upload(e, h, P, d, nd, R);
             CK(cuGraphLaunch(lng ? lgraph_for(e, R, 1) : graph_for(e, R), cu->st));
             for (int i = 0; i <= nd; i++)   // argmax_step: row i's next token at hist[i * ctx + P + i + 1]
                 CK(cuMemcpyDtoHAsync(&a[i], e->hist + 4 * ((size_t)i * e->ctx + P + i + 1), 4, cu->st));
@@ -1163,24 +1181,29 @@ int engine_generate(Engine *e, const int *prompt, int np0, int np, int n_gen, in
         if (getenv("QE_SPECSTAT") && e->draft) fprintf(stderr, "[qe] draft model: %d steps, %d drafts, %d accepted, %.1f ms drafting; rates %.1f (n-gram) %.1f (draft) tok/s\n", d_steps, d_drafts, d_acc, 1e3 * d_time, b_rate[0], b_rate[1]);
         if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] 8-row steps: %d, %d drafts accepted\n", l_steps, l_acc);
         if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] tree leaves: %d, %d taken; host drafting %.1f us per step\n", t_rows, t_hits, 1e6 * t_host / (t_steps ? t_steps : 1));
-    } else if (on_token || stop_eos || e->hfed) {   // host-fed embeddings: the host stages every token's row
+    } else if (on_token || stop_eos || e->hfed || e->pwin) {   // host-fed embeddings: the host stages every token's row
         CK(cuStreamSynchronize(cu->st));
         int t; cu_d2h(&t, e->hist + 4 * np, 4); out[0] = t;
         if (on_token) on_token(e, t);
+        int *hh = e->pwin ? malloc(sizeof(int) * (size_t)(np + n_gen)) : NULL;   // penalty windows: prompt + output
+        if (hh) memcpy(hh, prompt, sizeof(int) * np), hh[np] = t;
         while (n < n_gen && !(stop_eos && t == tok_eos(e->tok))) {
             if (e->hfed) { int s4[4] = {embd_at(e, t, 0, np + n - 1), np + n - 1, 0, np}; CK(cuMemcpyHtoDAsync(e->state, s4, 16, cu->st)); }
+            if (hh) pen_upload(e, hh, np + n - 1, NULL, 0, 1);
             CK(cuGraphLaunch(g, cu->st));
             CK(cuMemcpyDtoHAsync(&t, e->hist + 4 * (np + n), 4, cu->st));
             CK(cuStreamSynchronize(cu->st));
+            if (hh) hh[np + n] = t;
             out[n++] = t;
             if (on_token) on_token(e, t);
         }
+        free(hh);
     } else {
         for (; n < n_gen; n++) CK(cuGraphLaunch(g, cu->st));
     }
     CK(cuEventRecord(ev2, cu->st));
     CK(cuEventSynchronize(ev2));
-    if (!on_token && !stop_eos && !spec && !e->hfed) cu_d2h(out, e->hist + 4 * np, sizeof(int) * n);
+    if (!on_token && !stop_eos && !spec && !e->hfed && !e->pwin) cu_d2h(out, e->hist + 4 * np, sizeof(int) * n);
     float a, b; CK(cuEventElapsedTime(&a, ev0, ev1)); CK(cuEventElapsedTime(&b, ev1, ev2));
     if (e->pipe_waited) {   // prefill time without the device's waits for the upload (they belong to the load)
         for (int l = 0; l < e->w.c.n_layer; l++) { float w; CK(cuEventElapsedTime(&w, e->wev[2 * l], e->wev[2 * l + 1])); a -= w; }

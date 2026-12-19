@@ -54,7 +54,7 @@ void cu_modules(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv
     CUresult r = cuModuleLoadDataEx(&cu->mod, ptx, 3, o, v);
     if (r != CUDA_SUCCESS) { fprintf(stderr, "PTX JIT failed:\n%s\n", log); exit(1); }
 #define F(f) CK(cuModuleGetFunction(&cu->f, cu->mod, #f))
-    F(embed_q4k); F(embed_q6k); F(rmsnorm_q8); F(q8_act); F(qk_norm_rope); F(attn_decode); F(argmax_step); F(sample_step); F(qk_norm_rope_kv8); F(attn_decode_kv8); F(attn_rope); F(attn_decode_w2); F(attn_prefill_r2w2); F(attn_prefill_r2w2_kv8);
+    F(embed_q4k); F(embed_q6k); F(rmsnorm_q8); F(q8_act); F(qk_norm_rope); F(attn_decode); F(argmax_step); F(sample_step); F(penalize); F(qk_norm_rope_kv8); F(attn_decode_kv8); F(attn_rope); F(attn_decode_w2); F(attn_prefill_r2w2); F(attn_prefill_r2w2_kv8);
     F(attn_decode_w1); F(attn_decode_kv8_w1); F(attn_decode_leaf_w1); F(attn_prefill_r2); F(attn_prefill_r2_kv8);
     F(attn_decode_long); F(attn_decode_kv8_long); F(attn_decode_leaf_long); F(attn_prefill_r2_long); F(attn_prefill_r2_long_kv8);
     F(attn_fa); F(attn_fa_kv8); F(attn_fa_w); F(attn_fa_w_kv8); F(attn_fa_comb); F(qk_norm_rope_kv4); F(attn_fa_kv4); F(attn_fa_w_kv4);
@@ -227,6 +227,10 @@ void k_attn_rope(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr k, CUdevicep
     // attn_decode's parameters, then qk_norm_rope's
     L(attn_rope, nh, B, 256, &q, &kc, &vc, &state, &out, &a, &g, &scale, &c, &xq, &xd, &xs,
       &q, &k, &v, &qn, &kn, &rope, &state, &kc, &vc, &eps, &h, &a, &c);
+}
+void k_penalize(Cu *cu, int B, CUdeviceptr logits, int n, CUdeviceptr win, int w, float rep, float freq, float pres) {
+    unsigned nn = n, ww = w;
+    L(penalize, B, 1, 256, &logits, &nn, &win, &ww, &rep, &freq, &pres);
 }
 void k_argmax_step(Cu *cu, int B, int ctx, CUdeviceptr logits, int n, CUdeviceptr state, CUdeviceptr prompt, CUdeviceptr hist,
                    float invt, float lminp, unsigned seed, unsigned topk, float topp) {

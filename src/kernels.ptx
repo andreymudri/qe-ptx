@@ -36340,3 +36340,80 @@ FC_DONE:
 	ret;
 }
 // ===== FA END =====
+// penalize (--repeat-penalty R, --frequency-penalty F, --presence-penalty P, over the last N tokens, llama.cpp's
+// order): grid = rows, 256 threads. Row b's window is win[b * N .. b * N + N) (the tokens at the N positions up to
+// the row's own, -1 before position 0). Each distinct token t (handled by the thread of its first occurrence, so no
+// two threads touch one logit) with c occurrences: l = l > 0 ? l / R : l * R, then l -= c * F + P. Rounded ops only
+// (no fma), so a row's result does not depend on how many rows the launch has.
+.visible .entry penalize(
+	.param .u64 p_logits, .param .u32 p_n, .param .u64 p_win, .param .u32 p_w,
+	.param .f32 p_rep, .param .f32 p_freq, .param .f32 p_pres)
+{
+	.reg .pred %p<8>;
+	.reg .b32  %r<16>;
+	.reg .f32  %f<8>;
+	.reg .b64  %rd<8>;
+	.shared .align 4 .b32 pw[256];
+	ld.param.u64 %rd1, [p_logits];
+	ld.param.u32 %r1, [p_n];
+	ld.param.u64 %rd2, [p_win];
+	ld.param.u32 %r2, [p_w];
+	ld.param.f32 %f1, [p_rep];
+	ld.param.f32 %f2, [p_freq];
+	ld.param.f32 %f3, [p_pres];
+	mov.u32 %r3, %ctaid.x;
+	mov.u32 %r4, %tid.x;
+	mul.wide.u32 %rd3, %r3, %r1;             // row b's logits
+	shl.b64 %rd3, %rd3, 2;
+	add.u64 %rd1, %rd1, %rd3;
+	mul.lo.u32 %r5, %r3, %r2;                // row b's window
+	mul.wide.u32 %rd3, %r5, 4;
+	add.u64 %rd2, %rd2, %rd3;
+	mov.u32 %r6, -1;
+	setp.lt.u32 %p1, %r4, %r2;
+	@!%p1 bra PZ_ST;
+	mul.wide.u32 %rd3, %r4, 4;
+	add.u64 %rd4, %rd2, %rd3;
+	ld.global.u32 %r6, [%rd4];
+PZ_ST:
+	mov.u32 %r7, pw;
+	shl.b32 %r8, %r4, 2;
+	add.u32 %r8, %r7, %r8;
+	st.shared.u32 [%r8], %r6;
+	bar.sync 0;
+	setp.lt.s32 %p2, %r6, 0;                 // no token at this slot
+	setp.ge.s32 %p3, %r6, %r1;
+	or.pred %p2, %p2, %p3;
+	@%p2 bra PZ_DONE;
+	mov.u32 %r9, 0;                          // k
+	mov.u32 %r10, 0;                         // c
+PZ_LOOP:
+	setp.ge.u32 %p4, %r9, %r2;
+	@%p4 bra PZ_APPLY;
+	shl.b32 %r11, %r9, 2;
+	add.u32 %r11, %r7, %r11;
+	ld.shared.u32 %r12, [%r11];
+	setp.eq.u32 %p5, %r12, %r6;
+	setp.lt.u32 %p6, %r9, %r4;
+	and.pred %p7, %p5, %p6;
+	@%p7 bra PZ_DONE;                        // an earlier slot holds t: its thread applies it
+	selp.u32 %r13, 1, 0, %p5;
+	add.u32 %r10, %r10, %r13;
+	add.u32 %r9, %r9, 1;
+	bra PZ_LOOP;
+PZ_APPLY:
+	mul.wide.u32 %rd3, %r6, 4;
+	add.u64 %rd5, %rd1, %rd3;
+	ld.global.f32 %f4, [%rd5];
+	setp.gt.f32 %p4, %f4, 0f00000000;
+	div.rn.f32 %f5, %f4, %f1;
+	mul.rn.f32 %f6, %f4, %f1;
+	selp.f32 %f4, %f5, %f6, %p4;
+	cvt.rn.f32.u32 %f5, %r10;
+	mul.rn.f32 %f5, %f5, %f2;
+	add.rn.f32 %f5, %f5, %f3;
+	sub.rn.f32 %f4, %f4, %f5;
+	st.global.f32 [%rd5], %f4;
+PZ_DONE:
+	ret;
+}

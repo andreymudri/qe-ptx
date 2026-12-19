@@ -562,6 +562,25 @@ apart in another slot (keying the noise by row instead of slot fails 3 of those 
 
 Speculation gains less when sampling, since fewer drafts match a sample than the argmax.
 
+Repetition penalties (2026-12-19): `--repeat-penalty R`, `--frequency-penalty F` and `--presence-penalty P` over the
+last `--repeat-last-n N` tokens (default 64, at most 256; prompt and output, as llama.cpp's server counts them), in
+llama.cpp's order: a token in the window with c occurrences gets l / R if l > 0 else l · R, then l − (c · F + P). All
+default to off (R 1, F 0, P 0: llama.cpp's defaults; Ollama documents repeat_penalty 1.1 over 64). A `penalize`
+kernel (hand-written, `src/kernels.ptx`) runs before `argmax_step` / `sample_step` on every row, the thread of a token's
+first occurrence applying it, with rounded operations only. The host uploads each row's window per step: the history up
+to the row's position, then the row's preceding drafts. So every row is penalized as a one-token step at that position
+would be, and speculation, the draft model and `--chat` keep giving the plain run's ids. The tree leaf is off with
+penalties, as when sampling. Single stream and `--chat` only (`--batch` is refused). Cost: no-speculation decode 79.7
+vs 79.8 tok/s with R 1.1 (bench prompts, 256 tokens, medians of 3). Tests (`tests/test_penalty.py`, and
+`test_kernels` bit-exact against a host oracle with windows of 64 and 256 tokens, repeats, −1 and out-of-range slots):
+- the first token's logits equal the unpenalized logits with the penalty applied in float32, bit for bit, for a prompt of
+  special tokens (known ids) with windows of 64 (past the prompt start) and 3;
+- speculative == plain ids, greedy, at T 0.8, with the draft model, and in streamed text;
+- `--chat` turns equal fresh runs.
+A window ending one position early fails the logits checks. Speculative rows reading their drafts' positions from the
+history instead of the drafts passed the ordinary checks, because a penalized draft rarely is the next argmax. A
+1-token window with presence −8 makes the model repeat its input token, and that case catches it.
+
 ## Multi-turn chat with a kept KV cache (`--chat`, 2026-12-19)
 
 `qe --chat` holds a conversation: one user message per `-p`, or per stdin line without `-p`. Each turn renders the
@@ -1036,8 +1055,8 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
 - The tok/J rows of the main table are at stock clocks (200 W cap); see the energy section for locked clocks.
 - Batched GEMMs reach 8–20% of int8 peak. There is no profiler on this machine (ncu/nsys are absent), so the
   remaining limit was found by ablation only.
-- Sampling: greedy by default; `--temp T` samples with top-k, top-p and min-p (section "Sampling"); no repetition
-  penalties.
+- Sampling: greedy by default; `--temp T` samples with top-k, top-p and min-p, and repetition penalties are opt-in
+  (section "Sampling"; single stream and `--chat` only).
 - The greedy reference is llama.cpp's `llama-server` (the binary Ollama ships), not Ollama's API: Ollama
   doesn't return token ids. Ollama's response text matches that reference up to tokens 47 / 37 / 56,
   the same divergence points as qe.
