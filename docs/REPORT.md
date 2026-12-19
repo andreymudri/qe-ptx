@@ -661,6 +661,14 @@ n of the ns stored positions with n-position strides, garbage from the first V r
 Two OpenCode sessions in a row on one `--kv4 --ctx 40960` server: the second session's title request restored its
 554 positions (stashing the 15.9k live ones), and its first agent turn restored the 14,124-position system prompt in
 0.153 s and prefilled 0.033 s, against 11.6 s in the first session.
+The request path is fuzzed under AddressSanitizer and UBSan without a GPU (`tests/test_fuzz.py`, in `make test`):
+`tests/fuzz_server.c` includes `src/server.c` with the engine and tokenizer stubbed (one token per byte; generation
+emits canned replies, or random tokens the JSON mask allows, through the server's `on_token`), and
+`tests/fuzz_gen.py` writes valid requests for every endpoint and feature plus mutated ones (values swapped or
+deleted, bytes inserted, dropped or repeated, deep nesting). 4 seeds × 5,160 requests at ctx 300, 1,200 and 8,192
+(2 s): no report, and the runs reach generation on all three endpoints, truncation, and stash saves and restores.
+About 51,000 requests over 10 seeds found nothing; a planted one-int overflow in the stash's token copy is reported
+at its line.
 JSON mode (2026-12-19): Ollama's `"format": "json"` and OpenAI's `"response_format": {"type": "json_object"}` (not
 with `think` or tools; JSON schemas below). Before every step the host builds a bit mask over the vocabulary: the tokens
 whose bytes keep the reply a valid prefix of one JSON object under llama.cpp's json grammar (root an object; ws ::=
