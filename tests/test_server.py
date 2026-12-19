@@ -77,6 +77,42 @@ def render_tools(msgs, tools):
             t += "<|im_end|>\n"
         else: t += f"<|im_start|>{m['role']}\n{c}<|im_end|>\n"
     return t + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+def qwen3(msgs, tools=None, think=False):   # Qwen3's whole jinja (reasoning after the last query, loop.last, think)
+    t = ""
+    if tools:
+        t = "<|im_start|>system\n" + (msgs[0]["content"] + "\n\n" if msgs[0]["role"] == "system" else "")
+        t += TH + "".join("\n" + json.dumps(x, ensure_ascii=False) for x in tools) + TT
+    elif msgs[0]["role"] == "system": t = "<|im_start|>system\n" + msgs[0]["content"] + "<|im_end|>\n"
+    lq = len(msgs) - 1
+    for i in range(len(msgs) - 1, -1, -1):
+        c = msgs[i].get("content")
+        if msgs[i]["role"] == "user" and isinstance(c, str) and not (c.startswith("<tool_response>") and c.endswith("</tool_response>")): lq = i; break
+    for i, m in enumerate(msgs):
+        c = m.get("content") or ""
+        if m["role"] == "user" or (m["role"] == "system" and i > 0): t += f"<|im_start|>{m['role']}\n{c}<|im_end|>\n"
+        elif m["role"] == "assistant":
+            rc = m.get("reasoning_content", m.get("thinking"))
+            if rc is None:
+                rc = ""
+                if "</think>" in c: rc = c.split("</think>")[0].rstrip("\n").split("<think>")[-1].lstrip("\n"); c = c.split("</think>")[-1].lstrip("\n")
+            if i > lq and (i == len(msgs) - 1 or rc): t += "<|im_start|>assistant\n<think>\n" + rc.strip("\n") + "\n</think>\n\n" + c.lstrip("\n")
+            else: t += "<|im_start|>assistant\n" + c
+            for k, tc in enumerate(m.get("tool_calls") or []):
+                if (k == 0 and c) or k > 0: t += "\n"
+                f = tc.get("function", tc); a = f["arguments"]
+                t += '<tool_call>\n{"name": "' + f["name"] + '", "arguments": ' + (a if isinstance(a, str) else json.dumps(a, ensure_ascii=False)) + "}\n</tool_call>"
+            t += "<|im_end|>\n"
+        elif m["role"] == "tool":
+            if i == 0 or msgs[i - 1]["role"] != "tool": t += "<|im_start|>user"
+            t += "\n<tool_response>\n" + c + "\n</tool_response>"
+            if i == len(msgs) - 1 or msgs[i + 1]["role"] != "tool": t += "<|im_end|>\n"
+    return t + ("<|im_start|>assistant\n" if think else "<|im_start|>assistant\n<think>\n\n</think>\n\n")
+def think_exact(conv, n, thinking, content):   # the CLI's ids place </think> (151668): its first k tokens are the reasoning
+    r = subprocess.run([QE, "--raw", "--ids", "-n", str(n), "-p", conv], capture_output=True, check=True, env=ENV).stdout.decode()
+    text, ids = r[:r.rindex("\nids:")], [int(x) for x in r[r.rindex("\nids:") + 5:].split()]
+    if 151668 not in ids: return content == "" and text.strip("\n") == thinking   # cut inside the reasoning
+    k = ids.index(151668); th = cli(conv, [], k)
+    return ids[0] == 151667 and text.startswith(th) and th.strip("\n") == thinking and text[len(th):].lstrip("\n") == content
 def calls_from_cli(text):   # the CLI prints the call's JSON without the <tool_call> markers (type-4 tokens)
     out = []
     for part in text.strip().split("\n\n") if text.strip() else []:
@@ -265,13 +301,45 @@ try:
         prefix = "prefix" in name
         expect(f"stop {stops!r} ({name}): == the CLI's text up to it, finish {why}, streamed == non-streamed", render(msgs), [], 60, txt,
                stxt == txt and (why == "stop") != (prefix and why == "length") and (txt == R if prefix else len(txt) < len(R)), lambda want, got, stops=stops: cut(want, stops) == got)
+    # "think": true: the generation prompt has no empty think block; the reasoning comes back as "thinking", the CLI
+    # prints it (without the markers) before the content; streamed == non-streamed
+    tq = [{"role": "user", "content": "What is 17 + 25? Answer with the number only."}]
+    for path, body, n in [("/api/chat", {"messages": tq}, 800), ("/api/generate", {"prompt": tq[0]["content"]}, 800), ("/api/chat", {"messages": tq}, 25)]:
+        body = dict(body, think=True, options=dict(GREEDY, num_predict=n))
+        st, b = s.post(path, dict(body, stream=False)); r = json.loads(b)
+        ok_prompt = s.prompt() == qwen3(tq, think=True)
+        th, ct = (r["message"].get("thinking", ""), r["message"]["content"]) if path == "/api/chat" else (r.get("thinking", ""), r["response"])
+        st, b = s.post(path, dict(body, stream=True)); objs = [json.loads(l) for l in b.decode().splitlines()]
+        get = (lambda o, k: o["message"].get(k, "")) if path == "/api/chat" else (lambda o, k: o.get(k, ""))
+        sth, sct = "".join(get(o, "thinking") for o in objs), "".join(get(o, "content" if path == "/api/chat" else "response") for o in objs)
+        first_ct = next((i for i, o in enumerate(objs) if get(o, "content" if path == "/api/chat" else "response")), len(objs))
+        expect(f"{path} think, {n} tokens: {len(th)} chars of thinking, then {ct!r}, {r['done_reason']}: == the CLI, streamed == non-streamed",
+               qwen3(tq, think=True), [], n, (th, ct),
+               ok_prompt and r["done_reason"] == ("stop" if n > 25 else "length") and bool(th) and (bool(ct) == (n > 25)) and sth == th and sct == ct
+               and all(not get(o, "thinking") for o in objs[first_ct:]),
+               lambda want, got, n=n: think_exact(qwen3(tq, think=True), n, *got))
+    # the template's reasoning in the history: kept for an assistant message after the last user query (a tool loop),
+    # and for a last assistant message; dropped before the query
+    hist = [("tool loop", [tm[0], tm[1], {"role": "assistant", "content": "", "thinking": "\nI should call the tool.\n", "tool_calls": [{"function": {"name": "get_weather", "arguments": {"city": "Paris"}}}]},
+                           {"role": "tool", "content": '{"temp_c": 18}'}], TOOLS),
+            ("a last assistant message", [tq[0], {"role": "assistant", "content": "<think>\nadd them\n</think>\n\n42"}], None),
+            ("a two-step tool loop, the first call without reasoning", [tm[1], {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "get_weather", "arguments": {"city": "Paris"}}}]},
+                {"role": "tool", "content": '{"temp_c": 18}'}, {"role": "assistant", "content": "", "thinking": "now the time", "tool_calls": [{"function": {"name": "get_time", "arguments": {"city": "Paris"}}}]},
+                {"role": "tool", "content": "12:00"}], TOOLS),
+            ("reasoning_content, and a </think> kept in the content", [tq[0], {"role": "assistant", "content": "A</think>\n\nB", "reasoning_content": "r"}], None),
+            ("reasoning before the query", [tq[0], {"role": "assistant", "content": "42", "thinking": "add"}, {"role": "user", "content": "And 1 + 1?"}], None)]
+    for name, hm, ht in hist:
+        for think in (False, True):
+            s.post("/api/chat", {"messages": hm, "tools": ht or [], "think": think, "stream": False, "options": dict(GREEDY, num_predict=1)})
+            check(f"history, {name}, think {think}: the rendered prompt == the template's", s.prompt() == qwen3(hm, ht, think))
     # refusals
     st1, _ = s.post("/api/chat", "{bad", raw=True)
     st2, _ = s.post("/api/chat", {"messages": msgs, "images": ["aGk="]})
     st3, _ = s.post("/api/nope", {})
     st4, _ = s.post("/api/generate", {"prompt": "hi", "tools": TOOLS})
     st5, _ = s.post("/v1/chat/completions", {"messages": msgs, "response_format": {"type": "json_object"}})
-    check("bad JSON 400, images 400, unknown path 404, tools on /api/generate 400, response_format 400", (st1, st2, st3, st4, st5) == (400, 400, 404, 400, 400))
+    st6, _ = s.post("/v1/chat/completions", {"messages": msgs, "think": True})
+    check("bad JSON 400, images 400, unknown path 404, tools on /api/generate 400, response_format 400, think on /v1 400", (st1, st2, st3, st4, st5, st6) == (400, 400, 404, 400, 400, 400))
     c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=10); c.request("GET", "/v1/models"); r = c.getresponse(); ms = json.loads(r.read())
     check("GET /v1/models", r.status == 200 and ms["object"] == "list" and len(ms["data"]) == 1)
 finally:

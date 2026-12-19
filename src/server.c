@@ -1,10 +1,11 @@
 // qe --listen [HOST:]PORT: an Ollama-compatible HTTP API (POST /api/chat, POST /api/generate, GET /api/tags,
 // GET /api/version) and OpenAI's POST /v1/chat/completions and GET /v1/models, on one single-stream engine, one
 // request at a time. Tools (function calling) follow Qwen3's template: <tool_call> JSON in the reply becomes tool_calls. Each request renders its conversation in
-// Qwen3's chat template (non-thinking), keeps the longest token prefix the KV cache already holds (as --chat does) and
+// Qwen3's chat template (non-thinking unless "think"), keeps the longest token prefix the KV cache already holds (as --chat does) and
 // prefills only the rest; replies stream as NDJSON (chunked) unless "stream": false. Options follow Ollama's defaults
 // (temperature 0.8, top_k 40, top_p 0.9, min_p 0, repeat_penalty 1.1 over repeat_last_n 64, seed random, num_predict
-// -1 = until EOS or the context is full); temperature 0 is greedy. Not supported: images, "think": true,
+// -1 = until EOS or the context is full); temperature 0 is greedy. "think": true (Ollama's endpoints) returns the
+// reasoning as "thinking". Not supported: images,
 // "format", "context" and num_ctx (the context is --ctx, default 8,192).
 #include "engine.h"
 #include <arpa/inet.h>
@@ -211,6 +212,7 @@ static struct {
     int fd, stream, failed, api, tools, tpos;   // tpos: offset of the first <tool_call> in text (-1: none)
     Buf text; size_t sent; char id[40]; long created;
     char *stop[16]; int nstop, hit;   // stop strings; hit: one was found (the text ends before it, generation halted)
+    int think, phase, lstrip; Buf thk; size_t tsent;   // "think": phase 0 before <think>, 1 inside, 2 after (content)
 } S;
 static void now_iso(char *t, size_t n) {
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); struct tm tm; gmtime_r(&ts.tv_sec, &tm);
@@ -239,9 +241,40 @@ static void emit(const char *s, size_t l) {   // streamed reply text
     else { bstr(&b, "\"response\":"); bjson(&b, s, l); bstr(&b, ",\"done\":false}"); }
     send_obj(&b); free(b.p);
 }
+static void emit_thinking(const char *s, size_t l) {   // streamed reasoning ("think": true)
+    Buf b = {0}; head(&b);
+    if (S.api == OLLAMA_CHAT) { bstr(&b, "\"message\":{\"role\":\"assistant\",\"content\":\"\",\"thinking\":"); bjson(&b, s, l); bstr(&b, "},\"done\":false}"); }
+    else { bstr(&b, "\"response\":\"\",\"thinking\":"); bjson(&b, s, l); bstr(&b, ",\"done\":false}"); }
+    send_obj(&b); free(b.p);
+}
+static size_t thk_end(void) {   // the reasoning without its trailing newlines (the template's strip('\n'))
+    size_t w = S.thk.n; while (w && S.thk.p[w - 1] == '\n') w--; return w;
+}
 static void on_tok(Engine *e, int t) {
     if (S.hit) return;   // tokens a speculative step accepted after a stop string
     int l; const char *p = tok_piece(e->tok, t, &l);
+    if (S.think && S.phase < 2) {   // Qwen3's <think> and </think> are single user-defined tokens
+        int sp = tok_is_special(e->tok, t);
+        if (S.phase == 0 && sp && l == 7 && !memcmp(p, "<think>", 7)) { S.phase = 1; return; }
+        if (S.phase == 1) {
+            if (sp && l == 8 && !memcmp(p, "</think>", 8)) {   // the reasoning is complete: a cut character becomes U+FFFD
+                size_t w = utf8_whole(S.thk.p ? S.thk.p : "", S.thk.n);
+                if (w < S.thk.n) { S.thk.n = w; bput(&S.thk, "\xEF\xBF\xBD", 3); }
+                if (S.stream && thk_end() > S.tsent) { emit_thinking(S.thk.p + S.tsent, thk_end() - S.tsent); S.tsent = thk_end(); }
+                S.phase = 2; S.lstrip = 1; return;
+            }
+            if (sp) return;
+            while (!S.thk.n && l && *p == '\n') p++, l--;   // lstrip('\n')
+            bput(&S.thk, p, l);
+            if (S.stream) {
+                size_t w = utf8_whole(S.thk.p, S.thk.n), we = thk_end(); if (w > we) w = we;
+                if (w > S.tsent) { emit_thinking(S.thk.p + S.tsent, w - S.tsent); S.tsent = w; }
+            }
+            return;
+        }
+        if (!sp) S.phase = 2;   // no think block: all content
+    }
+    if (S.lstrip) { while (l && *p == '\n') p++, l--; if (!l) return; S.lstrip = 0; }
     int call = S.tools && tok_is_special(e->tok, t) && ((l == 11 && !memcmp(p, "<tool_call>", 11)) || (l == 12 && !memcmp(p, "</tool_call>", 12)));
     if (tok_is_special(e->tok, t) && !call) return;   // EOS / <|im_end|> and other control tokens are not text
     if (call && S.tpos < 0) S.tpos = (int)S.text.n;
@@ -290,8 +323,13 @@ static const char *TOOLS_HEAD = "# Tools\n\nYou may call one or more functions t
 static const char *TOOLS_TAIL = "\n</tools>\n\nFor each function call, return a json object with function name and arguments "
     "within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n";
 // Qwen3's chat template (non-thinking generation prompt). NULL, or the error.
-static const char *render(Buf *conv, const J *msgs, const J *tools) {
-    const J *m = msgs->kid; Buf c = {0};
+static const char *render(Buf *conv, const J *msgs, const J *tools, int think) {
+    const J *m = msgs->kid, *lq = NULL; Buf c = {0};
+    for (const J *x = m; x; x = x->next) {   // the last user query (not a tool_response wrapper): ns.last_query_index
+        const char *r = jstr(x, "role"), *ct = jstr(x, "content");
+        if (r && !strcmp(r, "user") && ct && !(!strncmp(ct, "<tool_response>", 15) && strlen(ct) >= 16 && !strcmp(ct + strlen(ct) - 16, "</tool_response>"))) lq = x;
+    }
+    int after = 0;   // past the last user query (with none, nothing is)
     if (given(tools)) {
         if (tools->t != 4) return "tools: an array is required";
         bstr(conv, "<|im_start|>system\n");
@@ -317,8 +355,28 @@ static const char *render(Buf *conv, const J *msgs, const J *tools) {
             bstr(conv, "\n<tool_response>\n"); bstr(conv, txt); bstr(conv, "\n</tool_response>");
             if (!nrole || strcmp(nrole, "tool")) bstr(conv, "<|im_end|>\n");
         } else if (!strcmp(role, "assistant")) {
-            txt = strip_think(txt);
-            bstr(conv, "<|im_start|>assistant\n"); bstr(conv, txt);
+            // the template's reasoning_content: the field (Ollama's "thinking" too), else the part of the content
+            // before </think>; with the field, the content is kept whole
+            const char *rf = jstr(m, "reasoning_content"); if (!rf) rf = jstr(m, "thinking");
+            Buf rs = {0};
+            if (rf) bstr(&rs, rf);
+            else if (strstr(txt, "</think>")) {
+                const char *e = strstr(txt, "</think>"), *s0 = txt;
+                for (const char *q = txt; (q = strstr(q, "<think>")) && q < e; q += 7) s0 = q + 7;
+                while (e > s0 && e[-1] == '\n') e--;
+                while (s0 < e && *s0 == '\n') s0++;
+                bput(&rs, s0, e - s0);
+                txt = strip_think(txt);
+            }
+            bstr(conv, "<|im_start|>assistant\n");
+            if (after && (!m->next || (rs.n && rs.p[0]))) {
+                const char *r0 = rs.p ? rs.p : "", *r1 = r0 + rs.n;
+                while (*r0 == '\n') r0++;
+                while (r1 > r0 && r1[-1] == '\n') r1--;
+                bstr(conv, "<think>\n"); bput(conv, r0, r1 - r0); bstr(conv, "\n</think>\n\n");
+                const char *t2 = txt; while (*t2 == '\n') t2++; bstr(conv, t2);
+            } else bstr(conv, txt);
+            free(rs.p);
             J *tc = jget(m, "tool_calls"); int k = 0;
             for (J *x = tc && tc->t == 4 ? tc->kid : NULL; x; x = x->next, k++) {
                 J *f = jget(x, "function"); if (!f) f = x;
@@ -332,9 +390,10 @@ static const char *render(Buf *conv, const J *msgs, const J *tools) {
             bstr(conv, "<|im_end|>\n");
         } else { bstr(conv, "<|im_start|>"); bstr(conv, role); bstr(conv, "\n"); bstr(conv, txt); bstr(conv, "<|im_end|>\n"); }
         prev = role;
+        if (m == lq) after = 1;
     }
     free(c.p);
-    bstr(conv, "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    bstr(conv, think ? "<|im_start|>assistant\n" : "<|im_start|>assistant\n<think>\n\n</think>\n\n");
     return NULL;
 }
 // the reply's tool calls (each <tool_call>{"name": ..., "arguments": {...}}</tool_call> that parses), as Ollama's or
@@ -383,15 +442,17 @@ static void handle(int fd, const char *method, const char *path, const char *bod
     if (strcmp(method, "POST") || api < 0) { reply_error(fd, 404, "not found"); return; }
     J *req = jparse(body);
     if (!req || req->t != 5) { jfree(req); reply_error(fd, 400, "invalid JSON body"); return; }
-    if (given(jget(req, "images")) || given(jget(req, "format")) || given(jget(req, "response_format")) || jbool(req, "think", 0)) {
-        jfree(req); reply_error(fd, 400, "qe --listen: images, format and think are not supported"); return;
+    if (given(jget(req, "images")) || given(jget(req, "format")) || given(jget(req, "response_format"))) {
+        jfree(req); reply_error(fd, 400, "qe --listen: images and format are not supported"); return;
     }
+    int think = jbool(req, "think", 0);   // Qwen3's thinking mode: the reasoning comes back as "thinking"
+    if (think && api == OPENAI_CHAT) { jfree(req); reply_error(fd, 400, "think: use /api/chat or /api/generate"); return; }
     J *tools = jget(req, "tools");
     if (api == OLLAMA_GEN && given(tools)) { jfree(req); reply_error(fd, 400, "/api/generate: tools need /api/chat"); return; }
     Buf conv = {0};
     if (api != OLLAMA_GEN) {
         J *m = jget(req, "messages");
-        const char *err = !m || m->t != 4 ? "messages: an array is required" : render(&conv, m, tools);
+        const char *err = !m || m->t != 4 ? "messages: an array is required" : render(&conv, m, tools, think);
         if (err) { free(conv.p); jfree(req); reply_error(fd, 400, err); return; }
     } else {
         const char *pr = jstr(req, "prompt"), *sys = jstr(req, "system");
@@ -399,7 +460,8 @@ static void handle(int fd, const char *method, const char *path, const char *bod
         if (jbool(req, "raw", 0)) bstr(&conv, pr);
         else {
             if (sys) { bstr(&conv, "<|im_start|>system\n"); bstr(&conv, sys); bstr(&conv, "<|im_end|>\n"); }
-            bstr(&conv, "<|im_start|>user\n"); bstr(&conv, pr); bstr(&conv, "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
+            bstr(&conv, "<|im_start|>user\n"); bstr(&conv, pr);
+            bstr(&conv, think ? "<|im_end|>\n<|im_start|>assistant\n" : "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
         }
     }
     // options: Ollama's defaults; on /v1 the OpenAI fields at the top level, temperature and top_p 1 by default (as
@@ -443,6 +505,7 @@ static void handle(int fd, const char *method, const char *path, const char *bod
     if (gen_n < 1) { free(mcopy); reply_error(fd, 400, "the prompt fills the context (raise --ctx)"); return; }
     int np0 = 0; while (np0 < S.nkv && np0 < np - 1 && S.kv[np0] == S.p[np0]) np0++;   // the last prompt token always runs
     S.fd = fd; S.stream = stream; S.failed = 0; S.text.n = 0; S.sent = 0; S.model = mcopy; S.api = api; S.tpos = -1; S.nstop = nstop; S.hit = 0;
+    S.think = think; S.phase = 0; S.lstrip = 0; S.thk.n = 0; S.tsent = 0; if (S.thk.p) S.thk.p[0] = 0;
     S.created = (long)time(NULL); snprintf(S.id, sizeof S.id, "chatcmpl-%08x%06x", (unsigned)rand(), (unsigned)S.created & 0xffffff);
     if (S.text.p) S.text.p[0] = 0;
     if (stream) {
@@ -467,6 +530,9 @@ static void handle(int fd, const char *method, const char *path, const char *bod
     size_t whole = S.text.n ? utf8_whole(S.text.p, S.text.n) : 0;   // a cut inside a character: U+FFFD for its bytes
     if (whole < S.text.n) { S.text.n = whole; bput(&S.text, "\xEF\xBF\xBD", 3); }
     if (!S.text.p) bstr(&S.text, "");
+    whole = S.thk.n ? utf8_whole(S.thk.p, S.thk.n) : 0;
+    if (whole < S.thk.n) { S.thk.n = whole; bput(&S.thk, "\xEF\xBF\xBD", 3); }
+    size_t te = thk_end();
     // the reply: text before the first tool call (trailing whitespace dropped when calls follow), then the calls
     Buf calls = {0}; int ncall = S.tpos >= 0 ? tool_calls(&calls, S.text.p + S.tpos, oa) : 0;
     size_t cl = S.tpos >= 0 ? (size_t)S.tpos : S.text.n;
@@ -475,6 +541,7 @@ static void handle(int fd, const char *method, const char *path, const char *bod
     const char *fin = ncall ? "tool_calls" : eos || S.hit ? "stop" : "length";
     Buf b = {0};
     if (stream) {
+        if (te > S.tsent) emit_thinking(S.thk.p + S.tsent, te - S.tsent);
         if (cl > S.sent) emit(S.text.p + S.sent, cl - S.sent);
         if (ncall) {
             head(&b);
@@ -498,9 +565,13 @@ static void handle(int fd, const char *method, const char *path, const char *bod
     } else {
         if (api == OLLAMA_CHAT) {
             bstr(&b, "\"message\":{\"role\":\"assistant\",\"content\":"); bjson(&b, ct, ctl);
+            if (te && !stream) { bstr(&b, ",\"thinking\":"); bjson(&b, S.thk.p, te); }
             if (ncall && !stream) { bstr(&b, ",\"tool_calls\":"); bput(&b, calls.p, calls.n); }
             bstr(&b, "},");
-        } else { bstr(&b, "\"response\":"); bjson(&b, ct, ctl); bstr(&b, ","); }
+        } else {
+            bstr(&b, "\"response\":"); bjson(&b, ct, ctl); bstr(&b, ",");
+            if (te && !stream) { bstr(&b, "\"thinking\":"); bjson(&b, S.thk.p, te); bstr(&b, ","); }
+        }
         bfmt(&b, "\"done\":true,\"done_reason\":\"%s\",\"total_duration\":%lld,\"load_duration\":0,\"prompt_eval_count\":%d,"
              "\"prompt_eval_duration\":%lld,\"eval_count\":%d,\"eval_duration\":%lld}", eos || ncall || S.hit ? "stop" : "length", tot, np - np0,
              (long long)(tp * 1e9), got, (long long)(td * 1e9));

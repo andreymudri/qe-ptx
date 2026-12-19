@@ -632,6 +632,12 @@ disconnects, the generation ends after the current step. `--ctx` (default 8,192)
 Stop strings (`options.stop`, OpenAI's `stop` as a string or an array, up to 16) end the reply before their first
 occurrence, with done_reason / finish_reason `stop`. When streaming, a tail that could still become one is held back.
 Tokens that a speculative step accepted after the stop are dropped. Stop strings apply to text before a tool call.
+`"think": true` on `/api/chat` and `/api/generate` (Qwen3's thinking mode) ends the prompt at
+`<|im_start|>assistant\n`, with no empty think block. The text between the `<think>` and `</think>` tokens comes back
+as `thinking` (streamed as thinking chunks), with its newlines trimmed as the template does. The content follows with
+its leading newlines dropped. History follows the whole template: an assistant message after the last user query
+(a tool loop), or the last message, keeps its reasoning (`thinking`, `reasoning_content`, or the content before
+`</think>`); earlier ones drop it. `/v1` refuses `think`.
 Tools (function calling, 2026-12-19) work on `/api/chat` and on OpenAI's `POST /v1/chat/completions` (with
 `GET /v1/models`; SSE streaming ending in `data: [DONE]`, `stream_options.include_usage`, `max_tokens`, and top-level
 sampling fields, temperature and top_p 1 by default as in Ollama's OpenAI layer). Rendering follows Qwen3's template:
@@ -692,6 +698,12 @@ equal the CLI's text:
   first one, on both APIs, streamed and not; one whose prefix appears but which never completes leaves the reply
   whole. With `--draft` too. Streaming without the hold-back, or keeping the tokens a speculative step accepted
   after the stop, each fails a check;
+- `think` on both endpoints (1,391 characters of reasoning, then "42"), and cut by `num_predict` 25 inside the
+  reasoning: the CLI's `--ids` place `</think>`, and its text for the tokens before it is the reasoning, the rest the
+  content; streamed equals non-streamed. Not detecting `</think>` (all text then lands in `thinking`) fails it, which
+  an earlier, whitespace-only comparison missed. Prompts with reasoning in the history (a tool loop, a two-step loop
+  whose first call has none, a last assistant message, `reasoning_content` with a `</think>` kept in the content,
+  reasoning before the query), with and without `think`, equal a port of the whole jinja byte for byte;
 - the server with `--draft`.
 Streamed chunks must parse as NDJSON whose UTF-8 concatenation (Chinese, Japanese, Russian and Arabic text) equals
 the non-streamed reply, and a streamed tool call equals the non-streamed one with no content. Bad JSON, images,
