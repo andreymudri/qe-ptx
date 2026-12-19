@@ -688,8 +688,10 @@ equal the CLI's text:
 - the server with `--draft`.
 Streamed chunks must parse as NDJSON whose UTF-8 concatenation (Chinese, Japanese, Russian and Arabic text) equals
 the non-streamed reply, and a streamed tool call equals the non-streamed one with no content. Bad JSON, images,
-`tools` on `/api/generate`, `response_format` and unknown paths are refused. Not covered: replies with several calls,
-or with text before a call (streamed, a newline before the call can already be sent; non-streamed, it is trimmed). Keeping the previous graphs when the options
+`tools` on `/api/generate`, `response_format` and unknown paths are refused.
+A reply with text before its call, and one with three calls, equal the CLI's output on both APIs, streamed and not.
+The first found a bug: streaming had already sent the newline before `<tool_call>`, which the non-streamed reply
+trims; with tools, trailing whitespace is now held back until the next text or the end. Keeping the previous graphs when the options
 change fails three of the checks.
 
 ## Energy: clocks and power limits (`bench/power_sweep.sh`, `results/power.json`)

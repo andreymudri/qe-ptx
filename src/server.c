@@ -246,6 +246,7 @@ static void on_tok(Engine *e, int t) {
     bput(&S.text, p, l);
     if (!S.stream) return;
     size_t w = S.tpos >= 0 ? (size_t)S.tpos : utf8_whole(S.text.p, S.text.n);   // whole UTF-8 characters, no tool calls
+    if (S.tools) while (w > S.sent && (S.text.p[w - 1] == '\n' || S.text.p[w - 1] == ' ')) w--;   // trimmed if a call follows
     if (w > S.sent) { emit(S.text.p + S.sent, w - S.sent); S.sent = w; }
 }
 

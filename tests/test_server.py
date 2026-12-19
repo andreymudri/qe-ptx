@@ -183,6 +183,26 @@ try:
     scalls = [{"name": c["function"]["name"], "arguments": c["function"]["arguments"]} for o2 in objs for c in o2["message"].get("tool_calls", [])]
     check("/api/chat tools streamed: == non-streamed, no content, done last",
           scalls == calls and "".join(o2["message"]["content"] for o2 in objs) == "" and objs[-1]["done"] and not any(o2["done"] for o2 in objs[:-1]))
+    # text before a call, and three calls in one reply (Ollama and OpenAI, streamed and not): content + calls == the
+    # CLI's text (markers are not printed; whitespace ignored), streamed == non-streamed, OpenAI index and ids per call
+    def flat(content, cs): return re.sub(r"\s", "", content + "".join(json.dumps(c) for c in cs))
+    for q, ncall in [("Before calling any tool, first tell me in one sentence what you are going to do. Then get the weather in Paris.", 1),
+                     ("What's the weather in Paris and in Tokyo, and the time in Tokyo?", 3)]:
+        mq = [tm[0], {"role": "user", "content": q}]
+        st, b = s.post("/api/chat", {"messages": mq, "tools": TOOLS, "stream": False, "options": dict(GREEDY, num_predict=150)})
+        m = json.loads(b)["message"]; cs = [{"name": c["function"]["name"], "arguments": c["function"]["arguments"]} for c in m.get("tool_calls", [])]
+        objs = [json.loads(l) for l in s.post("/api/chat", {"messages": mq, "tools": TOOLS, "options": dict(GREEDY, num_predict=150)})[1].decode().splitlines()]
+        scs = [{"name": c["function"]["name"], "arguments": c["function"]["arguments"]} for o2 in objs for c in o2["message"].get("tool_calls", [])]
+        st, b = s.post("/v1/chat/completions", {"messages": mq, "tools": TOOLS, "temperature": 0, "repeat_penalty": 1, "max_tokens": 150, "stream": True})
+        ev = [json.loads(l[6:]) for l in b.decode().split("\n\n") if l.startswith("data: {")]
+        otc = [c for e in ev for c in e["choices"][0]["delta"].get("tool_calls", [])]
+        ocs = [{"name": c["function"]["name"], "arguments": json.loads(c["function"]["arguments"])} for c in otc]
+        otext = "".join(e["choices"][0]["delta"].get("content") or "" for e in ev)
+        expect(f"tools, {len(cs)} call(s) after {len(m['content'])} chars of text: == the CLI, streamed == non-streamed (Ollama, OpenAI)",
+               render_tools(mq, TOOLS), [], 150, flat(m["content"], cs),
+               len(cs) == ncall and (ncall > 1 or m["content"]) and "".join(o2["message"]["content"] for o2 in objs) == m["content"] and scs == cs
+               and otext == m["content"] and ocs == cs and [c["index"] for c in otc] == list(range(ncall)) and len({c["id"] for c in otc}) == ncall,
+               lambda want, got: re.sub(r"\s", "", want) == got)
     # tools without a system message first, and a system message later: the rendered prompt == the template's
     for name, mm in [("no system message", [tm[1]]), ("a later system message", [tm[1], {"role": "system", "content": "Be brief."}, tm[1]])]:
         s.post("/api/chat", {"messages": mm, "tools": TOOLS, "stream": False, "options": dict(GREEDY, num_predict=1)})
