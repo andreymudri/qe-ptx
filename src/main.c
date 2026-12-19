@@ -87,9 +87,37 @@ static void sappend(char **b, size_t *n, size_t *cap, const char *p, size_t l) {
     if (*n + l + 1 > *cap) { *cap = 2 * (*n + l + 1); *b = realloc(*b, *cap); }
     memcpy(*b + *n, p, l); *n += l; (*b)[*n] = 0;
 }
-static int chat_run(Engine *e, const char *const *msgs, int nmsg, int n, int ctx, int ids) {
+// The draft model for the speculative steps (output unchanged: the target verifies), sized for prompts of up to np
+// tokens (it sees the last dwin of them) and n generated; on failure the run continues without it.
+static void draft_load(Engine *e, const char *draft, int np, int n) {
+    static Engine dr;
+    if (getenv("QE_NOSPEC")) return;
+    e->dwin = getenv("QE_DWIN") && atoi(getenv("QE_DWIN")) > 0 ? atoi(getenv("QE_DWIN")) : 1024;
+    int dctx = (np < e->dwin ? np : e->dwin) + n + 16;
+    struct stat sb; size_t fr0, tot0;
+    engine_upload_join(e);   // the loader's job list is shared
+    CK(cuMemGetInfo(&fr0, &tot0));
+    // weights (<= the file) + f16 K/V (2 x 28 layers x 2 KB per position for qwen3 0.6B; 64 layers bound it)
+    // + context and activations
+    size_t need = stat(draft, &sb) ? 0 : (size_t)sb.st_size + (size_t)dctx * 64 * 4096 + ((size_t)320 << 20);
+    if (!need || fr0 < need) { fprintf(stderr, "[qe] --draft: %s; continuing without it\n", need ? "not enough free VRAM" : "cannot stat the model"); return; }
+    int res = qe_resident; qe_resident = 0; qe_pin_embd = 1; qe_share_cu = &e->cu;
+    int bad = engine_load(&dr, draft, 0, 1);
+    qe_resident = res; qe_pin_embd = 0; qe_share_cu = NULL;
+    if (!bad && dr.w.c.vocab != e->w.c.vocab) bad = 1, fprintf(stderr, "[qe] --draft: vocabulary differs\n");
+    if (!bad) bad = engine_ctx(&dr, dctx);
+    if (!bad) engine_upload_join(&dr);
+    cu_use(&e->cu);
+    if (bad) fprintf(stderr, "[qe] --draft: not loaded; continuing without it\n");
+    else e->draft = &dr;
+    // 1..7 drafts: a speculative step verifies at most 8 rows (SPEC_LONG)
+    e->dk = getenv("QE_DK") ? atoi(getenv("QE_DK")) : 4; e->dk = e->dk < 1 ? 1 : e->dk > 7 ? 7 : e->dk;
+}
+
+static int chat_run(Engine *e, const char *const *msgs, int nmsg, int n, int ctx, int ids, const char *draft) {
     if (engine_ctx(e, ctx)) return 1;
     ctx = e->ctx;
+    if (draft) draft_load(e, draft, ctx, n);   // sized for the longest window; each turn prefills it again
     int *p = malloc(sizeof(int) * ctx), *kv = malloc(sizeof(int) * ctx), *out = malloc(sizeof(int) * (n + 1)), nkv = 0;
     char *conv = NULL, *line = NULL; size_t cl = 0, cc = 0, lcap = 0;
     sappend(&conv, &cl, &cc, "", 0);
@@ -166,12 +194,12 @@ int main(int argc, char **argv) {
             return 2;
         }
     }
-    if (chatm && (batch > 1 || raw || draft || bench)) { fprintf(stderr, "--chat excludes --batch, --raw, --draft and --bench\n"); return 2; }
+    if (chatm && (batch > 1 || raw || bench)) { fprintf(stderr, "--chat excludes --batch, --raw and --bench\n"); return 2; }
     if (!nprompts && !chatm) prompts[nprompts++] = "Hello! Who are you?";
     if (minp < 0 || minp > 1) { fprintf(stderr, "--min-p must be in 0..1\n"); return 2; }
     if (topk < 0 || !(topp > 0 && topp <= 1)) { fprintf(stderr, "--top-k must be >= 0 and --top-p in (0, 1]\n"); return 2; }
     if (batch < 1 || batch > 64) { fprintf(stderr, "--batch must be 1..64\n"); return 2; }
-    if (draft && (batch > 1 || nprompts > 1)) fprintf(stderr, "[qe] --draft: single stream only; ignored\n");
+    if (draft && !chatm && (batch > 1 || nprompts > 1)) fprintf(stderr, "[qe] --draft: single stream only; ignored\n");
     if (serve) {
         if (qe_resident) { fprintf(stderr, "--serve and --attach exclude each other\n"); return 2; }
         qe_resident = 1;
@@ -193,37 +221,13 @@ int main(int argc, char **argv) {
     }
     const int cap = yarn * QE_YARN_ORIG > QE_CTX_MAX ? (int)(yarn * QE_YARN_ORIG) : QE_CTX_MAX;
     size_t fr, tot;
-    if (chatm) return chat_run(&e, prompts, nprompts, n, ctx ? ctx : 4096, ids);
+    if (chatm) return chat_run(&e, prompts, nprompts, n, ctx ? ctx : 4096, ids, draft);
     if (batch == 1 && nprompts == 1) {
         int *p = malloc(sizeof(int) * cap), *out = malloc(sizeof(int) * (n + 1));
         char *text = chat(prompts[0], raw);
         int np = tok_encode(e.tok, text, 1, p, cap);
         if (engine_ctx(&e, ctx ? ctx : (np + n < cap ? np + n : cap))) return 1;
-        static Engine dr;
-        if (draft && !getenv("QE_NOSPEC")) {   // draft model for the speculative steps (output unchanged: the target verifies)
-            e.dwin = getenv("QE_DWIN") && atoi(getenv("QE_DWIN")) > 0 ? atoi(getenv("QE_DWIN")) : 1024;
-            int dctx = (np < e.dwin ? np : e.dwin) + n + 16;
-            struct stat sb; size_t fr0, tot0;
-            engine_upload_join(&e);   // the loader's job list is shared
-            CK(cuMemGetInfo(&fr0, &tot0));
-            // weights (<= the file) + f16 K/V (2 x 28 layers x 2 KB per position for qwen3 0.6B; 64 layers bound it)
-            // + context and activations
-            size_t need = stat(draft, &sb) ? 0 : (size_t)sb.st_size + (size_t)dctx * 64 * 4096 + ((size_t)320 << 20);
-            if (!need || fr0 < need) fprintf(stderr, "[qe] --draft: %s; continuing without it\n", need ? "not enough free VRAM" : "cannot stat the model");
-            else {
-                int res = qe_resident; qe_resident = 0; qe_pin_embd = 1; qe_share_cu = &e.cu;
-                int bad = engine_load(&dr, draft, 0, 1);
-                qe_resident = res; qe_pin_embd = 0; qe_share_cu = NULL;
-                if (!bad && dr.w.c.vocab != e.w.c.vocab) bad = 1, fprintf(stderr, "[qe] --draft: vocabulary differs\n");
-                if (!bad) bad = engine_ctx(&dr, dctx);
-                if (!bad) engine_upload_join(&dr);
-                cu_use(&e.cu);
-                if (bad) fprintf(stderr, "[qe] --draft: not loaded; continuing without it\n");
-                else e.draft = &dr;
-                // 1..7 drafts: a speculative step verifies at most 8 rows (SPEC_LONG)
-                e.dk = getenv("QE_DK") ? atoi(getenv("QE_DK")) : 4; e.dk = e.dk < 1 ? 1 : e.dk > 7 ? 7 : e.dk;
-            }
-        }
+        if (draft) draft_load(&e, draft, np, n);
         double tp, td;
         if (getenv("QE_TOP2") || getenv("QE_LOGITS")) setenv("QE_NOSPEC", "1", 1);   // the logits buffer then holds the last token's row
         int got = engine_generate(&e, p, 0, np, n, !bench, out, &tp, &td, bench ? NULL : print_tok);

@@ -43,4 +43,18 @@ for i, p in enumerate(PROMPTS):
 a = qe(PROMPTS[1], 200, {}, ["--draft", DRAFT], bench=False)[0]
 b = qe(PROMPTS[1], 200, {"QE_NOSPEC": "1"}, bench=False)[0]
 check("prompt 1 streamed text", a == b and len(a) > 100)
+# --chat with the draft: each turn prefills the draft's window again (QE_DWIN=64: it shifts between turns), and every
+# turn's ids must equal the chat without speculation; the draft must be used and accepted in the later turns too
+def chat(env, extra=()):
+    e = {k: v for k, v in os.environ.items() if not k.startswith("QE_D") and k != "QE_NOSPEC"}; e.update(env)
+    r = subprocess.run([os.path.join(ROOT, "qe"), "--chat", "--ids", "-n", "120", "-p", PROMPTS[1], "-p", PROMPTS[2],
+                        "-p", "Now explain the C version line by line."] + list(extra), capture_output=True, text=True,
+                       cwd=ROOT, check=True, env=e)
+    return [l for l in r.stdout.splitlines() if l.startswith("ids:")], r.stderr
+for name, env in [("default", {}), ("every round, window 64", {"QE_DALWAYS": "1", "QE_DWIN": "64"})]:
+    got, err = chat(dict(env, QE_SPECSTAT="1"), ["--draft", DRAFT])
+    ref, _ = chat({"QE_NOSPEC": "1"})
+    acc = [int(m) for m in re.findall(r"draft model: \d+ steps, \d+ drafts, (\d+) accepted", err)]
+    check(f"--chat, {name}: 3 turns == without speculation, drafts accepted per turn {acc}",
+          got == ref and len(ref) == 3 and len(acc) == 3 and min(acc[1:]) >= 1)
 sys.exit(1 if fails else 0)

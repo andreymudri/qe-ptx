@@ -650,11 +650,11 @@ static CUgraphExec prefill_pair_graph(Engine *e, int w) {
 static int pair_on(void) { static int v = -1; if (v < 0) v = !getenv("QE_NOPAIR"); return v; }
 static int faw_pos(void) { static int v = -1; if (v < 0) v = getenv("QE_FAW_POS") ? atoi(getenv("QE_FAW_POS")) : 2048; return v; }
 
-// capture the prefill graphs that prefill() will use for npre rows, outside any timing
-static void prefill_capture(Engine *e, int npre) {
+// capture the prefill graphs that prefill() will use for npre rows from position j0, outside any timing
+static void prefill_capture(Engine *e, int j0, int npre) {
     if (npre >= PF_ROWS) prefill_graph(e, PF_ROWS);
     if (npre >= 2 * PF_ROWS && pair_on() && (!e->cu.asc || e->cu.fa)) prefill_pair_graph(e, 0);
-    if (npre >= faw_pos() + 2 * PF_ROWS && pair_on() && e->cu.fa) prefill_pair_graph(e, 1);
+    if (npre >= 2 * PF_ROWS && j0 + npre >= faw_pos() + 2 * PF_ROWS && pair_on() && e->cu.fa) prefill_pair_graph(e, 1);
     if (npre % PF_ROWS) prefill_graph(e, prefill_rows(npre % PF_ROWS));
 }
 // Pipelined load (engine_load returned while the weights upload): the first PF_PIPE chunks run un-captured, layer by
@@ -1032,7 +1032,7 @@ int engine_generate(Engine *e, const int *prompt, int np0, int np, int n_gen, in
     // pipelined load: the last prompt token rides in the first prefill chunk, so the first token waits for the last
     // layer and the head after the upload, not for a whole decode pass (prefill rows are bit-identical to steps)
     int fold = e->up && !np0 && np <= PF_PIPE * PF_ROWS && !getenv("QE_PROFILE") && !getenv("QE_NOFOLD");
-    if (!fold) prefill_capture(e, np - 1 - np0);
+    if (!fold) prefill_capture(e, np0, np - 1 - np0);
     if (getenv("QE_PROFILE")) engine_upload_join(e);
     if (getenv("QE_PROFILE")) { cu_h2d(e->state, st, 16); prof_step(e, 1); cu_h2d(e->state, st, 16); }
     CUevent ev0, ev1, ev2; CK(cuEventCreate(&ev0, 0)); CK(cuEventCreate(&ev1, 0)); CK(cuEventCreate(&ev2, 0));
@@ -1293,7 +1293,7 @@ void engine_generate_batch(Engine *e, int B, const int *const *prompts, const in
     for (int v = 0; v < nlev; v++) {   // capture every level's prefill graphs outside the timing
         int rows = 0;
         for (int s = 0; s < Bg; s++) if (lev[s] == v) rows += pn[s] - 1 - j0[s];
-        prefill_capture(e, rows);
+        prefill_capture(e, 0, rows);
     }
 
     if (getenv("QE_PROFILE")) {   // one step with every row at position QE_PROFILE_POS (default 128)

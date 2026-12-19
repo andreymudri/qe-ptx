@@ -570,7 +570,11 @@ renders history), tokenizes it, keeps the longest token prefix the KV cache alre
 (`engine_generate`'s `np0`: `prefill()` starts each sequence at a given position). Prefill rows equal steps bit for bit,
 so a turn's reply is the one a fresh `--raw` run of the rendered conversation gives, token for token. The context
 (`--ctx`, default 4,096; the f16 → int8 → 4-bit fallback applies) holds the whole conversation, and a turn that no longer
-fits ends it with a message. `--draft`, `--batch` and `--bench` are not combined with it.
+fits ends it with a message. `--batch` and `--bench` are not combined with it. With `--draft`, each turn prefills the
+draft's window (its last 1,024 tokens) again, ~40 ms; the ids stay those without speculation (`tests/test_draft.py`,
+also with the window at 64 so that it shifts between turns). On the conversation below, with 120-token replies
+(summary, a C function, the same in Python), turns 2 and 3 decode at 98.9 / 102.2 tok/s without the draft and
+145.9 / 139.3 with it, the same ids.
 
 Measured with a 4,555-token first message (the first 12 KB of this report) and two short follow-ups, 60 tokens each:
 
