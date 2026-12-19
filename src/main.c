@@ -106,7 +106,12 @@ static void draft_load(Engine *e, const char *draft, int np, int n) {
     // + context and activations
     size_t need = stat(draft, &sb) ? 0 : (size_t)sb.st_size + (size_t)dctx * 64 * 4096 + ((size_t)320 << 20);
     if (!need || fr0 < need) { fprintf(stderr, "[qe] --draft: %s; continuing without it\n", need ? "not enough free VRAM" : "cannot stat the model"); return; }
-    int res = qe_resident; qe_resident = 0; qe_pin_embd = 1; qe_share_cu = &e->cu;
+    // its token_embd (128 MB for qwen3 0.6B) goes to VRAM when that fits beside the rest (resident-arena load: host RSS
+    // -122 MB, decode the same), else to mapped pinned host memory as before (QE_DRAFT_PIN forces that)
+    GGUF hg; size_t eb = 0;
+    if (!gguf_open(&hg, draft)) { const GTensor *t = gguf_tensor(&hg, "token_embd.weight"); eb = t ? t->nbytes : 0; gguf_close(&hg); }
+    int vram = eb && fr0 >= need + eb && !getenv("QE_DRAFT_PIN");
+    int res = qe_resident; qe_resident = vram; qe_pin_embd = 1; qe_share_cu = &e->cu;
     int bad = engine_load(&dr, draft, 0, 1);
     qe_resident = res; qe_pin_embd = 0; qe_share_cu = NULL;
     if (!bad && dr.w.c.vocab != e->w.c.vocab) bad = 1, fprintf(stderr, "[qe] --draft: vocabulary differs\n");

@@ -2,7 +2,7 @@
 """Draft-model speculation (--draft) must give exactly the plain greedy output (QE_NOSPEC=1): ids with --bench, and the
 streamed text without it. QE_DALWAYS=1 drafts with the model in every round without an in-text match (no rate choice),
 QE_DWIN=16 shifts the draft's window (it sees the last 16 prompt tokens), QE_DCHAIN=1 catches the draft up one step per
-position instead of in one prefill step. The draft's acceptance (QE_SPECSTAT) must stay high: a wrong draft forward
+position instead of in one prefill step, QE_DRAFT_PIN=1 keeps its token_embd in pinned host memory (else in VRAM). The draft's acceptance (QE_SPECSTAT) must stay high: a wrong draft forward
 pass (e.g. a kernel race on its shapes) keeps the output exact but drops the acceptance to ~0.
 The draft model: $QE_DRAFT_MODEL (default build/draft/Qwen3-0.6B-Q4_K_M.gguf); skipped when missing."""
 import os, re, subprocess, sys
@@ -26,7 +26,8 @@ def check(name, ok):
     fails += not ok
     print(f"{name}: {'ok' if ok else 'FAIL'}")
 cases = [("default", {}, []), ("every round, window 16", {"QE_DALWAYS": "1", "QE_DWIN": "16"}, []),
-         ("every round, chained catch-up", {"QE_DALWAYS": "1", "QE_DCHAIN": "1"}, []), ("--kv8", {}, ["--kv8"])]
+         ("every round, chained catch-up", {"QE_DALWAYS": "1", "QE_DCHAIN": "1"}, []), ("--kv8", {}, ["--kv8"]),
+         ("every round, its token_embd in pinned host memory", {"QE_DALWAYS": "1", "QE_DRAFT_PIN": "1"}, [])]
 for i, p in enumerate(PROMPTS):
     ref = ids(qe(p, 200, {"QE_NOSPEC": "1"})[0])
     ref8 = ids(qe(p, 200, {"QE_NOSPEC": "1"}, ["--kv8"])[0])
@@ -40,6 +41,10 @@ for i, p in enumerate(PROMPTS):
             m = re.search(r"draft model: (\d+) steps, (\d+) drafts, (\d+) accepted", err)
             ok = m is not None and int(m.group(1)) > 10 and int(m.group(3)) >= 0.2 * int(m.group(2))
             check(f"prompt {i} draft acceptance, {name} ({m.group(3) if m else '?'} of {m.group(2) if m else '?'})", ok)
+# the draft's token_embd (128 MB) sits in VRAM when it fits (the cases above, but QE_DRAFT_PIN): the host RSS drops
+rss = lambda env: int(re.search(r"RSS (\d+) MiB", qe(PROMPTS[0], 8, env, ["--draft", DRAFT])[1]).group(1))
+r_v, r_p = rss({}), rss({"QE_DRAFT_PIN": "1"})
+check(f"draft token_embd in VRAM: RSS {r_v} MiB vs {r_p} MiB pinned", r_p - r_v > 100)
 a = qe(PROMPTS[1], 200, {}, ["--draft", DRAFT], bench=False)[0]
 b = qe(PROMPTS[1], 200, {"QE_NOSPEC": "1"}, bench=False)[0]
 check("prompt 1 streamed text", a == b and len(a) > 100)

@@ -431,7 +431,12 @@ Drafts per round, always drafting (bench prompts 0/1/2):
 Cost of the draft:
 - VRAM: +416 MiB at a 103-position context (weights, workspace, the draft's K/V). `main.c` checks free
   VRAM first and runs without the draft when it does not fit.
-- RSS: +310 MB (the draft's 127 MB token_embd pinned, its context).
+- RSS: +310 MB (the draft's 127 MB token_embd pinned, its context); since the shared context and one hardware queue,
+  +142 MB. The draft's token_embd now goes to VRAM when free VRAM holds it beside the draft's other needs (read from
+  its GGUF header; +122 MiB VRAM): RSS 268 → 146 MiB, decode 135.1 vs 134.7 tok/s, ids identical (9 runs each).
+  When it does not fit (e.g. `--kv4 --ctx 32000`) it stays pinned in host memory as before, so the draft loads at
+  the same contexts. `tests/test_draft.py` checks the RSS drop and runs the pinned path (`QE_DRAFT_PIN=1`) with its
+  acceptance.
 - Startup: spawn to exit with 2 tokens goes from 0.635 to 0.754 s (median of 5). The draft loads after the 8B's
   upload finishes, because the loader's job list is shared.
 
