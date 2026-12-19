@@ -875,6 +875,14 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
 
   Even its 2 × 2 shape ran 3.35 vs 3.25 s for the fixed kernel (3 runs each, the same session). The general row
   indexing costs registers. The kernel was kept as committed.
+- Where `attn_fa_w`'s time goes (2026-12-19, `build/fa_bench`, one 32-row prefill step at position 15,000; variants
+  that compute wrong output, timed only): shipped 617.7 µs (f16 cache) / 604.0 µs (int8); with the shared stores
+  but no global loads 553.2 / 538.2; with no staging (the prefetch registers then die, so ptxas likely drops the loads
+  too) 486.1 / 491.5; also without the two barriers 454.7 / 454.7. So up to 26% is the per-chunk staging phase, not
+  the math. The int8 dequantisation is not the cost (f16 loses as much). At 239 registers one CTA fits per SM, so
+  all 8 warps stage and wait together. The lead: double-buffer K and V in shared memory, one barrier per chunk.
+  Without padding that is 2 × 32 KB, exactly the 64 KB per-block limit, so the row tables (384 B) must leave shared
+  memory and the conflict-free padding must become an XOR swizzle. Not built yet.
 - B = 16 is 2.15× Ollama (Ollama's best point). The int8 tensor-core GEMM runs at B = 8, 16, 32 and 64 (other
   B use the matvec in groups of 4, 2 and 1 tokens). It reaches 8–20% of int8 peak: per 32-weight sub-block every
   output needs a float scale step (exact numerics), and its shared-memory scale loads and register pressure, not
