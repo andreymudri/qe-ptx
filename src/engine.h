@@ -54,7 +54,7 @@ typedef struct {
     // prefill pairs: the second chunk's residual stream, state, scratch, split-K workspace and stream (prefill_pair_graph)
     struct { CUdeviceptr x, q, k, v, att, gbuf, ubuf, state, ws, asc; Q8Buf hq, hx; CUstream st; CUevent evf, evk, evj; CUgraphExec g, gw; } p2;
     CUevent kv_rec, kv_wait;   // enqueue_layer: record after the K/V write / wait before attention (prefill pairs)
-    void *draft; int dk, dpos, doff, dwin;   // draft model (an Engine, single stream): dk drafts per step; dpos: its valid
+    void *draft; int dk, dpos, doff, dwin, dkept;   // draft model (an Engine, single stream): dk drafts per step; dpos: its valid
     // KV positions; it sees the history from doff on (the last dwin prompt tokens) at positions shifted by -doff
     CUevent *wev;   // [2 * layer]: around each layer's upload wait in the pipelined prefill (excluded from prefill time)
 } Engine;

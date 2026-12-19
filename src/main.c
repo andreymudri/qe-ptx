@@ -88,12 +88,12 @@ static void sappend(char **b, size_t *n, size_t *cap, const char *p, size_t l) {
     memcpy(*b + *n, p, l); *n += l; (*b)[*n] = 0;
 }
 // The draft model for the speculative steps (output unchanged: the target verifies), sized for prompts of up to np
-// tokens (it sees the last dwin of them) and n generated; on failure the run continues without it.
+// tokens (it sees the last dwin..1.25 dwin of them) and n generated; on failure the run continues without it.
 static void draft_load(Engine *e, const char *draft, int np, int n) {
     static Engine dr;
     if (getenv("QE_NOSPEC")) return;
     e->dwin = getenv("QE_DWIN") && atoi(getenv("QE_DWIN")) > 0 ? atoi(getenv("QE_DWIN")) : 1024;
-    int dctx = (np < e->dwin ? np : e->dwin) + n + 16;
+    int dctx = (np < e->dwin ? np : e->dwin + e->dwin / 4) + n + 16;   // the window: dwin..1.25 dwin tokens
     struct stat sb; size_t fr0, tot0;
     engine_upload_join(e);   // the loader's job list is shared
     CK(cuMemGetInfo(&fr0, &tot0));
@@ -148,14 +148,14 @@ static int chat_run(Engine *e, const char *const *msgs, int nmsg, int n, int ctx
         fflush(stdout);
         // K/V now holds the prompt and every generated token but the last (it was never fed back)
         memcpy(kv, p, sizeof(int) * np); memcpy(kv + np, out, sizeof(int) * (got - 1)); nkv = np + got - 1;
-        cl = hist; conv[cl] = 0;
+        cl = hist; conv[cl] = 0; char dk[32];
         for (int i = 0; i < got; i++) {
             if (tok_is_special(e->tok, out[i])) continue;
             int l; const char *s = tok_piece(e->tok, out[i], &l); sappend(&conv, &cl, &cc, s, l);
         }
         sappend(&conv, &cl, &cc, "<|im_end|>\n", 11);
-        fprintf(stderr, "[qe] turn %d: prompt %d tok (%d reused), prefill %.3f s | gen %d tok, %.2f tok/s\n",
-                t + 1, np, np0, tp, got, got > 1 ? (got - 1) / td : 0);
+        fprintf(stderr, "[qe] turn %d: prompt %d tok (%d reused%s), prefill %.3f s | gen %d tok, %.2f tok/s\n",
+                t + 1, np, np0, e->draft ? (snprintf(dk, sizeof dk, "; draft %d", e->dkept), dk) : "", tp, got, got > 1 ? (got - 1) / td : 0);
     }
     return 0;
 }

@@ -57,4 +57,14 @@ for name, env in [("default", {}), ("every round, window 64", {"QE_DALWAYS": "1"
     acc = [int(m) for m in re.findall(r"draft model: \d+ steps, \d+ drafts, (\d+) accepted", err)]
     check(f"--chat, {name}: 3 turns == without speculation, drafts accepted per turn {acc}",
           got == ref and len(ref) == 3 and len(acc) == 3 and min(acc[1:]) >= 1)
+# the draft's K/V kept between turns (its window offset stays 0 here): drafting in every round, the draft's drafts and
+# acceptances per turn must equal those of a draft that prefills its whole window every turn (QE_NODREUSE=1)
+stat = lambda err: re.findall(r"draft model: \d+ steps, \d+ drafts, \d+ accepted", err)
+got, err = chat({"QE_DALWAYS": "1", "QE_SPECSTAT": "1"}, ["--draft", DRAFT])
+ref, eref = chat({"QE_DALWAYS": "1", "QE_SPECSTAT": "1", "QE_NODREUSE": "1"}, ["--draft", DRAFT])
+kept = [int(k) for k in re.findall(r"; draft (\d+)\)", err)]
+reused = [int(k) for k in re.findall(r"\((\d+) reused;", err)]   # offset 0, the draft caught up: it keeps the same prefix
+check(f"--chat, draft K/V kept between turns {kept}: same drafts as prefilling it again",
+      got == ref and stat(err) == stat(eref) and len(stat(err)) == 3 and len(kept) == 3 and min(kept[1:]) > 0 and kept == reused
+      and re.findall(r"; draft (\d+)\)", eref) == ["0"] * 3)
 sys.exit(1 if fails else 0)

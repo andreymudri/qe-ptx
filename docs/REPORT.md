@@ -570,11 +570,17 @@ renders history), tokenizes it, keeps the longest token prefix the KV cache alre
 (`engine_generate`'s `np0`: `prefill()` starts each sequence at a given position). Prefill rows equal steps bit for bit,
 so a turn's reply is the one a fresh `--raw` run of the rendered conversation gives, token for token. The context
 (`--ctx`, default 4,096; the f16 → int8 → 4-bit fallback applies) holds the whole conversation, and a turn that no longer
-fits ends it with a message. `--batch` and `--bench` are not combined with it. With `--draft`, each turn prefills the
-draft's window (its last 1,024 tokens) again, ~40 ms; the ids stay those without speculation (`tests/test_draft.py`,
-also with the window at 64 so that it shifts between turns). On the conversation below, with 120-token replies
+fits ends it with a message. `--batch` and `--bench` are not combined with it. With `--draft`, the draft keeps its K/V
+of the common prefix too, while its window's offset stays. The offset now moves in steps of a quarter window, so the
+draft sees the last 1,024–1,279 tokens. When the offset moves, the draft prefills its whole window again. The ids
+stay those without speculation (`tests/test_draft.py`, also with a 64-token window that shifts every turn). Drafting
+in every round, the draft's drafts and acceptances per turn equal those of a draft that prefills its window every
+turn (`QE_NODREUSE=1`), and the kept count equals the target's reused count. Keeping the whole old window instead
+fails that check; keeping one position too many is caught only by the count, because one stale row did not change
+the draft's argmaxes. On the conversation below, with 120-token replies
 (summary, a C function, the same in Python), turns 2 and 3 decode at 98.9 / 102.2 tok/s without the draft and
-145.9 / 139.3 with it, the same ids.
+145.9 / 139.3 with it, the same ids. Keeping the draft's K/V: turn 3 (offset unchanged, 1,107 positions kept) drafting
+409 → 288 ms and decode 131.2 → 151.5 tok/s, the same drafts and ids; turn 2's offset moved (no gain).
 
 Measured with a 4,555-token first message (the first 12 KB of this report) and two short follow-ups, 60 tokens each:
 

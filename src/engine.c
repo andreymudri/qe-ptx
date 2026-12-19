@@ -1051,9 +1051,16 @@ int engine_generate(Engine *e, const int *prompt, int np0, int np, int n_gen, in
     }
     if (e->draft && n_gen > 1) {   // the draft model's K/V of positions 0..np-2
         Engine *D = e->draft; cu_use(&D->cu);
-        e->doff = np > e->dwin ? np - e->dwin : 0;   // RoPE scores depend on position differences: the shift is exact
-        const int *dp = prompt + e->doff; int dn = np - e->doff;
-        prefill(D, 1, &dp, &dn, NULL, NULL); D->dpos = dn - 1;
+        // RoPE scores depend on position differences: the shift is exact. It moves in steps of dwin / 4 (the draft sees
+        // dwin..1.25 dwin tokens), so a later call on the same history (--chat, np0 > 0) keeps the draft's K/V of the
+        // common prefix while the offset stays (QE_NODREUSE=1: prefill the whole window again)
+        int st4 = e->dwin / 4 > 0 ? e->dwin / 4 : 1, doff = np > e->dwin ? (np - e->dwin) / st4 * st4 : 0;
+        int keep = np0 > 0 && doff == e->doff && !getenv("QE_NODREUSE") ? np0 - doff : 0;
+        if (keep > D->dpos) keep = D->dpos;
+        if (keep < 0) keep = 0;
+        e->doff = doff; e->dkept = keep;
+        const int *dp = prompt + doff; int dn = np - doff;
+        prefill(D, 1, &dp, &dn, &keep, NULL); D->dpos = dn - 1;
         cu_use(cu);
     }
     CK(cuEventRecord(ev1, cu->st));
