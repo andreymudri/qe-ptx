@@ -1,0 +1,71 @@
+{
+ "date": "2026-12-19T03:22:26",
+ "uptime": " 03:22:26 up 7 days, 19:20,  1 user,  load average: 1.09, 1.33, 1.20",
+ "options": {
+  "temperature": 0,
+  "repeat_penalty": 1,
+  "num_predict": 120,
+  "num_ctx": 8192,
+  "seed": 0
+ },
+ "ollama": [
+  {
+   "ttft_s": 3.1693644523620605,
+   "total_s": 5.228214263916016,
+   "prompt_eval_count": 4586,
+   "eval_count": 120,
+   "decode_tok_s": 58.28227563145203
+  },
+  {
+   "ttft_s": 0.1492931842803955,
+   "total_s": 2.213362216949463,
+   "prompt_eval_count": 4721,
+   "eval_count": 120,
+   "decode_tok_s": 58.145704413404324
+  },
+  {
+   "ttft_s": 0.1495528221130371,
+   "total_s": 2.2205698490142822,
+   "prompt_eval_count": 4859,
+   "eval_count": 120,
+   "decode_tok_s": 57.948590907576346
+  },
+  {
+   "ttft_s": 0.15213894844055176,
+   "total_s": 0.37868499755859375,
+   "prompt_eval_count": 4998,
+   "eval_count": 14,
+   "decode_tok_s": 61.82516725915785
+  }
+ ],
+ "qe": [
+  {
+   "ttft_s": 3.2127139568328857,
+   "total_s": 4.812943696975708,
+   "prompt_eval_count": 4586,
+   "eval_count": 120,
+   "decode_tok_s": 74.98865491952931
+  },
+  {
+   "ttft_s": 0.13119220733642578,
+   "total_s": 1.4706242084503174,
+   "prompt_eval_count": 139,
+   "eval_count": 120,
+   "decode_tok_s": 89.5984938947142
+  },
+  {
+   "ttft_s": 0.13109612464904785,
+   "total_s": 1.3565759658813477,
+   "prompt_eval_count": 142,
+   "eval_count": 99,
+   "decode_tok_s": 80.79132079242576
+  },
+  {
+   "ttft_s": 0.12690114974975586,
+   "total_s": 0.3565852642059326,
+   "prompt_eval_count": 121,
+   "eval_count": 19,
+   "decode_tok_s": 82.74274069084832
+  }
+ ]
+}

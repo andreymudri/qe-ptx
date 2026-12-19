@@ -635,6 +635,22 @@ strings, `context`, `num_ctx`, `keep_alive`. A reply cut inside a UTF-8 characte
 a time: the server is meant for 127.0.0.1, since a client that stops reading holds it. An empty `messages` list
 generates instead of Ollama's "load" no-op.
 
+Against Ollama through the same API (`bench/chat_bench.py` → `results/chat.json`, 2026-12-19). Each engine runs its
+own server, one at a time; Ollama's is its own `ollama serve` with flash attention, as in the main benchmark. A client
+resends the whole conversation every turn: a 4,586-token first message (the first 12 KB of this report, the same
+token count on both), then three short follow-ups. Greedy, 120-token replies, num_ctx 8,192:
+
+| Turn | Ollama: time to first token | qe | Ollama: decode | qe |
+|---|---|---|---|---|
+| 1 (4,586 tokens) | 3.169 s | 3.213 s | 58.3 tok/s | 75.0 tok/s |
+| 2 | 0.149 s | 0.131 s | 58.1 | 89.6 |
+| 3 | 0.150 s | 0.131 s | 57.9 | 80.8 |
+| 4 | 0.152 s | 0.127 s | 61.8 | 82.7 |
+
+Ollama keeps its cache too. Its `prompt_eval_count` reports the whole prompt, but its 0.15 s follow-ups show the
+reuse. In a conversation at ~4.7k tokens of context, qe answers follow-ups 12–15% sooner and decodes 1.3–1.5× faster.
+The cold 4.6k-token prefill is at parity (1.4% slower).
+
 `tests/test_server.py` uses the CLI as its oracle. It records the server's replies, stops the server (two copies of
 the weights do not fit in 8 GiB), then runs `qe --raw` on each request's rendered conversation, and every reply must
 equal the CLI's text:
