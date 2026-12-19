@@ -457,7 +457,9 @@ position and layer, against 2,176 for `--kv8` (−24%) and 4,096 for f16 (−59%
 7,328 MiB of VRAM in use (396 MiB of it the desktop's).
 
 Why K stays 8-bit: next-token KL divergence against the f16 cache, at 24 cut points of a 6,565-token text (raw
-prompt, logits of the last position):
+prompt, logits of the last position; `tools/kl_cache.py build/long6k.txt --kv8 --kv4` reproduces the first two rows
+through `QE_LOGITS`; that text, untracked, is the first 18,555 bytes of an earlier version of this report, so on
+another long English text expect similar, not equal, values):
 
 | Cache | KL mean | KL max | Top-1 = f16 |
 |---|---|---|---|
@@ -469,7 +471,7 @@ prompt, logits of the last position):
 | 4-bit K after a 128-dim Hadamard rotation of q and k | 0.025 | 0.104 | 23/24 |
 | same, 16-dim scale blocks | 0.027 | 0.090 | 23/24 |
 
-The 4-bit-K rows were measured with a fake-quantizing writer (f16 cache holding q · s). Its 4-bit K + V numbers
+The 4-bit-K rows were measured with a scratch fake-quantizing writer (f16 cache holding q · s; not kept). Its 4-bit K + V numbers
 matched the real 4-bit kernels' greedy divergences exactly. Qwen3's K has outlier channels. A rotation (exact for
 q·k) spreads them out, but 15 levels per 32 dims still cost 15× `--kv8`'s divergence. The 4-bit K version failed
 the llama.cpp greedy check (`tests/test_engine.py`: first divergence at tokens 8, 0 and 25). `--kv4` passes it with

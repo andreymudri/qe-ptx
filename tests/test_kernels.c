@@ -431,6 +431,13 @@ int main(int argc, char **argv) {
                         for (int i = 0; i < KVD / 32; i++) { uint16_t h = f32_to_fp16(0.01f + 0.02f * fabsf(rnd())); memcpy(c8 + r * rb + KVD + 2 * i, &h, 2); }
                     }
                 }
+                {   // past each slot's last position: NaN scales (no kernel may read them; 0 x NaN would poison a row)
+                    int nmax[2] = {0, 0};
+                    for (int r = 0; r < NR; r++) if (sth[4 * r + 1] + 1 > nmax[sth[4 * r + 2]]) nmax[sth[4 * r + 2]] = sth[4 * r + 1] + 1;
+                    const uint16_t nan = 0x7E00;
+                    for (int m = 0; m < 2; m++) for (int sl = 0; sl < 2; sl++) for (size_t p = nmax[sl]; p < (size_t)CX; p++)
+                        for (int i = 0; i < KVD / 32; i++) memcpy((m ? v8 : k8) + ((size_t)sl * CX + p) * rb + KVD + 2 * i, &nan, 2);
+                }
                 CUdeviceptr kc8 = cu_alloc(cb), vc8 = cu_alloc(cb);
                 cu_h2d(kc8, k8, cb); cu_h2d(vc8, v8, cb);
                 cu.kv8 = 1;

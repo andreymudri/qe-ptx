@@ -146,7 +146,7 @@ int main(int argc, char **argv) {
             }
         }
         double tp, td;
-        if (getenv("QE_TOP2")) setenv("QE_NOSPEC", "1", 1);   // the logits buffer then holds the last token's row
+        if (getenv("QE_TOP2") || getenv("QE_LOGITS")) setenv("QE_NOSPEC", "1", 1);   // the logits buffer then holds the last token's row
         int got = engine_generate(&e, p, np, n, !bench, out, &tp, &td, bench ? NULL : print_tok);
         if (!got) return 1;
         if (bench) for (int i = 0; i < got; i++) print_tok(&e, out[i]);
@@ -158,6 +158,12 @@ int main(int argc, char **argv) {
             if (lg[1] > lg[0]) i1 = 1, i2 = 0;
             for (int k = 2; k < V; k++) if (lg[k] > lg[i1]) i2 = i1, i1 = k; else if (lg[k] > lg[i2]) i2 = k;
             printf("top2: %d %.6f %d %.6f\n", i1, lg[i1], i2, lg[i2]); free(lg);
+        }
+        if (getenv("QE_LOGITS")) {   // the last generated token's logits, vocab f32 to that file (tools/kl_cache.py)
+            int V = e.w.c.vocab; float *lg = malloc(4 * (size_t)V); FILE *f = fopen(getenv("QE_LOGITS"), "wb");
+            CK(cuStreamSynchronize(e.cu.st)); cu_d2h(lg, e.logits, 4 * (size_t)V);
+            if (!f || fwrite(lg, 4, V, f) != (size_t)V) { fprintf(stderr, "QE_LOGITS: cannot write %s\n", getenv("QE_LOGITS")); return 1; }
+            fclose(f); free(lg);
         }
         cuMemGetInfo(&fr, &tot);
         double dec = got > 1 ? (got - 1) / td : 0;
