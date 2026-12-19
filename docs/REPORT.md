@@ -902,7 +902,10 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   At 32,048 positions (2026-12-19, `QE_PROFILE`, no speculation) one decode row's attention is 259 µs per layer with
   `--kv8` (70 MB of K/V, 269 GB/s) and 233 µs with `--kv4` (53 MB, 229 GB/s), 40–43% of the step; its 128 CTAs
   fill 1.6 waves of the 80 slots that 128 registers allow. Capping `attn_fa_kv8` / `_kv4` at 80 registers for 3 CTAs
-  per SM (the same bits) spilled 144–152 B per thread and doubled it (570 / 496 µs). Not used.
+  per SM (the same bits) spilled 144–152 B per thread and doubled it (570 / 496 µs). Loading V's raw words one chunk
+  ahead as well (like K: issued right after the chunk's V reaches shared memory, dequantised at the next chunk's
+  top; 128 registers, no spills, the same bits in test_kernels) was slower too: 259 → 273 µs (`--kv8`), 233 → 244
+  µs (`--kv4`). Not used.
   The int8 cache's dequantisation (both FA kernels) was 18 instructions per 8 values (bfe, cvt to f32, f32 multiply,
   cvt to f16 per value) and made `--kv8` decode slower than f16 at long contexts though it reads half the bytes
   (15,346 tokens: 157 µs per layer, 210 GB/s; f16 162 µs, 388 GB/s). Now a byte b ^ 0x80 placed under 0x64 (`prmt`)
