@@ -781,8 +781,9 @@ static CUgraphExec lgraph_for(Engine *e, int B, int mode) {   // mode 1: rows sh
 // KV cache, RoPE table, prompt and history buffers for ctx positions per sequence. Sized per request by the CLI
 // (prompt + tokens to generate), so a short chat does not reserve 4096 slots of KV. Re-sizing drops the graphs.
 int engine_ctx(Engine *e, int ctx) {
-    if (ctx > QE_CTX_MAX) {
-        fprintf(stderr, "ctx %d > %d not supported (the model's trained context)\n", ctx, QE_CTX_MAX);
+    const int cmax = e->yarn * QE_YARN_ORIG > QE_CTX_MAX ? (int)(e->yarn * QE_YARN_ORIG) : QE_CTX_MAX;   // F <= 64 (main.c)
+    if (ctx > cmax) {
+        fprintf(stderr, "ctx %d > %d not supported (%s)\n", ctx, cmax, e->yarn > 0 ? "--yarn F allows max(40,960, F x 32,768)" : "the model's trained context; --yarn F extends it to F x 32,768");
         engine_upload_join(e);   // pipelined load: the caller exits on this error
         return -1;
     }
@@ -856,13 +857,31 @@ int engine_ctx(Engine *e, int ctx) {
         CK(cuMemAlloc(&e->kvmem, (kvb + vb) * c->n_layer));
         for (int l = 0; l < c->n_layer; l++) e->kc[l] = e->kvmem + l * (kvb + vb), e->vc[l] = e->kc[l] + kvb;
     }
-    // exact RoPE table, double precision on the host
+    // exact RoPE table, double precision on the host. --yarn F: YaRN as llama.cpp's rope_yarn and HF's "yarn" rope
+    // (beta_fast 32, beta_slow 1, original context 32,768): the dims that turn fewer than beta_slow times over it are
+    // interpolated (theta / F), those that turn more than beta_fast times kept, a linear ramp between; cos and sin
+    // scaled by 1 + 0.1 ln F (on q and k, so the scores by its square)
     float *rope = malloc(sizeof(float) * 2 * ctx * (HD / 2));
+    double lo = 0, hi = 0, ms = 1;
+    if (e->yarn > 0) {
+        double cd0 = HD * log(QE_YARN_ORIG / (32 * 2 * M_PI)) / (2 * log((double)c->rope_base));
+        double cd1 = HD * log(QE_YARN_ORIG / (1 * 2 * M_PI)) / (2 * log((double)c->rope_base));
+        lo = fmax(0, floor(cd0)); hi = fmin(HD - 1, ceil(cd1)); ms = 1 + 0.1 * log(e->yarn);
+    }
     for (int p = 0; p < ctx; p++)
         for (int i = 0; i < HD / 2; i++) {
             double th = p * pow((double)c->rope_base, -2.0 * i / HD);
-            rope[(p * (HD / 2) + i) * 2] = (float)cos(th); rope[(p * (HD / 2) + i) * 2 + 1] = (float)sin(th);
+            if (e->yarn > 0) {
+                double y = (i - lo) / fmax(0.001, hi - lo), ext = 1 - fmin(1, fmax(0, y));
+                th = th / e->yarn * (1 - ext) + th * ext;
+            }
+            rope[(p * (HD / 2) + i) * 2] = (float)(cos(th) * ms); rope[(p * (HD / 2) + i) * 2 + 1] = (float)(sin(th) * ms);
         }
+    if (getenv("QE_ROPE")) {   // the table (cos, sin per position and dim pair, f32), for tests/test_prefill.py
+        FILE *f = fopen(getenv("QE_ROPE"), "wb");
+        if (!f || fwrite(rope, sizeof(float) * 2 * (HD / 2), ctx, f) != (size_t)ctx) fprintf(stderr, "[qe] QE_ROPE: cannot write\n");
+        if (f) fclose(f);
+    }
     e->rope = cu_alloc(sizeof(float) * 2 * ctx * (HD / 2)); cu_h2d(e->rope, rope, sizeof(float) * 2 * ctx * (HD / 2)); free(rope);
     size_t hb = spec_rmax(bmax);   // argmax_step row r uses prompt/hist r (speculative steps)
     e->prompt = cu_alloc(4 * hb * ctx); e->hist = cu_alloc(4 * hb * ctx);

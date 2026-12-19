@@ -12,6 +12,7 @@ typedef struct {
 #define QE_NGRAPH 7   // batch sizes 1, 2, 4, 8, 16, 32, 64
 // positions per sequence: attention keeps a head's scores in shared memory (4160 + 4 ctx' <= 65,536 bytes)
 #define QE_CTX_MAX 40960   // the model's trained context (qwen3 8B)
+#define QE_YARN_ORIG 32768   // qwen3's original context for YaRN (its rope_scaling.original_max_position_embeddings)
 #define QE_CTX_SHARED 8176   // up to here attention keeps the scores in shared memory (two rows per CTA fit to 8,176)
 
 typedef struct {
@@ -26,6 +27,7 @@ typedef struct {
     CUdeviceptr embd, out_norm, out; int t_out;
     // single stream (bmax 1): token_embd stays in the file; the row of the token at position p is read into estage[p]
     // and copied to embd[p] (embd_at), and state[0] holds p (not the token id). Else embd is all of token_embd.
+    double yarn;   // YaRN RoPE scaling factor (--yarn F; 0: off): ctx up to F x QE_YARN_ORIG
     int kv_auto;   // no --kv8 / --kv4: engine_ctx takes int8, then int8 K / 4-bit V, when the f16 cache does not fit
     int hfed, efd, ering; size_t eoff, erowb; uint8_t *estage;   // ering: device staging rows per slot
     // activations, token-major [bmax][...]

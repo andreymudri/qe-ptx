@@ -94,5 +94,42 @@ kv8o, _ = run(["--kv8", "--batch", "4", "--ctx", "7000"] + ps)
 ok = "using the int8 one" in aerr and ids(auto) == ids(kv8o) and len(ids(auto)) == 4
 fails += not ok
 print(f"batch 4 x ctx 7000, no cache flag: falls back to --kv8: {'ok' if ok else 'FAIL'}")
+# --yarn F (YaRN RoPE scaling, contexts past the trained 40,960): the table qe builds equals HF transformers'
+# _compute_yarn_parameters (beta_fast 32, beta_slow 1, original context 32,768, attention factor 0.1 ln F + 1 on cos and
+# sin), recomputed here; prefill == stepwise with it; a ctx past 40,960 needs it (and runs with it)
+import array, math, tempfile
+def hf_yarn(F, dim=128, base=1e6, orig=32768):
+    cd = lambda r: dim * math.log(orig / (r * 2 * math.pi)) / (2 * math.log(base))
+    lo, hi = max(math.floor(cd(32)), 0), min(math.ceil(cd(1)), dim - 1)
+    if lo == hi: hi += 0.001
+    out = []
+    for i in range(dim // 2):
+        ext = 1 - min(1, max(0, (i - lo) / (hi - lo)))
+        pf = base ** (2 * i / dim)
+        out.append(1 / (F * pf) * (1 - ext) + 1 / pf * ext)
+    return out, 0.1 * math.log(F) + 1
+with tempfile.TemporaryDirectory() as td:
+    f = os.path.join(td, "rope.bin")
+    out, _ = run(["--yarn", "1.5", "--ctx", "300", "-p", text(20)], dict(os.environ, QE_ROPE=f))
+    t = array.array("f"); t.frombytes(open(f, "rb").read())
+inv, ms = hf_yarn(1.5)
+worst = max(abs(t[(p * 64 + i) * 2 + j] - (math.cos, math.sin)[j](p * inv[i]) * ms)
+            for p in range(0, 300, 7) for i in range(64) for j in (0, 1))
+single = next(l for l in out.splitlines() if l.startswith("ids:")).split()[1:]
+top = lambda a: next(l for l in run(a + ["-p", text(20)], dict(os.environ, QE_TOP2="1"))[0].splitlines() if l.startswith("top2:"))
+bout, _ = run(["--yarn", "1.5", "--batch", "2", "-p", text(20), "-p", text(20)], dict(os.environ, QE_STEPWISE="1"))
+step = next(l for l in bout.splitlines() if l.startswith("ids[0]")).split(":", 1)[1].split()
+ok = len(t) == 300 * 128 and worst < 1e-6 and single == step and len(single) == 24 and top(["--yarn", "1.5"]) != top([])
+fails += not ok
+print(f"--yarn 1.5: RoPE table == HF yarn (max err {worst:.1e}), prefill == stepwise, logits differ from no --yarn: {'ok' if ok else 'FAIL'}")
+r = subprocess.run([QE, "--raw", "-n", "1", "--ctx", "41000", "-p", "hi"], capture_output=True, text=True)
+ok = r.returncode != 0 and "--yarn" in r.stderr
+r = subprocess.run([QE, "--raw", "-n", "1", "--kv4", "--yarn", "1.25", "--ctx", "41000", "-p", "hi"], capture_output=True, text=True)
+ok = ok and r.returncode != 0 and "--yarn F allows" in r.stderr   # 1.25 x 32,768 = 40,960
+r = subprocess.run([QE, "--raw", "-n", "1", "--kv4", "--yarn", "1.3", "--ctx", "41000", "-p", "hi"], capture_output=True,
+                   text=True, env=dict(os.environ, QE_FA="1"))   # --kv4 needs the tensor-core attention
+ok = ok and r.returncode == 0
+fails += not ok
+print(f"ctx 41,000: refused without --yarn and with --yarn 1.25, runs with --yarn 1.3 --kv4: {'ok' if ok else 'FAIL'}")
 print("prefill test:", "PASS" if not fails else "FAIL")
 sys.exit(fails != 0)

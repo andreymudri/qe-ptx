@@ -29,7 +29,7 @@ Ceilings are the Lean theorems in `proofs/Roofline.lean`. "Needed" is 1000 × Ol
 | Batched tok/J (best N) | 2.246 (N=16) | **6.419** (N=32) | 2.86× | 161 | 72× | **No** (needs 2,246) | `batched_energy_not_1000x` |
 | Start → first token (spawn, warm page cache) | 4.358 s | **0.536 s** | 8.1× faster | ≥ 46.6 ms | 94× | **No** (needs 4.4 ms) | `startup_floor`, `startup_not_1000x` |
 | VRAM (per process) | 4,744 MiB (ctx 512/slot) | **4,604 MiB** (ctx sized per request) | 0.97× | 1000× less forces ≤ 3.44 tok/s | n/a | **No** at ≥ 1/10 of Ollama's speed | `vram_1000x_ceiling`, `vram_not_1000x` |
-| Longest context fully on the GPU (one sequence) | 24,576 with a q4_0 KV cache (28,672 already runs 9% on the CPU; measured 2026-12-10, vault note on Ollama with CUDA on this card) | **40,960**, the model's trained maximum (`--kv4`, or automatic with no flag; f16 18,586, `--kv8` 34,317) | 1.67× | 40,960 (`QE_CTX_MAX`, trained context) | 1.67× | n/a | n/a |
+| Longest context fully on the GPU (one sequence) | 24,576 with a q4_0 KV cache (28,672 already runs 9% on the CPU; measured 2026-12-10, vault note on Ollama with CUDA on this card) | **40,960**, the model's trained maximum (`--kv4`, or automatic with no flag; f16 18,586, `--kv8` 34,317); 43,737 with `--kv4 --yarn 1.34` (YaRN, opt-in) | 1.67× (1.78× with YaRN) | 40,960 (`QE_CTX_MAX`, trained context) | 1.67× | n/a | n/a |
 | Host RSS | 1.02 GB | **223 MB** single-stream (the upload staging buffers are unmapped after load, 248 → 232 MB; tokenizer pieces in one blob and its hash tables at ~0.58 load, 232 → 223 MB; a bare CUDA context alone is 193 MB; token_embd rows read from the file per position; also batches ≤ 8: 589 → 249 MB at B = 4, 602 → 272 MB at B = 8; larger batches keep the 350 MB table pinned: 596–608 MB) | 4.6× smaller | no proof (mostly the CUDA driver context) | n/a | not decided | n/a |
 | Binary + libraries | 703.5 MB | **572.3 KB** | **1,229× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
 
@@ -500,6 +500,26 @@ Without a cache flag, a context whose f16 cache does not fit in free VRAM now ta
 note on stderr, instead of exiting with the fit message. Runs that fit are unchanged. The 30,288- and
 40,517-token prompts now run with no flags (int8, then int8 K / 4-bit V; answers right). `tests/test_prefill.py`
 checks that `--batch 4 --ctx 7000` with no flag gives `--kv8`'s ids.
+
+Past the trained context: `--yarn F` (YaRN RoPE scaling, as Qwen documents it for this model: original context
+32,768, `beta_fast` 32, `beta_slow` 1) builds the host RoPE table the way llama.cpp's `rope_yarn` and HF transformers'
+`yarn` rope do: dims that turn fewer than once over 32,768 positions are divided by F, those that turn more than 32
+times are kept, a linear ramp between, and cos and sin are scaled by 1 + 0.1 ln F (on q and k). It allows a ctx up
+to max(40,960, F × 32,768), F ≤ 64. Only the table changes, so every kernel and the exactness checks are unchanged
+(`tests/test_prefill.py`: the table equals HF's formula recomputed in Python to 6e-8, `--yarn 1.5` prefill ==
+stepwise, ctx 41,000 refused without it and with `--yarn 1.25`, run with `--yarn 1.3`). On this card `--kv4` fits ctx ≤ 43,737 (2,861 MiB free
+after the weights), so `--yarn 1.34` is enough: a 43,597-token prompt (the 40,517-token needle text extended to
+4,060 lines) prefills in 57.4 s (760 tok/s) and answers both the secret word ~43k tokens back and line 4,000's
+number; `--yarn 2` answers both too (55.4 s). The scaling is static (every position, as in llama.cpp), so it costs
+some accuracy on short texts; next-token KL against the default on the 6,565-token text above:
+
+| RoPE | KL mean | KL max | Top-1 = default |
+|---|---|---|---|
+| `--yarn 1.34` | 0.0068 | 0.0315 | 24/24 |
+| `--yarn 2` | 0.034 | 0.269 | 21/24 |
+| `--yarn 4` | 0.095 | 0.329 | 21/24 |
+
+so it stays opt-in, with the smallest factor that covers the context (`tools/kl_cache.py build/long6k.txt '--yarn 2'`).
 
 ## Energy: clocks and power limits (`bench/power_sweep.sh`, `results/power.json`)
 

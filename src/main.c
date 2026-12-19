@@ -1,11 +1,13 @@
 // qe: qwen3 inference with hand-written PTX kernels.
-//   qe [-m model.gguf] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8 | --kv4] [--exact]
-//      [--eco[=MHz]] [--serve | --attach]
+//   qe [-m model.gguf] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8 | --kv4] [--yarn F]
+//      [--exact] [--eco[=MHz]] [--serve | --attach]
 // Batched decode is token-identical to single-stream: every matmul sums in the same fp32 order at every B
 // (--exact is accepted and ignored, for scripts written when it was not).
 // --kv8: int8 KV cache (per-32 f16 scales, ~47% less KV memory; attention numerics differ slightly from f16)
 // --kv4: K as --kv8, V in 4 bits (59% less than f16; the model's whole 40,960 fits). With neither, a context whose f16
 // cache does not fit in free VRAM takes --kv8, then --kv4 (a note on stderr) instead of failing.
+// --yarn F (1 < F <= 64): YaRN RoPE scaling (Qwen's recipe, original context 32,768) for contexts up to F x 32,768, past the trained
+// 40,960; static, so short texts lose a little accuracy (use the smallest F that covers --ctx; 43,737 fits with --kv4).
 // With --batch B, sequence s uses prompt s % (number of -p) and all B run in lock-step.
 // --serve: load the weights, export them to other qe processes (CUDA IPC, handle in $XDG_RUNTIME_DIR/qe-resident) and
 // wait for SIGINT/SIGTERM (keeps ~4.7 GB of VRAM). --attach: map a running server's weights instead of uploading them
@@ -72,7 +74,7 @@ static char *chat(const char *p, int raw) {
 
 int main(int argc, char **argv) {
     const char *model = DEFAULT_MODEL, *prompts[64]; int nprompts = 0;
-    int n = 256, ctx = 0, raw = 0, bench = 0, ids = 0, json = 0, batch = 1, kv8 = 0, exact = 0, eco = 0, serve = 0;
+    double yarn = 0; int n = 256, ctx = 0, raw = 0, bench = 0, ids = 0, json = 0, batch = 1, kv8 = 0, exact = 0, eco = 0, serve = 0;
     const char *draft = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-m") && i + 1 < argc) model = argv[++i];
@@ -87,13 +89,14 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--json")) json = 1;
         else if (!strcmp(argv[i], "--kv8")) kv8 = 1;
         else if (!strcmp(argv[i], "--kv4")) kv8 = 2;
+        else if (!strcmp(argv[i], "--yarn") && i + 1 < argc && atof(argv[i + 1]) > 1 && atof(argv[i + 1]) <= 64) yarn = atof(argv[++i]);
         else if (!strcmp(argv[i], "--exact")) exact = 1;
         else if (!strcmp(argv[i], "--eco")) eco = 1200;
         else if (!strcmp(argv[i], "--serve")) serve = 1;
         else if (!strcmp(argv[i], "--attach")) qe_resident = 2;
         else if (!strncmp(argv[i], "--eco=", 6) && atoi(argv[i] + 6) >= 300) eco = atoi(argv[i] + 6);
         else {
-            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8 | --kv4] [--exact] [--eco[=MHz]] [--serve | --attach] [--draft model]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8 | --kv4] [--yarn F] [--exact] [--eco[=MHz]] [--serve | --attach] [--draft model]\n", argv[0]);
             return 2;
         }
     }
@@ -113,7 +116,8 @@ int main(int argc, char **argv) {
     if (engine_load(&e, model, 0, batch)) return 1;
     e.cu.kv8 = kv8; (void)exact;   // before engine_ctx allocates the KV cache and captures the graphs
     e.kv_auto = !kv8;
-    const int cap = QE_CTX_MAX;
+    e.yarn = yarn;
+    const int cap = yarn * QE_YARN_ORIG > QE_CTX_MAX ? (int)(yarn * QE_YARN_ORIG) : QE_CTX_MAX;
     size_t fr, tot;
     if (batch == 1 && nprompts == 1) {
         int *p = malloc(sizeof(int) * cap), *out = malloc(sizeof(int) * (n + 1));

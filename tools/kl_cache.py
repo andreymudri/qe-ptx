@@ -3,7 +3,8 @@
 
 At N cut points of a long text (raw prompt, -n 1), qe writes the last position's logits (QE_LOGITS); for each mode the
 mean / max KL(f16 || mode) and the top-1 agreement are printed. Usage:
-  tools/kl_cache.py build/long6k.txt [--kv8] [--kv4] ...   (N = 24 cuts from 15% to 100% of the text; env CUTS=n)
+  tools/kl_cache.py build/long6k.txt [--kv8] [--kv4] ['--yarn 2'] ...   (N = 24 cuts from 15% to 100% of the text; env CUTS=n;
+  a mode with spaces is several flags)
 Logit files are cached in build/kl/ by mode and cut."""
 import array, math, os, subprocess, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -15,9 +16,9 @@ os.makedirs(os.path.join(ROOT, "build", "kl"), exist_ok=True)
 
 
 def logits(mode, c):
-    f = os.path.join(ROOT, "build", "kl", f"{os.path.basename(sys.argv[1])}_{mode.strip('-') or 'f16'}_{c}.bin")
+    f = os.path.join(ROOT, "build", "kl", f"{os.path.basename(sys.argv[1])}_{mode.replace(' ', '').strip('-') or 'f16'}_{c}.bin")
     if not os.path.exists(f):
-        subprocess.run([os.path.join(ROOT, "qe"), "--raw", "-p", text[:c], "-n", "1", "--bench"] + ([mode] if mode else []),
+        subprocess.run([os.path.join(ROOT, "qe"), "--raw", "-p", text[:c], "-n", "1", "--bench"] + mode.split(),
                        capture_output=True, check=True, cwd=ROOT, env=dict(os.environ, QE_LOGITS=f))
     a = array.array("f"); a.frombytes(open(f, "rb").read()); return a
 
