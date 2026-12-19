@@ -50,7 +50,7 @@ Optimisations in qe never change the tokens it generates:
   - Tool calling, in both Ollama's and OpenAI's formats.
   - Thinking mode (`"think": true`).
   - Stop strings.
-  - JSON mode (`format: "json"`, `response_format: json_object`). A grammar mask is applied on the GPU.
+  - JSON mode and JSON schemas (`format: "json"` or a schema; `response_format` `json_object` / `json_schema`). A grammar mask is applied on the GPU.
   - Ollama-style context truncation for chats that don't fit.
   - A KV cache reused across requests, so a client that resends the conversation pays only for the new part.
 - **Interactive chat** (`--chat`). The KV cache is kept between turns.
@@ -124,5 +124,5 @@ python3 -I bench/ollama_bench.py  # results/ollama.json, from its own ollama ser
 
 - It runs one model and one GPU family: Qwen3 (8B, with 0.6B as a draft model) on sm_75. The kernels are tuned for Turing's register file and shared memory.
 - The server answers one request at a time. Batching is available from the CLI.
-- JSON mode doesn't support JSON Schema yet. Requests with a schema are rejected with a 400.
+- JSON schemas: a common subset (types, properties in order, required, items, min/maxItems, enum/const, anyOf by type, `$ref`). Other keywords, such as `pattern` or `minLength`, get a 400 naming the keyword.
 - Long-prompt prefill is bound by the GEMMs and attention. See [Known limitations](docs/REPORT.md#known-limitations) for what was tried and measured.

@@ -6,7 +6,7 @@ sets, so the step graphs are captured again between them. Also: a later turn kee
 a client that disconnects mid-stream ends the generation and the next request is still exact; JSON escapes (\\u,
 surrogate pairs) decode to the same prompt; tool calls (Ollama and OpenAI, streamed and not) equal the JSON the CLI
 generates for a conversation rendered here from Qwen3's template, and so do replies after tool results; stop strings cut
-the CLI's text at their first occurrence; a conversation longer than --ctx drops its oldest messages; "format": "json" gives one JSON object
+the CLI's text at their first occurrence; a conversation longer than --ctx drops its oldest messages; "format": "json" gives one JSON object, a JSON schema one valid under it
 (== the CLI where the model writes such JSON anyway); bad JSON, images
 and unknown paths are refused. With the draft model
 (when present) the greedy reply is the same."""
@@ -350,7 +350,7 @@ try:
     sj = "".join(json.loads(l)["message"]["content"] for l in b2.decode().splitlines())
     check(f"format json on prose ({jt[:40]!r}...): one JSON object, done stop, streamed == non-streamed",
           isinstance(jo, dict) and r["done_reason"] == "stop" and sj == jt and not jt[:1].isspace())
-    st, b = s.post("/v1/chat/completions", {"messages": jm, "response_format": {"type": "json_object"}, "temperature": 0, "max_tokens": 200, "stream": True})
+    st, b = s.post("/v1/chat/completions", {"messages": jm, "response_format": {"type": "json_object"}, "temperature": 0, "repeat_penalty": 1, "max_tokens": 200, "stream": True})
     ot = "".join(e["choices"][0]["delta"].get("content") or "" for e in (json.loads(l[6:]) for l in b.decode().split("\n\n") if l.startswith("data: {")) if e["choices"])
     check("/v1 response_format json_object, streamed: == /api/chat's", ot == jt)
     # sampled with Ollama's default options (T 0.8, top_k 40, top_p 0.9, repeat_penalty 1.1): still one object
@@ -359,6 +359,38 @@ try:
     try: jo = json.loads(r["message"]["content"])
     except ValueError: jo = None
     check("format json, sampled with the default options: one JSON object, done stop", isinstance(jo, dict) and r["done_reason"] == "stop")
+    # "format": a JSON schema (properties in order, required, integer, enum, an array of objects): the reply is valid
+    # under it, keys in schema order; streamed == non-streamed; OpenAI's json_schema form == Ollama's
+    SCH = {"type": "object", "properties": {"country": {"type": "string"}, "capital": {"type": "string"},
+           "population_millions": {"type": "integer"}, "continent": {"enum": ["Africa", "Asia", "Europe", "Americas", "Oceania"]},
+           "cities": {"type": "array", "items": {"type": "object", "properties": {"name": {"type": "string"}, "big": {"type": "boolean"}},
+                      "required": ["name", "big"]}, "minItems": 1, "maxItems": 3}},
+           "required": ["country", "capital", "population_millions", "continent", "cities"]}
+    def sch_ok(t):
+        try: o = json.loads(t)
+        except ValueError: return False
+        return (isinstance(o, dict) and list(o) == list(SCH["properties"]) and isinstance(o["population_millions"], int)
+                and o["continent"] in SCH["properties"]["continent"]["enum"] and 1 <= len(o["cities"]) <= 3
+                and all(list(c) == ["name", "big"] and isinstance(c["big"], bool) for c in o["cities"]))
+    sm = [{"role": "user", "content": "Tell me about Japan."}]
+    st, b = s.post("/api/chat", {"messages": sm, "format": SCH, "stream": False, "options": dict(GREEDY, num_predict=300)})
+    r = json.loads(b) if st == 200 else {"done_reason": None}; stt = r["message"]["content"] if st == 200 else ""
+    st2, b2 = s.post("/api/chat", {"messages": sm, "format": SCH, "options": dict(GREEDY, num_predict=300)})
+    sj = "".join(json.loads(l)["message"]["content"] for l in b2.decode().splitlines()) if st2 == 200 else None
+    tps = r.get("eval_count", 0) / max(r.get("eval_duration", 1), 1) * 1e9
+    check(f"format schema ({stt[:50]!r}...; {tps:.1f} tok/s): valid, keys in order, done stop, streamed == non-streamed",
+          sch_ok(stt) and r["done_reason"] == "stop" and sj == stt)
+    st, b = s.post("/v1/chat/completions", {"messages": sm, "response_format": {"type": "json_schema", "json_schema": {"name": "c", "schema": SCH, "strict": True}},
+                                            "temperature": 0, "repeat_penalty": 1, "max_tokens": 300})
+    check("/v1 response_format json_schema: == /api/chat's", st == 200 and json.loads(b)["choices"][0]["message"]["content"] == stt)
+    st, b = s.post("/api/chat", {"messages": sm, "format": SCH, "stream": False, "options": {"seed": 5, "num_predict": 400}})
+    r = json.loads(b) if st == 200 else {}
+    check("format schema, sampled with the default options: valid, done stop", st == 200 and sch_ok(r["message"]["content"]) and r["done_reason"] == "stop")
+    # a root that is not an object (an enum): the reply is one of its values, ended by EOS (jf_done at the root)
+    st, b = s.post("/api/generate", {"prompt": "Is the sky blue on a clear day? Answer yes or no.", "format": {"enum": ["yes", "no"]},
+                                      "stream": False, "options": dict(GREEDY, num_predict=20)})
+    r = json.loads(b) if st == 200 else {}
+    check(f"format enum root ({r.get('response')!r}): one of its values, done stop", r.get("response") in ('"yes"', '"no"') and r.get("done_reason") == "stop")
     # the mask off again (graphs re-captured without it, speculation and the tree leaf back): == the CLI; and
     # response_format "text" is plain text
     st, b = s.post("/v1/chat/completions", {"messages": msgs, "response_format": {"type": "text"}, "temperature": 0, "repeat_penalty": 1, "max_tokens": 60})
@@ -371,10 +403,10 @@ try:
     st4, _ = s.post("/api/generate", {"prompt": "hi", "tools": TOOLS})
     st5, _ = s.post("/v1/chat/completions", {"messages": msgs, "response_format": {"type": "json_schema", "json_schema": {}}})
     st6, _ = s.post("/v1/chat/completions", {"messages": msgs, "think": True})
-    st7, _ = s.post("/api/chat", {"messages": msgs, "format": {"type": "object"}})
+    st7, b7 = s.post("/api/chat", {"messages": msgs, "format": {"type": "string", "pattern": "a+"}})
     st8, _ = s.post("/api/chat", {"messages": msgs, "format": "json", "think": True})
     st9, _ = s.post("/api/chat", {"messages": msgs, "format": "json", "tools": TOOLS})
-    check("format: a JSON schema 400, with think 400, with tools 400", (st7, st8, st9) == (400, 400, 400))
+    check("format: an unsupported schema keyword 400 (named), with think 400, with tools 400", (st7, st8, st9) == (400, 400, 400) and b"pattern" in b7)
     check("bad JSON 400, images 400, unknown path 404, tools on /api/generate 400, response_format json_schema 400, think on /v1 400", (st1, st2, st3, st4, st5, st6) == (400, 400, 404, 400, 400, 400))
     c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=10); c.request("GET", "/v1/models"); r = c.getresponse(); ms = json.loads(r.read())
     check("GET /v1/models", r.status == 200 and ms["object"] == "list" and len(ms["data"]) == 1)

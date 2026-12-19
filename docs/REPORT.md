@@ -641,8 +641,8 @@ for the smallest i that fits, found by bisection (fewer messages, fewer tokens).
 and a 400 remains when even that does not fit. The log names the cut (`context: kept messages i.. of n`). Tested
 with `--ctx 512` and an 18-message conversation: it keeps 11.. (489 tokens, 512 with one more), the prompt equals the
 template's for the kept messages and the reply the CLI's; an over-cautious fit test fails it.
-JSON mode (2026-12-19): Ollama's `"format": "json"` and OpenAI's `"response_format": {"type": "json_object"}` (not JSON
-schemas; not with `think` or tools). Before every step the host builds a bit mask over the vocabulary: the tokens
+JSON mode (2026-12-19): Ollama's `"format": "json"` and OpenAI's `"response_format": {"type": "json_object"}` (not
+with `think` or tools; JSON schemas below). Before every step the host builds a bit mask over the vocabulary: the tokens
 whose bytes keep the reply a valid prefix of one JSON object under llama.cpp's json grammar (root an object; ws ::=
 nothing, one space, or a newline and up to 20 spaces or tabs; strings of whole UTF-8 characters without control
 bytes or DEL; numbers capped at 16 + 16 digits and a 3-digit exponent so a reply cannot run on), and EOS once the
@@ -660,6 +660,26 @@ module: 1,500 valid objects (compact, spaced, indented; escapes, UTF-8) are acce
 proper prefixes accepted and not complete, 1,500 mutated objects complete exactly when Python parses an object
 (outside what the grammar excludes on purpose), and 35 hand-written cases pin each rule; accepting a trailing comma
 before `}` fails it.
+JSON schemas: Ollama's `"format": {schema}` and OpenAI's `"response_format": {"type": "json_schema", "json_schema":
+{"schema": ...}}`. The schema compiles to a table of nodes (`js_comp`), and the same automaton follows it: each open
+object or array on its stack carries its node, keys and `enum` / `const` values are matched as literals (a candidate
+set narrowed byte by byte, ended by the first byte no candidate continues, so `1` and `12` can both be enum values),
+and `anyOf` / `oneOf` picks its branch by the value's first byte. Supported: `type` (a name or a list), `properties`
+in their order with no other keys (llama.cpp's converter does the same), `required`, `items`, `minItems`,
+`maxItems`, `enum` and `const` of scalars, `anyOf` / `oneOf` whose branches start with different JSON types (Pydantic's
+`Optional[X]`), `$ref` into `#/$defs` or `#/definitions` (recursive ones too), and annotations (`title`,
+`description`, `default`, ...). Anything else (`pattern`, `minLength`, `format`, `additionalProperties` as a schema,
+tuples) is refused with a 400 naming the keyword rather than ignored. "Tell me about Japan." with a five-property
+schema (an enum, an integer, an array of 1–3 objects) decodes at 79.8 tok/s, the same as `"format": "json"`.
+`tests/test_jsonmask.py` checks eight schemas (one recursive, a `$ref` root beside its `$defs`, arrays of arrays):
+300 generated instances each (accepted and complete), all prefixes of 60 (accepted), 600 mutations each (300 by byte,
+300 dropping, swapping or adding a member; complete exactly when a Python validator of the same subset accepts them),
+14 refused schemas and 62 hand-written cases, with the state copied through `jf_cp` onto a garbage-filled struct before
+every byte. Mutants it kills: no required-property check, a fraction allowed in an `integer`, an array's count not
+reset, `jf_cp` one frame short, a `,` allowed after the last property, a nested `anyOf` routed one level only.
+`tests/test_server.py`: the greedy schema reply is valid with keys in schema order, streamed == non-streamed,
+OpenAI's form == Ollama's, a sampled reply (default options) is valid too, and an `enum` root ends at one of its
+values.
 Tests: where the model writes such JSON anyway, the masked reply equals the CLI's byte for byte (nothing removed);
 on prose, one object ends by EOS, greedy and with Ollama's default sampling, streamed equals non-streamed, and `/v1`
 gives the same text; an unmasked request afterwards equals the CLI again; schemas, `think` and tools with a format

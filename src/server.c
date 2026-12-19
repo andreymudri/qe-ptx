@@ -5,11 +5,12 @@
 // prefills only the rest; replies stream as NDJSON (chunked) unless "stream": false. Options follow Ollama's defaults
 // (temperature 0.8, top_k 40, top_p 0.9, min_p 0, repeat_penalty 1.1 over repeat_last_n 64, seed random, num_predict
 // -1 = until EOS or the context is full); temperature 0 is greedy. "think": true (Ollama's endpoints) returns the
-// reasoning as "thinking"; "format": "json" masks every step to valid JSON. Not supported: images, JSON schemas,
-// "context" and num_ctx (the context is --ctx, default 8,192).
+// reasoning as "thinking"; "format": "json" or a JSON schema (a subset: see js_comp) masks every step to valid JSON.
+// Not supported: images, "context" and num_ctx (the context is --ctx, default 8,192).
 #include "engine.h"
 #include <arpa/inet.h>
 #include <ctype.h>
+#include <stddef.h>
 #include <errno.h>
 #include <math.h>
 #include <netinet/in.h>
@@ -243,16 +244,163 @@ static void emit(const char *s, size_t l) {   // streamed reply text
     else { bstr(&b, "\"response\":"); bjson(&b, s, l); bstr(&b, ",\"done\":false}"); }
     send_obj(&b); free(b.p);
 }
-// ---- "format": "json": a byte-level JSON automaton (root: one object) for the token mask ----
-// Modes: what the next significant byte may be. Lexer states for strings, numbers and literals.
+// ---- "format": "json" or a JSON schema: a byte-level JSON automaton for the token mask ----
+// A schema compiles to nodes (js_n); node -1 is any JSON value. "json" is the node of any object (llama.cpp's json
+// grammar: the root is an object). Supported: type (a name or a list), properties (in their order, no others: as
+// llama.cpp's converter, additionalProperties absent or false), required, items, minItems, maxItems, enum and const
+// (of scalars, written as JSON-encodes them), anyOf / oneOf whose branches start with different bytes (Optional[X]),
+// $ref to #/$defs or #/definitions; title, description and the like are ignored. Anything else is refused.
+enum { T_NULL = 1, T_BOOL = 2, T_INT = 4, T_NUM = 8, T_STR = 16, T_ARR = 32, T_OBJ = 64, T_ANY = 127 };
+typedef struct JSn {
+    unsigned char types; signed char obj;   // obj: 1 the properties key0.. in order and no others, 0 any object
+    short items, alt;                       // items: node of the array's items; alt: js_route row (anyOf) or -1
+    int minI, maxI;                         // maxI -1: no bound
+    short lit0, nlit, key0, nprop;          // lit0, nlit: enum / const literals (nlit 0: none)
+} JSn;
+#define JS_MAXN 256
+#define JS_MAXL 2048
+static JSn js_n[JS_MAXN]; static int js_nn, js_nl, js_nr;
+static char *js_lit[JS_MAXL]; static short js_ll[JS_MAXL], js_pnode[JS_MAXL]; static unsigned char js_preq[JS_MAXL];
+static short js_route[64][6];   // anyOf: the branch for each first-byte class (null, bool, number, string, array,
+// object); -2 none
+static const char *js_err; static const J *js_root, *js_memo_j[JS_MAXN]; static short js_memo_n[JS_MAXN]; static int js_nm;
+static void js_reset(void) { for (int i = 0; i < js_nl; i++) free(js_lit[i]); js_nn = js_nl = js_nr = js_nm = 0; js_err = NULL; }
+static int js_fail(const char *m) { if (!js_err) js_err = m; return -1; }
+static int js_addlit(const char *s, size_t l) {
+    if (js_nl == JS_MAXL || l > 32000) return js_fail("format: the schema is too large");
+    js_lit[js_nl] = strndup(s, l); js_ll[js_nl] = (short)l; return js_nl++;
+}
+static int js_lit_of(const J *v) {   // a scalar as one literal: strings JSON-encoded, numbers as written
+    Buf b = {0}; int r;
+    if (v->t == 0) bstr(&b, "null"); else if (v->t == 1) bstr(&b, v->n ? "true" : "false");
+    else if (v->t == 2) bstr(&b, v->s); else if (v->t == 3) bjson(&b, v->s, strlen(v->s));
+    else return js_fail("format: enum and const take scalars only");
+    r = js_addlit(b.p, b.n); free(b.p); return r;
+}
+static int js_class(unsigned char c) {
+    return c == 'n' ? 0 : c == 't' || c == 'f' ? 1 : c == '-' || (c >= '0' && c <= '9') ? 2 : c == '"' ? 3 : c == '[' ? 4 : c == '{' ? 5 : -1;
+}
+static int js_accepts(int n, int cls) {   // a value of node n may start with a byte of class cls
+    static const unsigned char tb[6] = {T_NULL, T_BOOL, T_INT | T_NUM, T_STR, T_ARR, T_OBJ};
+    if (n < 0) return 1;
+    if (js_n[n].alt >= 0) return js_route[js_n[n].alt][cls] != -2;
+    if (js_n[n].nlit) { for (int k = 0; k < js_n[n].nlit; k++) if (js_class((unsigned char)js_lit[js_n[n].lit0 + k][0]) == cls) return 1; return 0; }
+    return (js_n[n].types & tb[cls]) != 0;
+}
+static int js_comp(const J *s, int depth) {
+    if (depth > 32) return js_fail("format: the schema is nested too deep");
+    if (s->t == 1) return s->n ? -1 : js_fail("format: a false schema matches nothing");
+    if (s->t != 5) return js_fail("format: a schema must be an object");
+    J *ref = jget(s, "$ref");
+    if (ref) {
+        const char *r = ref->t == 3 ? ref->s : "", *name = !strncmp(r, "#/$defs/", 8) ? r + 8 : !strncmp(r, "#/definitions/", 14) ? r + 14 : NULL;
+        J *t = name ? jget(jget(js_root, r[2] == '$' ? "$defs" : "definitions"), name) : NULL;
+        if (!t) return js_fail("format: $ref must name an entry of #/$defs or #/definitions");
+        if (s->kid->next || strcmp(s->kid->key, "$ref")) {   // other keywords beside $ref: only annotations
+            for (J *k = s->kid; k; k = k->next)
+                if (strcmp(k->key, "$ref") && strcmp(k->key, "title") && strcmp(k->key, "description") && strcmp(k->key, "default")
+                    && strcmp(k->key, "$defs") && strcmp(k->key, "definitions") && strcmp(k->key, "$schema") && strcmp(k->key, "$id")
+                    && strcmp(k->key, "$comment") && strcmp(k->key, "examples"))
+                    return js_fail("format: $ref with other keywords is not supported");
+        }
+        return js_comp(t, depth + 1);
+    }
+    for (int i = 0; i < js_nm; i++) if (js_memo_j[i] == s) return js_memo_n[i];   // a $ref'd schema already compiled
+    static const char *ok[] = {"type", "properties", "required", "additionalProperties", "items", "minItems", "maxItems",
+        "enum", "const", "anyOf", "oneOf", "$defs", "definitions", "title", "description", "$schema", "$id", "$comment",
+        "default", "examples", NULL};
+    int any = 1;
+    for (J *k = s->kid; k; k = k->next) {
+        int i = 0; while (ok[i] && strcmp(ok[i], k->key)) i++;
+        if (!ok[i]) { static char m[120]; snprintf(m, sizeof m, "format: the schema keyword \"%.60s\" is not supported", k->key); return js_fail(m); }
+        if (i < 11) any = 0;
+    }
+    if (any) return -1;   // {}: any value
+    if (js_nn == JS_MAXN || js_nm == JS_MAXN) return js_fail("format: the schema is too large");
+    int n = js_nn++; JSn *d = &js_n[n]; memset(d, 0, sizeof *d); d->items = -1; d->alt = -1; d->maxI = -1;
+    js_memo_j[js_nm] = s; js_memo_n[js_nm++] = (short)n;
+    J *ty = jget(s, "type"), *pr = jget(s, "properties"), *rq = jget(s, "required"), *ap = jget(s, "additionalProperties"),
+      *it = jget(s, "items"), *mn = jget(s, "minItems"), *mx = jget(s, "maxItems"), *en = jget(s, "enum"), *co = jget(s, "const"),
+      *ao = jget(s, "anyOf"), *oo = jget(s, "oneOf");
+    if (ao && oo) return js_fail("format: anyOf and oneOf together are not supported");
+    if (!ao) ao = oo;
+    if (ao) {
+        if (ty || pr || it || en || co || ao->t != 4 || !ao->kid || js_nr == 64)
+            return js_fail("format: anyOf / oneOf must be a non-empty array, without type, properties, items, enum or const");
+        int row = js_nr++; for (int c = 0; c < 6; c++) js_route[row][c] = -2;
+        for (J *b = ao->kid; b; b = b->next) {
+            int m = js_comp(b, depth + 1); if (js_err) return -1;
+            for (int c = 0; c < 6; c++) if (js_accepts(m, c)) {
+                if (js_route[row][c] != -2) return js_fail("format: anyOf / oneOf branches must start with different JSON types");
+                js_route[row][c] = (short)m;
+            }
+        }
+        js_n[n].alt = (short)row; js_n[n].types = T_ANY; return n;
+    }
+    if (en || co) {
+        if (en && (en->t != 4 || !en->kid)) return js_fail("format: enum must be a non-empty array");
+        d->lit0 = (short)js_nl;
+        for (J *v = en ? en->kid : co; v; v = en ? v->next : NULL) { if (js_lit_of(v) < 0) return -1; js_n[n].nlit++; }
+        if (js_n[n].nlit > 64) return js_fail("format: at most 64 enum values");
+        js_n[n].types = T_ANY; return n;
+    }
+    if (ty) {
+        static const char *names[] = {"null", "boolean", "integer", "number", "string", "array", "object"};
+        for (J *v = ty->t == 4 ? ty->kid : ty; v; v = ty->t == 4 ? v->next : NULL) {
+            int i = 0; while (i < 7 && (v->t != 3 || strcmp(v->s, names[i]))) i++;
+            if (i == 7) return js_fail("format: type must be null, boolean, integer, number, string, array or object");
+            js_n[n].types |= (unsigned char)(1 << i);
+        }
+    } else js_n[n].types = pr || ap ? T_OBJ : it || mn || mx ? T_ARR : T_ANY;
+    if (pr || (ap && ap->t == 1 && !ap->n)) {   // the listed properties, in order, and no others
+        if (pr && pr->t != 5) return js_fail("format: properties must be an object");
+        if (ap && !(ap->t == 1 && !ap->n)) return js_fail("format: additionalProperties beside properties is not supported");
+        js_n[n].obj = 1; js_n[n].key0 = (short)js_nl;
+        for (J *p = pr ? pr->kid : NULL; p; p = p->next) {
+            Buf b = {0}; bjson(&b, p->key, strlen(p->key)); int k = js_addlit(b.p, b.n); free(b.p);
+            if (k < 0) return -1;
+            js_n[n].nprop++;
+        }
+        if (js_n[n].nprop > 64) return js_fail("format: at most 64 properties per object");
+        int i = 0;
+        for (J *p = pr ? pr->kid : NULL; p; p = p->next, i++) {
+            int m = js_comp(p, depth + 1); if (js_err) return -1;
+            int k = js_n[n].key0 + i; js_pnode[k] = (short)m; js_preq[k] = 0;
+        }
+        for (J *r = rq && rq->t == 4 ? rq->kid : NULL; r; r = r->next) {
+            int i2 = 0; J *p = pr ? pr->kid : NULL;
+            while (p && (r->t != 3 || strcmp(p->key, r->s))) { p = p->next; i2++; }
+            if (!p) return js_fail("format: required names a property that is not in properties");
+            js_preq[js_n[n].key0 + i2] = 1;
+        }
+    } else if (ap && !(ap->t == 1 && ap->n) && !(ap->t == 5 && !ap->kid)) return js_fail("format: additionalProperties as a schema is not supported");
+    if (rq && !(rq->t == 4 && (pr || !rq->kid))) return js_fail("format: required needs properties");
+    if (it) { if (it->t == 4) return js_fail("format: items as an array (tuples) is not supported"); int m = js_comp(it, depth + 1); if (js_err) return -1; js_n[n].items = (short)m; }
+    if ((mn && (mn->t != 2 || mn->n < 0 || mn->n > 65535 || mn->n != (int)mn->n)) || (mx && (mx->t != 2 || mx->n < 0 || mx->n > 65535 || mx->n != (int)mx->n)))
+        return js_fail("format: minItems and maxItems must be integers 0..65535");
+    js_n[n].minI = mn ? (int)mn->n : 0; js_n[n].maxI = mx ? (int)mx->n : -1;
+    if (mn && mx && mn->n > mx->n) return js_fail("format: minItems is above maxItems");
+    return n;
+}
+static int js_compile(const J *schema) {   // the root node, or -1 for any value; js_err on failure
+    js_reset(); js_root = schema; return js_comp(schema, 0);
+}
+static int js_object(void) { js_reset(); JSn *d = &js_n[js_nn]; memset(d, 0, sizeof *d); d->types = T_OBJ; d->items = d->alt = d->maxI = -1; return js_nn++; }
+
+// Modes: what the next significant byte may be. Lexer states for strings, numbers, literals and enum literals / keys.
 enum { JV, JOBJ_FIRST, JOBJ_KEY, JCOLON, JAFTER, JARR_FIRST, JDONE };
-enum { LX_NONE, LX_STR, LX_ESC, LX_U, LX_NUM, LX_LIT };
+enum { LX_NONE, LX_STR, LX_ESC, LX_U, LX_NUM, LX_LIT, LX_ENUM };
 enum { N_MINUS, N_ZERO, N_INT, N_DOT, N_FRAC, N_E, N_ESIGN, N_EXP };
+typedef struct JFr { unsigned char kind, pidx; short node; unsigned short cnt; } JFr;   // kind 'o' / 'a'; node: the
+// object's or array's schema node (-1 any); pidx: the next property; cnt: the array's values so far
 typedef struct JFs {
-    unsigned char mode, lx, key, sub, cnt, ws, depth, u8; char lit;   // key: the string is an object key; lit: 't', 'f',
-    // 'n'; u8: continuation bytes a string's UTF-8 character still needs
-    unsigned char stack[64];   // 'o' / 'a'
+    unsigned char mode, lx, key, sub, cnt, ws, depth, u8, nint; char lit;   // key: the string is an object key; lit: 't',
+    // 'f', 'n'; u8: continuation bytes a string's UTF-8 character still needs; nint: the number is an integer
+    short vnode, lbase; unsigned short lpos; uint64_t lmask;   // vnode: the schema node of the value JV expects;
+    // LX_ENUM: the literals lbase + k for the bits k of lmask match the lpos bytes so far
+    JFr stack[64];
 } JF;
+static void jf_cp(JF *d, const JF *s) { memcpy(d, s, offsetof(JF, stack) + s->depth * sizeof(JFr)); }
 static int jf_end_value(JF *f) {   // a value is complete: back to its container (or done)
     if (!f->depth) { f->mode = JDONE; return 1; }
     f->mode = JAFTER; return 1;
@@ -261,6 +409,56 @@ static int jf_byte(JF *f, unsigned char c);
 static int jf_num_end(JF *f, unsigned char c) {   // c does not continue the number: end it (if it may end) and redo c
     if (f->sub != N_ZERO && f->sub != N_INT && f->sub != N_FRAC && f->sub != N_EXP) return 0;
     f->lx = LX_NONE; jf_end_value(f); return jf_byte(f, c);
+}
+static int jf_key(JF *f) {   // an object key's opening quote
+    JFr *r = &f->stack[f->depth - 1];
+    if (r->node < 0) { f->lx = LX_STR; f->key = 1; f->vnode = -1; return 1; }
+    const JSn *s = &js_n[r->node]; uint64_t m = 0;
+    for (int k = r->pidx; k < s->nprop; k++) { m |= 1ull << k; if (js_preq[s->key0 + k]) break; }   // up to the next required
+    if (!m) return 0;
+    f->lx = LX_ENUM; f->key = 1; f->lbase = s->key0; f->lmask = m; f->lpos = 1; return 1;
+}
+static int jf_reqleft(const JF *f) {   // the object still needs a required property
+    const JFr *r = &f->stack[f->depth - 1];
+    if (r->node < 0) return 0;
+    const JSn *s = &js_n[r->node];
+    for (int k = r->pidx; k < s->nprop; k++) if (js_preq[s->key0 + k]) return 1;
+    return 0;
+}
+static int jf_value(JF *f, unsigned char c) {   // the first byte of a value of node f->vnode
+    int n = f->vnode, cls = js_class(c);
+    if (cls < 0) return 0;
+    while (n >= 0 && js_n[n].alt >= 0) { n = js_route[js_n[n].alt][cls]; if (n == -2) return 0; }   // nested anyOf too
+    f->nint = 0;
+    if (n >= 0) {
+        const JSn *s = &js_n[n];
+        if (s->nlit) {
+            uint64_t m = 0;
+            for (int k = 0; k < s->nlit; k++) if ((unsigned char)js_lit[s->lit0 + k][0] == c) m |= 1ull << k;
+            if (!m) return 0;
+            f->lx = LX_ENUM; f->key = 0; f->lbase = s->lit0; f->lmask = m; f->lpos = 1; return 1;
+        }
+        if (!js_accepts(n, cls)) return 0;
+        f->nint = !(s->types & T_NUM);
+    }
+    if (c == '{' || c == '[') {
+        if (f->depth == 64) return 0;
+        JFr *r = &f->stack[f->depth++]; r->kind = c == '{' ? 'o' : 'a'; r->pidx = 0; r->cnt = 0;
+        r->node = (short)(n >= 0 && (c == '[' || js_n[n].obj) ? n : -1);
+        f->mode = c == '{' ? JOBJ_FIRST : JARR_FIRST; return 1;
+    }
+    if (c == '"') { f->lx = LX_STR; f->key = 0; return 1; }
+    if (c == '-') { f->lx = LX_NUM; f->sub = N_MINUS; return 1; }
+    if (c == '0') { f->lx = LX_NUM; f->sub = N_ZERO; return 1; }
+    if (c >= '1' && c <= '9') { f->lx = LX_NUM; f->sub = N_INT; f->cnt = 1; return 1; }
+    f->lx = LX_LIT; f->lit = (char)c; f->cnt = 1; return 1;   // t, f, n
+}
+static int jf_item(JF *f, unsigned char c) {   // the first byte of an array's next value
+    JFr *r = &f->stack[f->depth - 1]; int n = r->node;
+    if (n >= 0 && js_n[n].maxI >= 0 && r->cnt >= js_n[n].maxI) return 0;
+    if (r->cnt < 65535) r->cnt++;
+    f->vnode = n >= 0 ? js_n[n].items : -1;
+    return jf_value(f, c);
 }
 static int jf_byte(JF *f, unsigned char c) {
     switch (f->lx) {
@@ -286,12 +484,28 @@ static int jf_byte(JF *f, unsigned char c) {
         if (!w[++f->cnt]) { f->lx = LX_NONE; return jf_end_value(f); }
         return 1;
     }
+    case LX_ENUM: {   // keys and enum values: continue the literals c continues; else one ends here and c is redone
+        uint64_t nm = 0, done = 0;
+        for (uint64_t m = f->lmask; m; m &= m - 1) {
+            int k = __builtin_ctzll(m), i = f->lbase + k;
+            if (js_ll[i] == f->lpos) done |= 1ull << k;
+            else if ((unsigned char)js_lit[i][f->lpos] == c) nm |= 1ull << k;
+        }
+        if (nm) { f->lmask = nm; f->lpos++; return 1; }
+        if (!done) return 0;
+        f->lx = LX_NONE;
+        if (f->key) {
+            int i = f->lbase + __builtin_ctzll(done);
+            f->stack[f->depth - 1].pidx = (unsigned char)(i - f->lbase + 1); f->vnode = js_pnode[i]; f->mode = JCOLON;
+        } else jf_end_value(f);
+        return jf_byte(f, c);
+    }
     case LX_NUM: {
-        int d = c >= '0' && c <= '9';
+        int d = c >= '0' && c <= '9', fr = !f->nint && c == '.', ex = !f->nint && (c == 'e' || c == 'E');
         switch (f->sub) {
         case N_MINUS: if (c == '0') { f->sub = N_ZERO; return 1; } if (d) { f->sub = N_INT; f->cnt = 1; return 1; } return 0;
-        case N_ZERO: if (c == '.') { f->sub = N_DOT; return 1; } if (c == 'e' || c == 'E') { f->sub = N_E; return 1; } if (d) return 0; return jf_num_end(f, c);
-        case N_INT: if (d) return ++f->cnt <= 16; if (c == '.') { f->sub = N_DOT; return 1; } if (c == 'e' || c == 'E') { f->sub = N_E; return 1; } return jf_num_end(f, c);
+        case N_ZERO: if (fr) { f->sub = N_DOT; return 1; } if (ex) { f->sub = N_E; return 1; } if (d) return 0; return jf_num_end(f, c);
+        case N_INT: if (d) return ++f->cnt <= 16; if (fr) { f->sub = N_DOT; return 1; } if (ex) { f->sub = N_E; return 1; } return jf_num_end(f, c);
         case N_DOT: if (d) { f->sub = N_FRAC; f->cnt = 1; return 1; } return 0;
         case N_FRAC: if (d) return ++f->cnt <= 16; if (c == 'e' || c == 'E') { f->sub = N_E; return 1; } return jf_num_end(f, c);
         case N_E: if (c == '+' || c == '-') { f->sub = N_ESIGN; return 1; } if (d) { f->sub = N_EXP; f->cnt = 1; return 1; } return 0;
@@ -314,30 +528,33 @@ static int jf_byte(JF *f, unsigned char c) {
     switch (f->mode) {
     case JDONE: return 0;
     case JCOLON: if (c == ':') { f->mode = JV; return 1; } return 0;
-    case JOBJ_FIRST: if (c == '}') { f->depth--; return jf_end_value(f); } /* fall through */
-    case JOBJ_KEY: if (c == '"') { f->lx = LX_STR; f->key = 1; return 1; } return 0;
-    case JAFTER:
-        if (c == ',') { f->mode = f->stack[f->depth - 1] == 'o' ? JOBJ_KEY : JV; return 1; }
-        if (c == (f->stack[f->depth - 1] == 'o' ? '}' : ']')) { f->depth--; return jf_end_value(f); }
-        return 0;
-    case JARR_FIRST: if (c == ']') { f->depth--; return jf_end_value(f); } /* fall through */
-    case JV:
-        if (!f->depth && c != '{') return 0;   // the root is an object
-        if (c == '{' || c == '[') {
-            if (f->depth == sizeof f->stack) return 0;
-            f->stack[f->depth++] = c == '{' ? 'o' : 'a'; f->mode = c == '{' ? JOBJ_FIRST : JARR_FIRST; return 1;
+    case JOBJ_FIRST: if (c == '}') { if (jf_reqleft(f)) return 0; f->depth--; return jf_end_value(f); } /* fall through */
+    case JOBJ_KEY: if (c == '"') return jf_key(f); return 0;
+    case JAFTER: {
+        JFr *r = &f->stack[f->depth - 1];
+        if (r->kind == 'o') {
+            if (c == ',') { if (r->node >= 0 && r->pidx >= js_n[r->node].nprop) return 0; f->mode = JOBJ_KEY; return 1; }
+            if (c == '}') { if (jf_reqleft(f)) return 0; f->depth--; return jf_end_value(f); }
+            return 0;
         }
-        if (c == '"') { f->lx = LX_STR; f->key = 0; return 1; }
-        if (c == '-') { f->lx = LX_NUM; f->sub = N_MINUS; return 1; }
-        if (c == '0') { f->lx = LX_NUM; f->sub = N_ZERO; return 1; }
-        if (c >= '1' && c <= '9') { f->lx = LX_NUM; f->sub = N_INT; f->cnt = 1; return 1; }
-        if (c == 't' || c == 'f' || c == 'n') { f->lx = LX_LIT; f->lit = c; f->cnt = 1; return 1; }
+        if (c == ',') { if (r->node >= 0 && js_n[r->node].maxI >= 0 && r->cnt >= js_n[r->node].maxI) return 0; f->mode = JV; f->vnode = -3; return 1; }
+        if (c == ']') { if (r->node >= 0 && r->cnt < js_n[r->node].minI) return 0; f->depth--; return jf_end_value(f); }
         return 0;
+    }
+    case JARR_FIRST:
+        if (c == ']') { int n = f->stack[f->depth - 1].node; if (n >= 0 && js_n[n].minI > 0) return 0; f->depth--; return jf_end_value(f); }
+        return jf_item(f, c);
+    case JV:
+        if (f->vnode == -3) return jf_item(f, c);   // an array's next value (after a ',')
+        return jf_value(f, c);
     }
     return 0;
 }
-static void jf_init(JF *f) { memset(f, 0, sizeof *f); f->mode = JV; }
-static int jf_done(const JF *f) { return f->mode == JDONE && f->lx == LX_NONE; }
+static void jf_init(JF *f, int root) { memset(f, 0, sizeof *f); f->mode = JV; f->vnode = (short)root; }
+static int jf_done(const JF *f) {   // the reply may end here (a root number or enum literal ends at the end)
+    if (f->lx == LX_NUM || f->lx == LX_ENUM) { JF h; jf_cp(&h, f); return !f->depth && jf_byte(&h, '\n') && h.mode == JDONE && h.lx == LX_NONE; }
+    return f->mode == JDONE && f->lx == LX_NONE;
+}
 // the mask of tokens that keep the text a valid prefix (EOS once the object is complete); tokens grouped by first byte,
 // so a rejected first byte skips its group
 static int *jf_tok, jf_off[257], *jf_odd, jf_nodd;   // jf_odd: tokens with a '"', '\\' or control byte
@@ -350,7 +567,7 @@ static void jf_index(Engine *e) {
     for (int i = 0; i < n; i++) {
         int l, plain = 1; const unsigned char *p = (const unsigned char *)tok_piece(e->tok, i, &l);
         if (tok_is_special(e->tok, i) || l <= 0) continue;
-        JF g; jf_init(&g); g.lx = LX_STR;
+        JF g; jf_init(&g, -1); g.lx = LX_STR;
         for (int k = 0; k < l && plain; k++) plain = p[k] != '"' && p[k] != '\\' && jf_byte(&g, p[k]);
         plain = plain && g.lx == LX_STR && !g.u8;
         if (plain) jf_plain[i >> 5] |= 1u << (i & 31); else jf_odd[jf_nodd++] = i;
@@ -361,7 +578,7 @@ static void jf_index(Engine *e) {
     for (int i = 0; i < n; i++) { int l; const char *p = tok_piece(e->tok, i, &l); if (!tok_is_special(e->tok, i) && l > 0) jf_tok[cnt[(unsigned char)p[0]]++] = i; }
 }
 static int jf_ok(Engine *e, const JF *f, int id) {
-    int l; const char *p = tok_piece(e->tok, id, &l); JF h = *f;
+    int l; const char *p = tok_piece(e->tok, id, &l); JF h; jf_cp(&h, f);
     for (int i = 0; i < l; i++) if (!jf_byte(&h, (unsigned char)p[i])) return 0;
     return 1;
 }
@@ -375,10 +592,10 @@ static void jf_mask(Engine *e, const JF *f) {
     memset(m, 0, 4 * (size_t)((n + 31) / 32));
     for (int b = 0; b < 256; b++) {
         if (jf_off[b] == jf_off[b + 1]) continue;
-        JF g = *f; if (!jf_byte(&g, (unsigned char)b)) continue;
+        JF g; jf_cp(&g, f); if (!jf_byte(&g, (unsigned char)b)) continue;
         for (int k = jf_off[b]; k < jf_off[b + 1]; k++) {
             int id = jf_tok[k], l; const char *p = tok_piece(e->tok, id, &l);
-            JF h = g; int ok = 1;
+            JF h; jf_cp(&h, &g); int ok = 1;
             for (int i = 1; i < l && ok; i++) ok = jf_byte(&h, (unsigned char)p[i]);
             if (ok) m[id >> 5] |= 1u << (id & 31);
         }
@@ -605,12 +822,16 @@ static void handle(int fd, const char *method, const char *path, const char *bod
     J *req = jparse(body);
     if (!req || req->t != 5) { jfree(req); reply_error(fd, 400, "invalid JSON body"); return; }
     if (given(jget(req, "images"))) { jfree(req); reply_error(fd, 400, "qe --listen: images are not supported"); return; }
-    // JSON mode: Ollama's "format": "json", OpenAI's "response_format": {"type": "json_object"} (no JSON schemas)
+    // JSON mode: Ollama's "format": "json" or a JSON schema; OpenAI's "response_format": {"type": "json_object"} or
+    // {"type": "json_schema", "json_schema": {"schema": ...}}
     J *fm = jget(req, "format"), *rf = jget(req, "response_format"); const char *rft = jstr(rf, "type");
-    int fmt = (fm && fm->t == 3 && !strcmp(fm->s, "json")) || (rft && !strcmp(rft, "json_object"));
-    if ((given(fm) && !fmt) || (given(rf) && !fmt && !(rft && !strcmp(rft, "text")))) {
-        jfree(req); reply_error(fd, 400, "format: only \"json\" (json_object) is supported, not a JSON schema"); return;
+    J *sch = fm && fm->t == 5 ? fm : rft && !strcmp(rft, "json_schema") ? jget(jget(rf, "json_schema"), "schema") : NULL;
+    int fmt = (fm && fm->t == 3 && !strcmp(fm->s, "json")) || (rft && !strcmp(rft, "json_object")) || sch, root = -1;
+    if ((given(fm) && !fmt) || (given(rf) && !fmt && !(rft && !strcmp(rft, "text"))) || (rft && !strcmp(rft, "json_schema") && !sch)) {
+        jfree(req); reply_error(fd, 400, "format: \"json\", a JSON schema, or response_format json_object / json_schema"); return;
     }
+    if (sch) { root = js_compile(sch); if (js_err) { jfree(req); reply_error(fd, 400, js_err); return; } }
+    else if (fmt) root = js_object();
     int think = jbool(req, "think", 0);   // Qwen3's thinking mode: the reasoning comes back as "thinking"
     if (fmt && (think || given(jget(req, "tools")))) { jfree(req); reply_error(fd, 400, "format: not with think or tools"); return; }
     if (think && api == OPENAI_CHAT) { jfree(req); reply_error(fd, 400, "think: use /api/chat or /api/generate"); return; }
@@ -693,7 +914,7 @@ static void handle(int fd, const char *method, const char *path, const char *bod
     S.fd = fd; S.stream = stream; S.failed = 0; S.text.n = 0; S.sent = 0; S.model = mcopy; S.api = api; S.tpos = -1; S.nstop = nstop; S.hit = 0;
     S.think = think; S.phase = 0; S.lstrip = 0; S.thk.n = 0; S.tsent = 0; if (S.thk.p) S.thk.p[0] = 0;
     static JF jfs; S.fmt = fmt; S.jf = &jfs; engine_mask(S.e, fmt);
-    if (fmt) { jf_index(S.e); jf_init(&jfs); jf_mask(S.e, &jfs); }   // the first token's mask
+    if (fmt) { jf_index(S.e); jf_init(&jfs, root); jf_mask(S.e, &jfs); }   // the first token's mask
     S.created = (long)time(NULL); snprintf(S.id, sizeof S.id, "chatcmpl-%08x%06x", (unsigned)rand(), (unsigned)S.created & 0xffffff);
     if (S.text.p) S.text.p[0] = 0;
     if (stream) {
