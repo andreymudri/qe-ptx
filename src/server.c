@@ -1,9 +1,10 @@
 // qe --listen [HOST:]PORT: an Ollama-compatible HTTP API (POST /api/chat, POST /api/generate, GET /api/tags,
-// GET /api/version) on one single-stream engine, one request at a time. Each request renders its conversation in
+// GET /api/version) and OpenAI's POST /v1/chat/completions and GET /v1/models, on one single-stream engine, one
+// request at a time. Tools (function calling) follow Qwen3's template: <tool_call> JSON in the reply becomes tool_calls. Each request renders its conversation in
 // Qwen3's chat template (non-thinking), keeps the longest token prefix the KV cache already holds (as --chat does) and
 // prefills only the rest; replies stream as NDJSON (chunked) unless "stream": false. Options follow Ollama's defaults
 // (temperature 0.8, top_k 40, top_p 0.9, min_p 0, repeat_penalty 1.1 over repeat_last_n 64, seed random, num_predict
-// -1 = until EOS or the context is full); temperature 0 is greedy. Not supported: tools, images, "think": true,
+// -1 = until EOS or the context is full); temperature 0 is greedy. Not supported: images, "think": true,
 // "format", stop strings, "context" and num_ctx (the context is --ctx, default 8,192).
 #include "engine.h"
 #include <arpa/inet.h>
@@ -86,8 +87,9 @@ static J *jvalue(int depth) {
     if (*jp == '"') { v->t = 3; if (!(v->s = jstring())) goto bad; return v; }
     if (!strncmp(jp, "true", 4) || !strncmp(jp, "false", 5)) { v->t = 1; v->n = *jp == 't'; jp += *jp == 't' ? 4 : 5; return v; }
     if (!strncmp(jp, "null", 4)) { jp += 4; return v; }
+    if (*jp != '-' && (*jp < '0' || *jp > '9')) goto bad;
     char *e; v->n = strtod(jp, &e);
-    if (e == jp) goto bad;
+    if (e == jp || !(v->s = strndup(jp, e - jp)) || strpbrk(v->s, "xXnNiI")) goto bad;   // the token, so jdump can tell 1 from 1.0
     v->t = 2; jp = e; return v;
 bad:
     jfree(v); return NULL;
@@ -126,6 +128,8 @@ static void bjson(Buf *b, const char *s, size_t l) {   // a JSON string literal 
         else if (c == '\n') bput(b, "\\n", 2);
         else if (c == '\r') bput(b, "\\r", 2);
         else if (c == '\t') bput(b, "\\t", 2);
+        else if (c == '\b') bput(b, "\\b", 2);
+        else if (c == '\f') bput(b, "\\f", 2);
         else if (c < 0x20) bfmt(b, "\\u%04x", c);
         else bput(b, (const char *)&c, 1);
     }
@@ -160,33 +164,89 @@ static int chunk(int fd, const char *p, size_t l) {   // one chunk of a chunked 
     return wall(fd, h, hl) || wall(fd, p, l) || wall(fd, "\r\n", 2);
 }
 
+// json.dumps style (Qwen3's template renders tools and tool-call arguments with tojson): ", " and ": " separators,
+// non-ASCII kept, integers without a fraction, other numbers in the shortest form that reads back
+static void jdump(Buf *b, const J *v) {
+    char t[40];
+    switch (v ? v->t : 0) {
+    case 1: bstr(b, v->n ? "true" : "false"); return;
+    case 2:
+        if (v->s && !strpbrk(v->s, ".eE")) { bstr(b, strcmp(v->s, "-0") ? v->s : "0"); return; }   // a Python int
+        if (!isfinite(v->n)) { bstr(b, isnan(v->n) ? "NaN" : v->n > 0 ? "Infinity" : "-Infinity"); return; }
+        {   // a Python float: repr's shortest digits, fixed notation for exponents -4..15
+            int pr = 0; for (; pr < 17; pr++) { snprintf(t, sizeof t, "%.*e", pr, v->n); if (strtod(t, NULL) == v->n) break; }
+            char dg[24]; int nd = 0, neg = t[0] == '-'; const char *q = t + neg;
+            for (; *q != 'e'; q++) if (*q != '.') dg[nd++] = *q;
+            int x = atoi(q + 1);
+            while (nd > 1 && dg[nd - 1] == '0') nd--;
+            if (neg) bstr(b, "-");
+            if (x < -4 || x >= 16) {
+                bput(b, dg, 1); if (nd > 1) { bstr(b, "."); bput(b, dg + 1, nd - 1); }
+                bfmt(b, "e%c%02d", x < 0 ? '-' : '+', abs(x));
+            } else if (x < 0) {
+                bstr(b, "0."); for (int i = -1; i > x; i--) bstr(b, "0"); bput(b, dg, nd);
+            } else {
+                for (int i = 0; i <= x; i++) bput(b, i < nd ? dg + i : "0", 1);
+                bstr(b, "."); if (nd > x + 1) bput(b, dg + x + 1, nd - x - 1); else bstr(b, "0");
+            }
+        }
+        return;
+    case 3: bjson(b, v->s, strlen(v->s)); return;
+    case 4: case 5:
+        bput(b, v->t == 4 ? "[" : "{", 1);
+        for (const J *c = v->kid; c; c = c->next) {
+            if (c != v->kid) bstr(b, ", ");
+            if (v->t == 5) { bjson(b, c->key, strlen(c->key)); bstr(b, ": "); }
+            jdump(b, c);
+        }
+        bput(b, v->t == 4 ? "]" : "}", 1); return;
+    default: bstr(b, "null");
+    }
+}
+
 // ---- generation state (one engine, one request at a time) ----
+enum { OLLAMA_CHAT, OLLAMA_GEN, OPENAI_CHAT };
 static struct {
     Engine *e; int ctx, *p, *kv, nkv, *out; const char *model;
-    int fd, stream, failed; Buf text, pend; size_t sent;   // streaming: text so far, bytes sent
+    int fd, stream, failed, api, tools, tpos;   // tpos: offset of the first <tool_call> in text (-1: none)
+    Buf text; size_t sent; char id[40]; long created;
 } S;
 static void now_iso(char *t, size_t n) {
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); struct tm tm; gmtime_r(&ts.tv_sec, &tm);
     size_t l = strftime(t, n, "%Y-%m-%dT%H:%M:%S", &tm); snprintf(t + l, n - l, ".%09ldZ", ts.tv_nsec);
 }
-static void emit(int chat, const char *s, size_t l, int done) {   // one streamed NDJSON object (not the final one)
-    char t[48]; now_iso(t, sizeof t);
-    Buf b = {0};
-    bstr(&b, "{\"model\":"); bjson(&b, S.model, strlen(S.model)); bfmt(&b, ",\"created_at\":\"%s\",", t);
-    if (chat) { bstr(&b, "\"message\":{\"role\":\"assistant\",\"content\":"); bjson(&b, s, l); bstr(&b, "},"); }
-    else { bstr(&b, "\"response\":"); bjson(&b, s, l); bstr(&b, ","); }
-    bfmt(&b, "\"done\":%s}\n", done ? "true" : "false");
-    if (chunk(S.fd, b.p, b.n)) S.failed = 1, S.e->halt = 1;   // the client went away: end the generation
-    free(b.p);
+static void send_obj(Buf *b) {   // one streamed object: an NDJSON line (Ollama) or an SSE event (OpenAI)
+    Buf o = {0};
+    if (S.api == OPENAI_CHAT) { bstr(&o, "data: "); bput(&o, b->p, b->n); bstr(&o, "\n\n"); }
+    else { bput(&o, b->p, b->n); bstr(&o, "\n"); }
+    if (chunk(S.fd, o.p, o.n)) S.failed = 1, S.e->halt = 1;   // the client went away: end the generation
+    free(o.p);
 }
-static int S_chat;
+static void head(Buf *b) {   // the common start of a response object
+    if (S.api == OPENAI_CHAT) {
+        bfmt(b, "{\"id\":\"%s\",\"object\":\"chat.completion%s\",\"created\":%ld,\"model\":", S.id, S.stream ? ".chunk" : "", S.created);
+        bjson(b, S.model, strlen(S.model)); bstr(b, ",\"system_fingerprint\":\"qe\",");
+    } else {
+        char t[48]; now_iso(t, sizeof t);
+        bstr(b, "{\"model\":"); bjson(b, S.model, strlen(S.model)); bfmt(b, ",\"created_at\":\"%s\",", t);
+    }
+}
+static void emit(const char *s, size_t l) {   // streamed reply text
+    Buf b = {0}; head(&b);
+    if (S.api == OPENAI_CHAT) { bstr(&b, "\"choices\":[{\"index\":0,\"delta\":{\"content\":"); bjson(&b, s, l); bstr(&b, "},\"finish_reason\":null}]}"); }
+    else if (S.api == OLLAMA_CHAT) { bstr(&b, "\"message\":{\"role\":\"assistant\",\"content\":"); bjson(&b, s, l); bstr(&b, "},\"done\":false}"); }
+    else { bstr(&b, "\"response\":"); bjson(&b, s, l); bstr(&b, ",\"done\":false}"); }
+    send_obj(&b); free(b.p);
+}
 static void on_tok(Engine *e, int t) {
-    if (tok_is_special(e->tok, t)) return;   // EOS / <|im_end|> and other control tokens are not text
     int l; const char *p = tok_piece(e->tok, t, &l);
+    int call = S.tools && tok_is_special(e->tok, t) && ((l == 11 && !memcmp(p, "<tool_call>", 11)) || (l == 12 && !memcmp(p, "</tool_call>", 12)));
+    if (tok_is_special(e->tok, t) && !call) return;   // EOS / <|im_end|> and other control tokens are not text
+    if (call && S.tpos < 0) S.tpos = (int)S.text.n;
     bput(&S.text, p, l);
     if (!S.stream) return;
-    size_t w = utf8_whole(S.text.p, S.text.n);   // stream whole UTF-8 characters only
-    if (w > S.sent) { emit(S_chat, S.text.p + S.sent, w - S.sent, 0); S.sent = w; }
+    size_t w = S.tpos >= 0 ? (size_t)S.tpos : utf8_whole(S.text.p, S.text.n);   // whole UTF-8 characters, no tool calls
+    if (w > S.sent) { emit(S.text.p + S.sent, w - S.sent); S.sent = w; }
 }
 
 // the Qwen3 template's reply text for an assistant message in the history: with a </think>, the part after the last
@@ -198,43 +258,126 @@ static const char *strip_think(const char *c) {
     while (*r == '\n') r++;
     return r;
 }
-
 // a field that asks for something: not null, an empty array or an empty string (Ollama's clients send "tools": [],
 // "format": "" and "images": [] on every call)
 static int given(const J *v) { return v && v->t && !(v->t == 4 && !v->kid) && !(v->t == 3 && !*v->s); }
+// message content: a string, null, or (OpenAI) an array of parts whose "text" fields are joined
+static int content(Buf *b, const J *m) {
+    J *c = jget(m, "content");
+    if (!c || !c->t) return 0;
+    if (c->t == 3) { bstr(b, c->s); return 0; }
+    if (c->t != 4) return -1;
+    for (J *x = c->kid; x; x = x->next) { const char *t = jstr(x, "text"); if (!t) return -1; bstr(b, t); }
+    return 0;
+}
+static const char *TOOLS_HEAD = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+    "You are provided with function signatures within <tools></tools> XML tags:\n<tools>";
+static const char *TOOLS_TAIL = "\n</tools>\n\nFor each function call, return a json object with function name and arguments "
+    "within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n";
+// Qwen3's chat template (non-thinking generation prompt). NULL, or the error.
+static const char *render(Buf *conv, const J *msgs, const J *tools) {
+    const J *m = msgs->kid; Buf c = {0};
+    if (given(tools)) {
+        if (tools->t != 4) return "tools: an array is required";
+        bstr(conv, "<|im_start|>system\n");
+        const char *r = m ? jstr(m, "role") : NULL;
+        if (r && !strcmp(r, "system")) {
+            if (content(conv, m)) return "messages: bad content";
+            bstr(conv, "\n\n"); m = m->next;
+        }
+        bstr(conv, TOOLS_HEAD);
+        for (const J *t = tools->kid; t; t = t->next) { bstr(conv, "\n"); jdump(conv, t); }
+        bstr(conv, TOOLS_TAIL);
+    }
+    const char *prev = NULL;
+    for (; m; m = m->next) {
+        const char *role = jstr(m, "role"), *nrole = m->next ? jstr(m->next, "role") : NULL;
+        if (!role || (strcmp(role, "system") && strcmp(role, "user") && strcmp(role, "assistant") && strcmp(role, "tool")))
+            { free(c.p); return "messages: each needs a role system, user, assistant or tool"; }
+        c.n = 0; if (c.p) c.p[0] = 0;
+        if (content(&c, m)) { free(c.p); return "messages: content must be a string, null or an array of text parts"; }
+        const char *txt = c.p ? c.p : "";
+        if (!strcmp(role, "tool")) {
+            if (!prev || strcmp(prev, "tool")) bstr(conv, "<|im_start|>user");
+            bstr(conv, "\n<tool_response>\n"); bstr(conv, txt); bstr(conv, "\n</tool_response>");
+            if (!nrole || strcmp(nrole, "tool")) bstr(conv, "<|im_end|>\n");
+        } else if (!strcmp(role, "assistant")) {
+            txt = strip_think(txt);
+            bstr(conv, "<|im_start|>assistant\n"); bstr(conv, txt);
+            J *tc = jget(m, "tool_calls"); int k = 0;
+            for (J *x = tc && tc->t == 4 ? tc->kid : NULL; x; x = x->next, k++) {
+                J *f = jget(x, "function"); if (!f) f = x;
+                const char *name = jstr(f, "name"); J *a = jget(f, "arguments");
+                if (!name) { free(c.p); return "tool_calls: each needs a function name"; }
+                if ((k == 0 && *txt) || k > 0) bstr(conv, "\n");
+                bstr(conv, "<tool_call>\n{\"name\": \""); bstr(conv, name); bstr(conv, "\", \"arguments\": ");
+                if (a && a->t == 3) bstr(conv, a->s); else jdump(conv, a);
+                bstr(conv, "}\n</tool_call>");
+            }
+            bstr(conv, "<|im_end|>\n");
+        } else { bstr(conv, "<|im_start|>"); bstr(conv, role); bstr(conv, "\n"); bstr(conv, txt); bstr(conv, "<|im_end|>\n"); }
+        prev = role;
+    }
+    free(c.p);
+    bstr(conv, "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+    return NULL;
+}
+// the reply's tool calls (each <tool_call>{"name": ..., "arguments": {...}}</tool_call> that parses), as Ollama's or
+// OpenAI's tool_calls array; 0 if none
+static int tool_calls(Buf *b, const char *t, int openai) {
+    int k = 0;
+    for (const char *p = strstr(t, "<tool_call>"); p; p = strstr(p, "<tool_call>")) {
+        p += 11;
+        const char *e = strstr(p, "</tool_call>"); size_t l = e ? (size_t)(e - p) : strlen(p);
+        char *body = strndup(p, l); J *v = jparse(body); free(body);
+        const char *name = jstr(v, "name"); J *a = jget(v, "arguments");
+        if (name) {
+            bstr(b, k ? "," : "[");
+            if (openai) {
+                bfmt(b, "{\"index\":%d,\"id\":\"call_%s_%d\",\"type\":\"function\",\"function\":{\"name\":", k, S.id + 9, k);
+                bjson(b, name, strlen(name)); bstr(b, ",\"arguments\":");
+                Buf as = {0}; if (a && a->t == 3) bstr(&as, a->s); else if (a) jdump(&as, a); else bstr(&as, "{}");
+                bjson(b, as.p, as.n); free(as.p); bstr(b, "}}");
+            } else {
+                bstr(b, "{\"function\":{\"index\":"); bfmt(b, "%d", k); bstr(b, ",\"name\":"); bjson(b, name, strlen(name));
+                bstr(b, ",\"arguments\":"); if (a && a->t == 5) jdump(b, a); else bstr(b, "{}"); bstr(b, "}}");
+            }
+            k++;
+        }
+        jfree(v);
+        if (!e) break;
+        p = e + 12;
+    }
+    if (k) bstr(b, "]");
+    return k;
+}
 
 static void handle(int fd, const char *method, const char *path, const char *body) {
-    int chat = !strcmp(path, "/api/chat"), gen = !strcmp(path, "/api/generate");
-    if (!strcmp(method, "GET") && (!strcmp(path, "/") || !strcmp(path, "/api/version") || !strcmp(path, "/api/tags") || !strcmp(path, "/api/ps"))) {
+    int api = !strcmp(path, "/api/chat") ? OLLAMA_CHAT : !strcmp(path, "/api/generate") ? OLLAMA_GEN :
+              !strcmp(path, "/v1/chat/completions") ? OPENAI_CHAT : -1;
+    if (!strcmp(method, "GET")) {
         Buf b = {0};
         if (!strcmp(path, "/")) { reply(fd, 200, "text/plain", "qe is running"); return; }
         if (!strcmp(path, "/api/version")) bstr(&b, "{\"version\":\"0.0.0-qe\"}");
-        else {
+        else if (!strcmp(path, "/api/tags") || !strcmp(path, "/api/ps"))
             bfmt(&b, "{\"models\":[{\"name\":\"qe\",\"model\":\"qe\",\"size\":%zu,\"details\":{\"family\":\"qwen3\",\"quantization_level\":\"Q4_K_M\",\"context_length\":%d}}]}",
                  S.e->weight_bytes, S.ctx);
-        }
-        reply(fd, 200, "application/json", b.p); free(b.p); return;
+        else if (!strcmp(path, "/v1/models")) bstr(&b, "{\"object\":\"list\",\"data\":[{\"id\":\"qe\",\"object\":\"model\",\"created\":0,\"owned_by\":\"qe\"}]}");
+        if (b.p) { reply(fd, 200, "application/json", b.p); free(b.p); return; }
     }
-    if (strcmp(method, "POST") || (!chat && !gen)) { reply_error(fd, 404, "not found"); return; }
+    if (strcmp(method, "POST") || api < 0) { reply_error(fd, 404, "not found"); return; }
     J *req = jparse(body);
     if (!req || req->t != 5) { jfree(req); reply_error(fd, 400, "invalid JSON body"); return; }
-    if (given(jget(req, "tools")) || given(jget(req, "images")) || given(jget(req, "format")) || jbool(req, "think", 0)) {
-        jfree(req); reply_error(fd, 400, "qe --listen: tools, images, format and think are not supported"); return;
+    if (given(jget(req, "images")) || given(jget(req, "format")) || given(jget(req, "response_format")) || jbool(req, "think", 0)) {
+        jfree(req); reply_error(fd, 400, "qe --listen: images, format and think are not supported"); return;
     }
-    // the prompt text
+    J *tools = jget(req, "tools");
+    if (api == OLLAMA_GEN && given(tools)) { jfree(req); reply_error(fd, 400, "/api/generate: tools need /api/chat"); return; }
     Buf conv = {0};
-    if (chat) {
+    if (api != OLLAMA_GEN) {
         J *m = jget(req, "messages");
-        if (!m || m->t != 4) { jfree(req); reply_error(fd, 400, "messages: an array is required"); return; }
-        for (J *x = m->kid; x; x = x->next) {
-            const char *role = jstr(x, "role"), *c = jstr(x, "content");
-            if (!role || !c || (strcmp(role, "system") && strcmp(role, "user") && strcmp(role, "assistant"))) {
-                free(conv.p); jfree(req); reply_error(fd, 400, "messages: each needs role system/user/assistant and a string content"); return;
-            }
-            if (!strcmp(role, "assistant")) c = strip_think(c);
-            bstr(&conv, "<|im_start|>"); bstr(&conv, role); bstr(&conv, "\n"); bstr(&conv, c); bstr(&conv, "<|im_end|>\n");
-        }
-        bstr(&conv, "<|im_start|>assistant\n<think>\n\n</think>\n\n");
+        const char *err = !m || m->t != 4 ? "messages: an array is required" : render(&conv, m, tools);
+        if (err) { free(conv.p); jfree(req); reply_error(fd, 400, err); return; }
     } else {
         const char *pr = jstr(req, "prompt"), *sys = jstr(req, "system");
         if (!pr) { jfree(req); reply_error(fd, 400, "prompt: a string is required"); return; }
@@ -244,11 +387,14 @@ static void handle(int fd, const char *method, const char *path, const char *bod
             bstr(&conv, "<|im_start|>user\n"); bstr(&conv, pr); bstr(&conv, "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n");
         }
     }
-    // options (Ollama's defaults)
-    J *o = jget(req, "options");
-    double temp = jnum(o, "temperature", 0.8), topp = jnum(o, "top_p", 0.9), minp = jnum(o, "min_p", 0), rp = jnum(o, "repeat_penalty", 1.1);
-    double fp = jnum(o, "frequency_penalty", 0), pp = jnum(o, "presence_penalty", 0);
-    int topk = (int)jnum(o, "top_k", 40), rl = (int)jnum(o, "repeat_last_n", 64), np_ = (int)jnum(o, "num_predict", -1);
+    // options: Ollama's defaults; on /v1 the OpenAI fields at the top level, temperature and top_p 1 by default (as
+    // Ollama's OpenAI layer)
+    J *o = api == OPENAI_CHAT ? req : jget(req, "options");
+    int oa = api == OPENAI_CHAT;
+    double temp = jnum(o, "temperature", oa ? 1.0 : 0.8), topp = jnum(o, "top_p", oa ? 1.0 : 0.9), minp = jnum(o, "min_p", 0);
+    double rp = jnum(o, "repeat_penalty", 1.1), fp = jnum(o, "frequency_penalty", 0), pp = jnum(o, "presence_penalty", 0);
+    int topk = (int)jnum(o, "top_k", 40), rl = (int)jnum(o, "repeat_last_n", 64);
+    int np_ = (int)(oa ? jnum(o, "max_completion_tokens", jnum(o, "max_tokens", -1)) : jnum(o, "num_predict", -1));
     double sd = jnum(o, "seed", -1);
     if (rl < 0) rl = 256;   // -1: Ollama's "the whole context"; the kernel's window holds 256
     if (rl > 256) rl = 256;
@@ -261,18 +407,28 @@ static void handle(int fd, const char *method, const char *path, const char *bod
     int pen = rl > 0 && (rp != 1 || fp != 0 || pp != 0);
     engine_sampling(S.e, temp > 1e-4 ? (float)(1 / temp) : 0, minp > 0 ? logf((float)minp) : -INFINITY, seed, (unsigned)topk,
                     (float)topp, pen ? rl : 0, (float)rp, (float)fp, (float)pp);
-    int stream = jbool(req, "stream", 1);
+    int stream = jbool(req, "stream", oa ? 0 : 1);
+    J *so = jget(req, "stream_options"); int usage = oa && stream && jbool(so, "include_usage", 0);
     const char *model = jstr(req, "model");
     char *mcopy = strdup(model ? model : "qe");
+    S.tools = given(tools);
     jfree(req);
+    if (getenv("QE_PROMPT")) {   // tests/test_server.py: the rendered prompt of the last request, byte for byte
+        FILE *f = fopen(getenv("QE_PROMPT"), "wb"); if (f) { fwrite(conv.p, 1, conv.n, f); fclose(f); }
+    }
     int np = tok_encode(S.e->tok, conv.p, 1, S.p, S.ctx); free(conv.p);
     int room = S.ctx - np, gen_n = np_ > 0 && np_ < room ? np_ : room;
     if (gen_n < 1) { free(mcopy); reply_error(fd, 400, "the prompt fills the context (raise --ctx)"); return; }
     int np0 = 0; while (np0 < S.nkv && np0 < np - 1 && S.kv[np0] == S.p[np0]) np0++;   // the last prompt token always runs
-    S.fd = fd; S.stream = stream; S.failed = 0; S.text.n = 0; S.sent = 0; S.model = mcopy; S_chat = chat;
+    S.fd = fd; S.stream = stream; S.failed = 0; S.text.n = 0; S.sent = 0; S.model = mcopy; S.api = api; S.tpos = -1;
+    S.created = (long)time(NULL); snprintf(S.id, sizeof S.id, "chatcmpl-%08x%06x", (unsigned)rand(), (unsigned)S.created & 0xffffff);
     if (S.text.p) S.text.p[0] = 0;
-    static const char hdr[] = "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
-    if (stream && wall(fd, hdr, sizeof hdr - 1)) S.failed = 1;
+    if (stream) {
+        char hdr[160]; int hl = snprintf(hdr, sizeof hdr, "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                                         oa ? "text/event-stream" : "application/x-ndjson");
+        if (wall(fd, hdr, hl)) S.failed = 1;
+        if (oa && !S.failed) { Buf b = {0}; head(&b); bstr(&b, "\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"\"},\"finish_reason\":null}]}"); send_obj(&b); free(b.p); }
+    }
     S.e->halt = S.failed;
     struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
     double tp = 0, td = 0;
@@ -288,20 +444,56 @@ static void handle(int fd, const char *method, const char *path, const char *bod
     if (S.failed) { free(mcopy); return; }
     size_t whole = S.text.n ? utf8_whole(S.text.p, S.text.n) : 0;   // a cut inside a character: U+FFFD for its bytes
     if (whole < S.text.n) { S.text.n = whole; bput(&S.text, "\xEF\xBF\xBD", 3); }
-    char t[48]; now_iso(t, sizeof t);
+    if (!S.text.p) bstr(&S.text, "");
+    // the reply: text before the first tool call (trailing whitespace dropped when calls follow), then the calls
+    Buf calls = {0}; int ncall = S.tpos >= 0 ? tool_calls(&calls, S.text.p + S.tpos, oa) : 0;
+    size_t cl = S.tpos >= 0 ? (size_t)S.tpos : S.text.n;
+    if (ncall) while (cl && (S.text.p[cl - 1] == '\n' || S.text.p[cl - 1] == ' ')) cl--;
+    if (!ncall && S.tpos >= 0) cl = S.text.n;   // nothing parsed: the markers stay text
+    const char *fin = ncall ? "tool_calls" : eos ? "stop" : "length";
     Buf b = {0};
-    if (stream && S.sent < S.text.n) emit(chat, S.text.p + S.sent, S.text.n - S.sent, 0);
-    bstr(&b, "{\"model\":"); bjson(&b, mcopy, strlen(mcopy)); bfmt(&b, ",\"created_at\":\"%s\",", t);
-    const char *final = stream ? "" : S.text.p ? S.text.p : ""; size_t fl = stream ? 0 : S.text.n;
-    if (chat) { bstr(&b, "\"message\":{\"role\":\"assistant\",\"content\":"); bjson(&b, final, fl); bstr(&b, "},"); }
-    else { bstr(&b, "\"response\":"); bjson(&b, final, fl); bstr(&b, ","); }
+    if (stream) {
+        if (cl > S.sent) emit(S.text.p + S.sent, cl - S.sent);
+        if (ncall) {
+            head(&b);
+            if (oa) bstr(&b, "\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":");
+            else bstr(&b, "\"message\":{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":");
+            bput(&b, calls.p, calls.n); bstr(&b, oa ? "},\"finish_reason\":null}]}" : "},\"done\":false}");
+            send_obj(&b); b.n = 0;
+        }
+    }
+    head(&b);
+    const char *ct = stream ? "" : S.text.p; size_t ctl = stream ? 0 : cl;
     long long tot = (long long)((t1.tv_sec - t0.tv_sec) * 1000000000LL + (t1.tv_nsec - t0.tv_nsec));
-    bfmt(&b, "\"done\":true,\"done_reason\":\"%s\",\"total_duration\":%lld,\"load_duration\":0,\"prompt_eval_count\":%d,"
-         "\"prompt_eval_duration\":%lld,\"eval_count\":%d,\"eval_duration\":%lld}\n", eos ? "stop" : "length", tot, np - np0,
-         (long long)(tp * 1e9), got, (long long)(td * 1e9));
-    if (stream) { if (!chunk(fd, b.p, b.n)) wall(fd, "0\r\n\r\n", 5); }
-    else reply(fd, 200, "application/json", b.p);
-    free(b.p); free(mcopy);
+    if (oa) {
+        if (stream) bfmt(&b, "\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"%s\"}]}", fin);
+        else {
+            bstr(&b, "\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+            if (ncall && !ctl) bstr(&b, "null"); else bjson(&b, ct, ctl);
+            if (ncall) { bstr(&b, ",\"tool_calls\":"); bput(&b, calls.p, calls.n); }
+            bfmt(&b, "},\"finish_reason\":\"%s\"}],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}", fin, np, got, np + got);
+        }
+    } else {
+        if (api == OLLAMA_CHAT) {
+            bstr(&b, "\"message\":{\"role\":\"assistant\",\"content\":"); bjson(&b, ct, ctl);
+            if (ncall && !stream) { bstr(&b, ",\"tool_calls\":"); bput(&b, calls.p, calls.n); }
+            bstr(&b, "},");
+        } else { bstr(&b, "\"response\":"); bjson(&b, ct, ctl); bstr(&b, ","); }
+        bfmt(&b, "\"done\":true,\"done_reason\":\"%s\",\"total_duration\":%lld,\"load_duration\":0,\"prompt_eval_count\":%d,"
+             "\"prompt_eval_duration\":%lld,\"eval_count\":%d,\"eval_duration\":%lld}", eos || ncall ? "stop" : "length", tot, np - np0,
+             (long long)(tp * 1e9), got, (long long)(td * 1e9));
+    }
+    if (stream) {
+        send_obj(&b);
+        if (oa && usage) {
+            b.n = 0; head(&b);
+            bfmt(&b, "\"choices\":[],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"total_tokens\":%d}}", np, got, np + got);
+            send_obj(&b);
+        }
+        if (oa) { static const char done[] = "data: [DONE]\n\n"; chunk(fd, done, sizeof done - 1); }
+        if (!S.failed) wall(fd, "0\r\n\r\n", 5);
+    } else { bstr(&b, "\n"); reply(fd, 200, "application/json", b.p); }
+    free(b.p); free(calls.p); free(mcopy);
 }
 
 // e: loaded, engine_ctx done (and the draft attached, if any)
@@ -319,7 +511,7 @@ int serve_http(Engine *e, const char *addr) {
     if (inet_pton(AF_INET, host, &a.sin_addr) != 1) { fprintf(stderr, "--listen: bad IPv4 address %s\n", host); return 2; }
     if (bind(s, (struct sockaddr *)&a, sizeof a) || listen(s, 16)) { perror("--listen"); return 1; }
     signal(SIGPIPE, SIG_IGN);
-    fprintf(stderr, "[qe] listening on http://%s:%d (Ollama API: /api/chat, /api/generate), ctx %d\n", host, port, S.ctx);
+    fprintf(stderr, "[qe] listening on http://%s:%d (Ollama API: /api/chat, /api/generate; OpenAI: /v1/chat/completions), ctx %d\n", host, port, S.ctx);
     for (;;) {
         int fd = accept(s, NULL, NULL);
         if (fd < 0) {   // accept(2): pending network errors of the new connection are retried

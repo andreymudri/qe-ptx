@@ -629,8 +629,20 @@ over repeat_last_n 64 (−1 means 256 here), a random seed, and num_predict −1
 0 is greedy. The step graphs hold the sampling parameters, so a request whose options differ from the previous one's
 re-captures them on first use (`engine_sampling`). Streamed chunks carry whole UTF-8 characters only. When the client
 disconnects, the generation ends after the current step. `--ctx` (default 8,192) and `--draft` apply.
-Not supported yet: tools, images, `format` and `"think": true` are refused with 400 when a request asks for them. Empty
-values (`"tools": []`, `"format": ""`, null), which Ollama's clients send on every call, are accepted. Ignored: stop
+Tools (function calling, 2026-12-19) work on `/api/chat` and on OpenAI's `POST /v1/chat/completions` (with
+`GET /v1/models`; SSE streaming ending in `data: [DONE]`, `stream_options.include_usage`, `max_tokens`, and top-level
+sampling fields, temperature and top_p 1 by default as in Ollama's OpenAI layer). Rendering follows Qwen3's template:
+- the tools go in a system block, one `json.dumps` line each, after the system message if there is one;
+- an assistant's tool calls render as `<tool_call>\n{"name": …, "arguments": …}\n</tool_call>`, with OpenAI's string
+  arguments copied as they are;
+- consecutive `tool` messages form one user turn of `<tool_response>` blocks;
+- OpenAI content may be null or an array of text parts.
+In the reply, `<tool_call>` and `</tool_call>` are single tokens, user-defined, which the CLI does not print. The server
+keeps them when a request has tools. Text before the first call streams as content; the calls are parsed at the end
+and returned as Ollama's `tool_calls` (arguments as an object) or OpenAI's (an id, arguments as a JSON string,
+finish_reason `tool_calls`). A call that does not parse stays in the content as text.
+Not supported yet: images, `format` / `response_format` and `"think": true` are refused with 400 when a request asks
+for them. Empty values (`"tools": []`, `"format": ""`, null), which Ollama's clients send on every call, are accepted. Ignored: stop
 strings, `context`, `num_ctx`, `keep_alive`. A reply cut inside a UTF-8 character ends in U+FFFD. One request runs at
 a time: the server is meant for 127.0.0.1, since a client that stops reading holds it. An empty `messages` list
 generates instead of Ollama's "load" no-op.
@@ -660,13 +672,24 @@ equal the CLI's text:
 - an assistant message with a think block in the history;
 - a raw continuation (the previous prompt + response) that keeps 24 of 25 tokens, the generated ones' K/V included;
 - empty `tools` / `format` and a null `images`;
+- tools: the call (Ollama and OpenAI, streamed and not) equals the JSON the CLI generates for the conversation as the
+  test renders it from Qwen3's template, written out independently of `src/server.c`. So does the reply after the
+  tool result, and an OpenAI history with a tool call, two results and content parts. The server's rendered prompt
+  (`QE_PROMPT=file`) must equal the test's byte for byte. Outputs alone did not catch template drift: rendering the
+  tools' JSON with "," instead of ", " left every greedy reply unchanged, and only the prompt checks failed;
+  the tools include floats with integer values (5.0), a 17-digit integer, 1e-05, `\f`, a tab and null, which
+  `json.dumps` writes in its own way: the server keeps each number's source token, prints integers from it and
+  floats as Python's `repr` (fuzzed against `json.dumps`: 40,027 numbers, 0 differences). Prompts with no system
+  message and with a later one are compared too;
 - a second turn that keeps 24 of 65 tokens (`prompt_eval_count` = 41);
 - `/api/generate`, templated and raw;
 - a prompt sent with `\u` escapes and a surrogate pair;
 - the request after a client that disconnected after 5 of 1,500 streamed tokens;
 - the server with `--draft`.
 Streamed chunks must parse as NDJSON whose UTF-8 concatenation (Chinese, Japanese, Russian and Arabic text) equals
-the non-streamed reply. Bad JSON, `tools` and unknown paths are refused. Keeping the previous graphs when the options
+the non-streamed reply, and a streamed tool call equals the non-streamed one with no content. Bad JSON, images,
+`tools` on `/api/generate`, `response_format` and unknown paths are refused. Not covered: replies with several calls,
+or with text before a call (streamed, a newline before the call can already be sent; non-streamed, it is trimmed). Keeping the previous graphs when the options
 change fails three of the checks.
 
 ## Energy: clocks and power limits (`bench/power_sweep.sh`, `results/power.json`)

@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""qe --listen (the Ollama-compatible API, src/server.c). Oracle: the CLI. With the same options, a reply equals the text
+"""qe --listen (the Ollama-compatible API and OpenAI's /v1/chat/completions, src/server.c). Oracle: the CLI. With the same options, a reply equals the text
 `qe` prints for the same rendered conversation (--raw), greedy, sampled and with penalties; requests alternate option
 sets, so the step graphs are captured again between them. Also: a later turn keeps the KV cache of the common prefix
 (and still equals the CLI); streamed chunks are valid NDJSON and UTF-8 whose concatenation is the non-streamed reply;
 a client that disconnects mid-stream ends the generation and the next request is still exact; JSON escapes (\\u,
-surrogate pairs) decode to the same prompt; bad JSON, tools and unknown paths are refused. With the draft model
+surrogate pairs) decode to the same prompt; tool calls (Ollama and OpenAI, streamed and not) equal the JSON the CLI
+generates for a conversation rendered here from Qwen3's template, and so do replies after tool results; bad JSON, images
+and unknown paths are refused. With the draft model
 (when present) the greedy reply is the same."""
 import http.client, json, os, re, socket, subprocess, sys, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -23,7 +25,8 @@ class Server:
     def __init__(self, extra=()):
         self.port = free_port()
         self.log = open(os.path.join(ROOT, "build", f"test_server_{self.port}.log"), "w+")
-        self.p = subprocess.Popen([QE, "--listen", f"127.0.0.1:{self.port}"] + list(extra), stderr=self.log, env=ENV)
+        self.pfile = os.path.join(ROOT, "build", f"test_server_{self.port}.prompt")
+        self.p = subprocess.Popen([QE, "--listen", f"127.0.0.1:{self.port}"] + list(extra), stderr=self.log, env=dict(ENV, QE_PROMPT=self.pfile))
         for _ in range(200):
             try:
                 c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=2); c.request("GET", "/"); c.getresponse().read(); return
@@ -33,6 +36,7 @@ class Server:
         c = http.client.HTTPConnection("127.0.0.1", self.port, timeout=300)
         c.request("POST", path, body if raw else json.dumps(body)); r = c.getresponse()
         return r.status, r.read()
+    def prompt(self): return open(self.pfile, encoding="utf-8").read()   # the last request's rendered prompt
     def stderr(self): self.log.flush(); self.log.seek(0); return self.log.read()
     def stop(self): self.p.terminate(); self.p.wait()
 
@@ -40,12 +44,55 @@ def cli(conv, extra, n):
     r = subprocess.run([QE, "--raw", "-n", str(n), "-p", conv] + extra, capture_output=True, check=True, env=ENV)
     return r.stdout[:-1].decode()   # the text, then "\n"
 PENDING = []   # (name, conv, CLI flags, n, the server's reply, other conditions): checked once the server has stopped
-def expect(name, conv, extra, n, got, other=True): PENDING.append((name, conv, extra, n, got, other))
+def expect(name, conv, extra, n, got, other=True, cmp=None): PENDING.append((name, conv, extra, n, got, other, cmp))
 def strip(c):   # Qwen3's template: content.split('</think>')[-1].lstrip('\n') when it holds a </think>
     return c.split("</think>")[-1].lstrip("\n") if "</think>" in c else c
 def render(msgs):
     t = "".join(f"<|im_start|>{m['role']}\n{strip(m['content']) if m['role'] == 'assistant' else m['content']}<|im_end|>\n" for m in msgs)
     return t + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+# Qwen3's chat template with tools (its HF Jinja, written out here independently of src/server.c): the tools in a system
+# block, json.dumps for each; assistant tool calls as <tool_call> JSON; consecutive tool messages in one user turn
+TH = ("# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function "
+      "signatures within <tools></tools> XML tags:\n<tools>")
+TT = ("\n</tools>\n\nFor each function call, return a json object with function name and arguments within "
+      "<tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call><|im_end|>\n")
+def render_tools(msgs, tools):
+    t = "<|im_start|>system\n"
+    if msgs[0]["role"] == "system": t += msgs[0]["content"] + "\n\n"; msgs = msgs[1:]
+    t += TH + "".join("\n" + json.dumps(x, ensure_ascii=False) for x in tools) + TT
+    for i, m in enumerate(msgs):
+        c = m.get("content") or ""
+        if isinstance(c, list): c = "".join(p["text"] for p in c)
+        if m["role"] == "tool":
+            if i == 0 or msgs[i - 1]["role"] != "tool": t += "<|im_start|>user"
+            t += "\n<tool_response>\n" + c + "\n</tool_response>"
+            if i == len(msgs) - 1 or msgs[i + 1]["role"] != "tool": t += "<|im_end|>\n"
+        elif m["role"] == "assistant":
+            c = strip(c); t += "<|im_start|>assistant\n" + c
+            for k, tc in enumerate(m.get("tool_calls") or []):
+                if (k == 0 and c) or k > 0: t += "\n"
+                f = tc.get("function", tc); a = f["arguments"]
+                t += '<tool_call>\n{"name": "' + f["name"] + '", "arguments": ' + (a if isinstance(a, str) else json.dumps(a, ensure_ascii=False)) + "}\n</tool_call>"
+            t += "<|im_end|>\n"
+        else: t += f"<|im_start|>{m['role']}\n{c}<|im_end|>\n"
+    return t + "<|im_start|>assistant\n<think>\n\n</think>\n\n"
+def calls_from_cli(text):   # the CLI prints the call's JSON without the <tool_call> markers (type-4 tokens)
+    out = []
+    for part in text.strip().split("\n\n") if text.strip() else []:
+        try: out.append(json.loads(part.strip()))
+        except ValueError: return None
+    return out
+TOOLS = [{"type": "function", "function": {"name": "get_weather", "description": "Get the current weather for a city",
+          "parameters": {"type": "object", "properties": {"city": {"type": "string", "description": "City name, e.g. Zürich"}},
+                         "required": ["city"]}}},
+         {"type": "function", "function": {"name": "get_time", "description": "Current local time in a city",
+          "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "hour24": {"type": "boolean"}}}}},
+         # numbers as json.dumps writes them (5.0 stays 5.0, a 17-digit integer stays exact), \f, null, a nested array
+         {"type": "function", "function": {"name": "set_thermostat", "description": "Set a target temperature.\fTab:\there.",
+          "parameters": {"type": "object", "properties": {"celsius": {"type": "number", "minimum": 5.0, "maximum": 30.0, "default": 20.5},
+                         "zone": {"type": "integer", "minimum": 1, "maximum": 10000000000000000}, "step": {"type": "number", "default": 1e-05},
+                         "eco": {"type": "boolean", "default": False}, "label": {"type": ["string", "null"], "default": None}},
+                         "required": ["celsius"]}}}]
 GREEDY = {"temperature": 0, "repeat_penalty": 1}
 SAMPLED = {"temperature": 0.8, "seed": 7, "top_k": 40, "top_p": 0.95, "min_p": 0.05, "repeat_penalty": 1}
 PEN = {"temperature": 0, "repeat_penalty": 1.3, "presence_penalty": 0.5, "frequency_penalty": 0.2}
@@ -123,11 +170,69 @@ try:
     # what Ollama's clients send on every call: empty tools / images / format, null
     st, b = s.post("/api/chat", {"messages": msgs, "tools": [], "format": "", "images": None, "stream": False, "options": dict(GREEDY, num_predict=60)})
     expect("empty tools, format, images accepted: == the CLI", render(msgs), [], 60, json.loads(b)["message"]["content"] if st == 200 else None, st == 200)
+    # tools on /api/chat: the call equals the JSON the CLI generates for the independently rendered prompt
+    tm = [{"role": "system", "content": "Use tools when helpful."}, {"role": "user", "content": "What's the weather in Paris?"}]
+    st, b = s.post("/api/chat", {"messages": tm, "tools": TOOLS, "stream": False, "options": dict(GREEDY, num_predict=80)})
+    check("/api/chat tools: the rendered prompt == the template's", s.prompt() == render_tools(tm, TOOLS))
+    msg = json.loads(b)["message"]; calls = [{"name": c["function"]["name"], "arguments": c["function"]["arguments"]} for c in msg.get("tool_calls", [])]
+    expect(f"/api/chat tools: {calls} == the CLI's", render_tools(tm, TOOLS), [], 80, calls,
+           st == 200 and len(calls) == 1 and msg["content"] == "", lambda want, got: calls_from_cli(want) == got)
+    # streamed (Ollama's default): no content, one chunk with the same tool_calls, then done
+    st, b = s.post("/api/chat", {"messages": tm, "tools": TOOLS, "options": dict(GREEDY, num_predict=80)})
+    objs = [json.loads(l) for l in b.decode().splitlines()]
+    scalls = [{"name": c["function"]["name"], "arguments": c["function"]["arguments"]} for o2 in objs for c in o2["message"].get("tool_calls", [])]
+    check("/api/chat tools streamed: == non-streamed, no content, done last",
+          scalls == calls and "".join(o2["message"]["content"] for o2 in objs) == "" and objs[-1]["done"] and not any(o2["done"] for o2 in objs[:-1]))
+    # tools without a system message first, and a system message later: the rendered prompt == the template's
+    for name, mm in [("no system message", [tm[1]]), ("a later system message", [tm[1], {"role": "system", "content": "Be brief."}, tm[1]])]:
+        s.post("/api/chat", {"messages": mm, "tools": TOOLS, "stream": False, "options": dict(GREEDY, num_predict=1)})
+        check(f"/api/chat tools, {name}: the rendered prompt == the template's", s.prompt() == render_tools(mm, TOOLS))
+    # the tool's result in the next turn (Ollama's message as returned, then a tool message): text == the CLI
+    tm2 = tm + [msg, {"role": "tool", "content": '{"temp_c": 18, "sky": "cloudy"}'}]
+    st, b = s.post("/api/chat", {"messages": tm2, "tools": TOOLS, "stream": False, "options": dict(GREEDY, num_predict=60)})
+    check("/api/chat tools, the result turn: the rendered prompt == the template's", s.prompt() == render_tools(tm2, TOOLS))
+    expect("/api/chat tools, the result turn: == the CLI", render_tools(tm2, TOOLS), [], 60, json.loads(b)["message"]["content"], st == 200)
+    # OpenAI: the same call (arguments as a JSON string, an id, finish_reason tool_calls), streamed and not
+    st, b = s.post("/v1/chat/completions", {"model": "qe", "messages": tm, "tools": TOOLS, "temperature": 0, "repeat_penalty": 1, "max_tokens": 80})
+    o = json.loads(b); ch = o["choices"][0]; oc = ch["message"].get("tool_calls") or []
+    ocalls = [{"name": c["function"]["name"], "arguments": json.loads(c["function"]["arguments"])} for c in oc]
+    expect(f"/v1/chat/completions tools: == the CLI's, finish_reason {ch['finish_reason']}", render_tools(tm, TOOLS), [], 80, ocalls,
+           st == 200 and ch["finish_reason"] == "tool_calls" and ch["message"]["content"] is None and all(c["id"] and c["type"] == "function" for c in oc)
+           and o["usage"]["completion_tokens"] > 0, lambda want, got: calls_from_cli(want) == got)
+    st, b = s.post("/v1/chat/completions", {"model": "qe", "messages": tm, "tools": TOOLS, "temperature": 0, "repeat_penalty": 1, "max_tokens": 80, "stream": True})
+    ev = [l[6:] for l in b.decode().split("\n\n") if l.startswith("data: ")]
+    objs = [json.loads(e) for e in ev[:-1]]
+    sc = [{"name": c["function"]["name"], "arguments": json.loads(c["function"]["arguments"])} for o2 in objs for c in o2["choices"][0]["delta"].get("tool_calls", [])]
+    check("/v1 streamed tool call == non-streamed, finish_reason tool_calls, [DONE]",
+          ev[-1] == "[DONE]" and sc == ocalls and objs[-1]["choices"][0]["finish_reason"] == "tool_calls" and len(sc) == 1)
+    # OpenAI history: the assistant's tool call (content null, arguments a string), two tool results, content as parts
+    om = tm + [{"role": "assistant", "content": None, "tool_calls": oc},
+               {"role": "tool", "tool_call_id": oc[0]["id"] if oc else "x", "content": '{"temp_c": 18, "sky": "cloudy"}'},
+               {"role": "tool", "tool_call_id": "y", "content": "no other data"},
+               {"role": "user", "content": [{"type": "text", "text": "And in "}, {"type": "text", "text": "Zürich?"}]}]
+    st, b = s.post("/v1/chat/completions", {"messages": om, "tools": TOOLS, "temperature": 0, "repeat_penalty": 1, "max_tokens": 60})
+    check("/v1 history with tool calls, results and parts: the rendered prompt == the template's", s.prompt() == render_tools(om, TOOLS))
+    m = json.loads(b)["choices"][0]["message"]
+    got = (m["content"] or "") + "".join(json.dumps({"name": c["function"]["name"], "arguments": json.loads(c["function"]["arguments"])}) for c in m.get("tool_calls") or [])
+    expect("/v1 history with tool calls and results, content parts: == the CLI", render_tools(om, TOOLS), [], 60, got, st == 200,
+           lambda want, got: (calls_from_cli(want) is not None and json.dumps(calls_from_cli(want)[0]) == got) or want == got)
+    # OpenAI streaming text: deltas joined == non-streamed; usage chunk; the role chunk first
+    st, b = s.post("/v1/chat/completions", {"messages": msgs, "temperature": 0, "repeat_penalty": 1, "max_tokens": 60, "stream": True, "stream_options": {"include_usage": True}})
+    ev = [json.loads(l[6:]) for l in b.decode().split("\n\n") if l.startswith("data: {")]
+    txt = "".join(e["choices"][0]["delta"].get("content", "") for e in ev if e["choices"])
+    st2, b2 = s.post("/v1/chat/completions", {"messages": msgs, "temperature": 0, "repeat_penalty": 1, "max_tokens": 60})
+    check("/v1 streamed text == non-streamed, role first, usage last",
+          txt == json.loads(b2)["choices"][0]["message"]["content"] and ev[0]["choices"][0]["delta"].get("role") == "assistant" and ev[-1]["usage"]["completion_tokens"] > 0)
+    expect("/v1/chat/completions text: == the CLI", render(msgs), [], 60, txt)
     # refusals
     st1, _ = s.post("/api/chat", "{bad", raw=True)
-    st2, _ = s.post("/api/chat", {"messages": msgs, "tools": [{"type": "function", "function": {"name": "f"}}]})
+    st2, _ = s.post("/api/chat", {"messages": msgs, "images": ["aGk="]})
     st3, _ = s.post("/api/nope", {})
-    check("bad JSON 400, tools 400, unknown path 404", (st1, st2, st3) == (400, 400, 404))
+    st4, _ = s.post("/api/generate", {"prompt": "hi", "tools": TOOLS})
+    st5, _ = s.post("/v1/chat/completions", {"messages": msgs, "response_format": {"type": "json_object"}})
+    check("bad JSON 400, images 400, unknown path 404, tools on /api/generate 400, response_format 400", (st1, st2, st3, st4, st5) == (400, 400, 404, 400, 400))
+    c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=10); c.request("GET", "/v1/models"); r = c.getresponse(); ms = json.loads(r.read())
+    check("GET /v1/models", r.status == 200 and ms["object"] == "list" and len(ms["data"]) == 1)
 finally:
     s.stop()
 if os.path.exists(DRAFT):
@@ -138,7 +243,8 @@ if os.path.exists(DRAFT):
         expect("--draft: == the CLI", render(m), [], 120, json.loads(b)["message"]["content"])
     finally:
         s.stop()
-for name, conv, extra, n, got, other in PENDING:   # the server has stopped: the CLI can load the model
-    check(name, other and got == cli(conv, extra, n))
+for name, conv, extra, n, got, other, cmp in PENDING:   # the server has stopped: the CLI can load the model
+    want = cli(conv, extra, n)
+    check(name, other and (cmp(want, got) if cmp else got == want))
 print("server test:", "PASS" if not fails else "FAIL")
 sys.exit(fails != 0)
