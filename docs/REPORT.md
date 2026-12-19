@@ -521,6 +521,29 @@ some accuracy on short texts; next-token KL against the default on the 6,565-tok
 
 so it stays opt-in, with the smallest factor that covers the context (`tools/kl_cache.py build/long6k.txt '--yarn 2'`).
 
+## Sampling (`--temp`, 2026-12-18)
+
+`--temp T [--min-p P] [--seed S]` samples instead of taking the argmax. `sample_step` (src/kernels.ptx, beside
+`argmax_step`; greedy runs still launch `argmax_step`) uses the Gumbel-max trick: the token is the argmax of
+logit / T + g with g = −ln(−ln u), u uniform from a hash of (seed, KV slot, position, token id), over the tokens whose
+probability is at least P × the top one's (min-p, default 0.05 as in llama.cpp; a first pass takes the row's max). The
+noise is a function of the sequence and position only, not of the row that computes it, so a speculative step
+samples at every row exactly what a one-token step would, and keeping drafts only where they equal the sample is the
+usual speculative-sampling rule for a deterministic draft: the output is the target distribution's, and it is the same
+with and without speculation, in a batch or alone, with the draft model or without (tree leaves are off while
+sampling). Tests: `test_kernels` draws 4,096 samples over 4 live tokens and checks the counts against softmax(l / T)
+(|z| ≤ 1 there, 4.5 allowed) with and without the min-p cut, repeatability per (seed, slot, position) and independence
+across seeds and slots; `tests/test_spec.py` checks speculative == plain ids and streamed text at T 0.8, batch
+sequence 0 == the single stream == the stepwise batch, and a repeated prompt sampled apart in another slot (keying the
+noise by row instead of slot fails 3 of those 4 checks). Cost, 256 tokens (stock clocks):
+
+| Prompt | greedy, speculative | greedy, plain | T 0.8, speculative | T 0.8, plain |
+|---|---|---|---|---|
+| story | 93.1 | 80.0 | 89.0 | 79.8 |
+| Python + C function | 118.2 | 79.9 | 114.9 | 79.8 |
+
+The kernel costs ~0.2% per token; speculation gains less when sampling, since fewer drafts match a sample than the argmax.
+
 ## Energy: clocks and power limits (`bench/power_sweep.sh`, `results/power.json`)
 
 At stock settings the card runs at its 200 W cap even for single-stream decode. Locking the SM clock
@@ -953,7 +976,7 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
 - The tok/J rows of the main table are at stock clocks (200 W cap); see the energy section for locked clocks.
 - Batched GEMMs reach 8–20% of int8 peak. There is no profiler on this machine (ncu/nsys are absent), so the
   remaining limit was found by ablation only.
-- Sampling is greedy only.
+- Sampling: greedy by default; `--temp T` samples (min-p, top-k/top-p not implemented; section "Sampling").
 - The greedy reference is llama.cpp's `llama-server` (the binary Ollama ships), not Ollama's API: Ollama
   doesn't return token ids. Ollama's response text matches that reference up to tokens 47 / 37 / 56,
   the same divergence points as qe.

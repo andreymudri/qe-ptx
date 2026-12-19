@@ -11,7 +11,7 @@ typedef struct {
     CUcontext ctx;
     CUstream st;
     CUmodule mod, mod_mma, mod_mv;
-    CUfunction embed_q4k, embed_q6k, rmsnorm_q8, q8_act, qk_norm_rope, attn_decode, argmax_step;
+    CUfunction embed_q4k, embed_q6k, rmsnorm_q8, q8_act, qk_norm_rope, attn_decode, argmax_step, sample_step;
     CUfunction attn_prefill_r2w2, attn_prefill_r2w2_kv8; // two rows x two heads per CTA, shared K/V loads (tools/gen_attnr.py)
     CUfunction attn_decode_w2;   // two heads of a kv group per CTA (tools/gen_attnw.py)
     CUfunction attn_decode_w1, attn_decode_kv8_w1, attn_decode_leaf_w1, attn_prefill_r2, attn_prefill_r2_kv8;   // dynamic shared scores: ctx > 4096
@@ -109,4 +109,6 @@ void k_qk_norm_rope(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr k, CUdevi
                     CUdeviceptr rope, CUdeviceptr state, CUdeviceptr kc, CUdeviceptr vc, float eps, int nh, int nkv);
 void k_attn(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr kc, CUdeviceptr vc, CUdeviceptr state, CUdeviceptr out,
             int nh, int nkv, float scale, const Q8Buf *oq);   // oq != NULL: also write out as q8 (== k_q8_act op 0)
-void k_argmax_step(Cu *cu, int B, int ctx, CUdeviceptr logits, int n, CUdeviceptr state, CUdeviceptr prompt, CUdeviceptr hist);
+// invt > 0: sample_step (temperature 1 / invt, min-p cut lminp = ln P or -inf, seed) instead of the greedy argmax
+void k_argmax_step(Cu *cu, int B, int ctx, CUdeviceptr logits, int n, CUdeviceptr state, CUdeviceptr prompt, CUdeviceptr hist,
+                   float invt, float lminp, unsigned seed);

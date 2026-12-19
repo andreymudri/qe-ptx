@@ -533,7 +533,7 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int head) {
     prof(e, "rmsnorm");
     mm(e, B, e->t_out, e->out, c->vocab, D, e->logits, 0);
     prof(e, "mm_output");
-    k_argmax_step(cu, B, e->ctx, e->logits, c->vocab, state, e->prompt, e->hist);
+    k_argmax_step(cu, B, e->ctx, e->logits, c->vocab, state, e->prompt, e->hist, e->invt, e->lminp, e->seed);
     prof(e, "argmax");
 }
 static void enqueue_step(Engine *e, int B) { enqueue_body(e, B, e->state, 1); }
@@ -846,7 +846,7 @@ int engine_ctx(Engine *e, int ctx) {
     e->ctx = ctx;
     if (lng) e->cu.asc = cu_alloc(fa ? 528 * arows * c->n_head * (((size_t)ctx + 2047) / 2048) : 4 * arows * c->n_head * (((size_t)ctx + 3) & ~(size_t)3));
     e->cu.fa = fa;
-    e->cu.leaf = bmax == 1 && !e->cu.kv8 && !fa && !getenv("QE_NOTREE");   // tree speculation (single stream, f16 cache)
+    e->cu.leaf = bmax == 1 && !e->cu.kv8 && !fa && !e->invt && !getenv("QE_NOTREE");   // tree speculation (single stream, f16 cache, greedy)
     {   // no zeroing: attention reads only written slots. One allocation: 72 per-layer ones each rounded up to 2 MiB
         // wasted up to 144 MiB (--kv8 ctx 32,500 -> 32,900 took 152 MiB more VRAM, not 30), the check reserved that
         // int8 + f16 per 32, or f16 with one more row: the scratch K/V of a tree-speculation leaf (row bmax * ctx)
@@ -1040,7 +1040,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
         prefill(e, 1, &prompt, &np1, NULL, NULL);           // KV of positions 0..np-1; pf_last = the step's x
         k_rmsnorm_q8(cu, 1, e->pf_last, e->out_norm, c->dim, c->eps, e->hq);
         mm(e, 1, e->t_out, e->out, c->vocab, c->dim, e->logits, 0);
-        k_argmax_step(cu, 1, e->ctx, e->logits, c->vocab, e->state, e->prompt, e->hist);
+        k_argmax_step(cu, 1, e->ctx, e->logits, c->vocab, e->state, e->prompt, e->hist, e->invt, e->lminp, e->seed);
     } else {
         prefill(e, 1, &prompt, &np, NULL, NULL);            // KV of positions 0..np-2
         embd_at(e, prompt[np - 1], 0, np - 1);   // again: the prefill staged position np - 1 - ering into its ring row

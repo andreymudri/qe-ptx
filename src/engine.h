@@ -27,6 +27,7 @@ typedef struct {
     CUdeviceptr embd, out_norm, out; int t_out;
     // single stream (bmax 1): token_embd stays in the file; the row of the token at position p is read into estage[p]
     // and copied to embd[p] (embd_at), and state[0] holds p (not the token id). Else embd is all of token_embd.
+    float invt, lminp; unsigned seed;   // sampling (--temp: invt = 1 / T, 0 greedy; --min-p: lminp = ln P; --seed)
     double yarn;   // YaRN RoPE scaling factor (--yarn F; 0: off): ctx up to F x QE_YARN_ORIG
     int kv_auto;   // no --kv8 / --kv4: engine_ctx takes int8, then int8 K / 4-bit V, when the f16 cache does not fit
     int hfed, efd, ering; size_t eoff, erowb; uint8_t *estage;   // ering: device staging rows per slot

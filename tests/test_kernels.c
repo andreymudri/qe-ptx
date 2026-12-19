@@ -563,17 +563,69 @@ int main(int argc, char **argv) {
     int pr[8] = {0, 0, 0, 0, 0, 0, 0, 4242};
     cu_h2d(prompt, pr, sizeof pr);
     int st2[4] = {0, 5, 0, 8}; cu_h2d(state, st2, 16);  // pos 5 -> 6 < 8: forced prompt[6]=0
-    k_argmax_step(&cu, 1, CTX, lgd, V, state, prompt, hist); CK(cuStreamSynchronize(cu.st));
+    k_argmax_step(&cu, 1, CTX, lgd, V, state, prompt, hist, 0, 0, 0); CK(cuStreamSynchronize(cu.st));
     int sg[4], hg6; cu_d2h(sg, state, 16); cu_d2h(&hg6, hist + 4 * 6, 4);
     int ok = hg6 == 123 && sg[1] == 6 && sg[0] == 0;
-    k_argmax_step(&cu, 1, CTX, lgd, V, state, prompt, hist); CK(cuStreamSynchronize(cu.st));
+    k_argmax_step(&cu, 1, CTX, lgd, V, state, prompt, hist, 0, 0, 0); CK(cuStreamSynchronize(cu.st));
     cu_d2h(sg, state, 16); ok = ok && sg[1] == 7 && sg[0] == 4242;          // pos 7 < 8: forced prompt[7]
-    k_argmax_step(&cu, 1, CTX, lgd, V, state, prompt, hist); CK(cuStreamSynchronize(cu.st));
+    k_argmax_step(&cu, 1, CTX, lgd, V, state, prompt, hist, 0, 0, 0); CK(cuStreamSynchronize(cu.st));
     cu_d2h(sg, state, 16); ok = ok && sg[1] == 8 && sg[0] == 123;           // free-running
     float big = 6.0f; cu_h2d(lgd + 4 * (size_t)(V - 1), &big, 4);           // unique max at the last element
-    k_argmax_step(&cu, 1, CTX, lgd, V, state, prompt, hist); CK(cuStreamSynchronize(cu.st));
+    k_argmax_step(&cu, 1, CTX, lgd, V, state, prompt, hist, 0, 0, 0); CK(cuStreamSynchronize(cu.st));
     cu_d2h(sg, state, 16); ok = ok && sg[1] == 9 && sg[0] == V - 1;
     printf("%-34s %s\n", "argmax_step (ties, forcing)", ok ? "ok" : "FAIL"); if (!ok) fails++;
+
+    // 7. sample_step: 4,096 draws (512 rows x 8 launches, every (slot 0, position) its own noise) over 4 live tokens
+    // of a 3,000-entry row (the rest -1e30) against softmax(l / T); min-p drops the tokens below P x the top one's;
+    // the same (seed, slot, position) gives the same token, another seed or slot other ones; prompt positions forced
+    {
+        const int R = 512, N = 3000, SC = 8192;   // N > 2,048: each thread's strided loops run 3 times
+        float *l7 = malloc(4 * (size_t)R * N);
+        for (int r = 0; r < R; r++) for (int i = 0; i < N; i++) l7[(size_t)r * N + i] = -1e30f;
+        const int tk[4] = {17, 1400, 2401, 2999}; const float lv[4] = {2, 1, 0, -1};
+        for (int r = 0; r < R; r++) for (int j = 0; j < 4; j++) l7[(size_t)r * N + tk[j]] = lv[j];
+        CUdeviceptr ld7 = cu_alloc(4 * (size_t)R * N), st7 = cu_alloc(16 * R), h7 = cu_alloc(4 * (size_t)R * SC), p7 = cu_alloc(4 * (size_t)R * SC);
+        cu_h2d(ld7, l7, 4 * (size_t)R * N);
+        int *s7 = malloc(16 * R), *o7 = malloc(4 * 4096), *o7b = malloc(4 * 4096);
+        // draws: T, ln P, seed, slot -> o (the 4,096 sampled tokens)
+        #define DRAW(T, LP, SEED, SLOT, o) do { for (int la = 0; la < 8; la++) { \
+            for (int r = 0; r < R; r++) s7[4 * r] = 0, s7[4 * r + 1] = la * R + r, s7[4 * r + 2] = (SLOT), s7[4 * r + 3] = 0; \
+            cu_h2d(st7, s7, 16 * R); k_argmax_step(&cu, R, SC, ld7, N, st7, p7, h7, 1.0f / (T), (LP), (SEED)); \
+            CK(cuStreamSynchronize(cu.st)); cu_d2h(s7, st7, 16 * R); \
+            for (int r = 0; r < R; r++) (o)[la * R + r] = s7[4 * r]; } } while (0)
+        double pa[4], pb[4], z = 0, worst = 0; int okd = 1;
+        for (int j = 0; j < 4; j++) z += exp(lv[j]);
+        for (int j = 0; j < 4; j++) pa[j] = exp(lv[j]) / z;
+        z = exp(4) + exp(2); pb[0] = exp(4) / z; pb[1] = exp(2) / z; pb[2] = pb[3] = 0;   // T 0.5: l / T = 4, 2, 0, -2; P 0.1 keeps 2
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass == 0) DRAW(1.0f, -INFINITY, 1234u, 0, o7); else DRAW(0.5f, logf(0.1f), 1234u, 0, o7);
+            int cnt[4] = {0, 0, 0, 0}, other = 0;
+            for (int i = 0; i < 4096; i++) { int f = 0; for (int j = 0; j < 4; j++) if (o7[i] == tk[j]) cnt[j]++, f = 1; other += !f; }
+            for (int j = 0; j < 4; j++) {
+                double p = pass ? pb[j] : pa[j], sd = sqrt(4096 * p * (1 - p)) + 1e-9, zz = fabs(cnt[j] - 4096 * p) / sd;
+                if (p == 0 ? cnt[j] != 0 : zz > 4.5) okd = 0;
+                if (p > 0 && zz > worst) worst = zz;
+            }
+            if (other) okd = 0;
+            printf("    sample_step T %.1f%s: %d %d %d %d of 4096 (expected %.0f %.0f %.0f %.0f)\n", pass ? 0.5 : 1.0, pass ? " min-p 0.1" : "",
+                   cnt[0], cnt[1], cnt[2], cnt[3], 4096 * (pass ? pb[0] : pa[0]), 4096 * (pass ? pb[1] : pa[1]), 4096 * (pass ? pb[2] : pa[2]), 4096 * (pass ? pb[3] : pa[3]));
+        }
+        DRAW(1.0f, -INFINITY, 1234u, 0, o7); DRAW(1.0f, -INFINITY, 1234u, 0, o7b);
+        int same = !memcmp(o7, o7b, 4 * 4096);
+        DRAW(1.0f, -INFINITY, 99u, 0, o7b); int dseed = 0; for (int i = 0; i < 4096; i++) dseed += o7[i] != o7b[i];
+        DRAW(1.0f, -INFINITY, 1234u, 3, o7b); int dslot = 0; for (int i = 0; i < 4096; i++) dslot += o7[i] != o7b[i];
+        // prompt forcing: row 0 at position 5 of a 8-token prompt takes prompt[6] and still writes the sample to hist[6]
+        int pr7[8] = {0, 0, 0, 0, 0, 0, 4242, 0}, sf[4] = {0, 5, 0, 8}, hf; cu_h2d(p7, pr7, sizeof pr7); cu_h2d(st7, sf, 16);
+        k_argmax_step(&cu, 1, SC, ld7, N, st7, p7, h7, 1.0f, -INFINITY, 1234u); CK(cuStreamSynchronize(cu.st));
+        cu_d2h(sf, st7, 16); cu_d2h(&hf, h7 + 4 * 6, 4);
+        int okf = sf[0] == 4242 && sf[1] == 6 && (hf == tk[0] || hf == tk[1] || hf == tk[2] || hf == tk[3]);
+        // two independent draws from these probabilities differ with probability 1 - sum p^2 = 0.52 (~2,130 of 4,096)
+        ok = okd && same && dseed > 1500 && dslot > 1500 && okf;
+        printf("    worst |z| %.2f, repeat identical %d, differ: other seed %d, other slot %d of 4096, forcing %d\n", worst, same, dseed, dslot, okf);
+        printf("%-34s %s\n", "sample_step (distribution, min-p)", ok ? "ok" : "FAIL"); if (!ok) fails++;
+        #undef DRAW
+        free(l7); free(s7); free(o7); free(o7b);
+    }
 
     printf("%s: %d failure(s)\n", fails ? "FAILED" : "ALL KERNELS OK", fails);
     return fails != 0;

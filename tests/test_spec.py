@@ -156,6 +156,29 @@ if not QUANT and os.environ.get("QE_FA") == "0":
     fails += not ok
     print(f"tree leaves: {'ok' if ok else 'FAIL'} ({st[0].strip() if st else 'no stats line'})")
 # single stream reads token_embd rows from the file per position (host-fed embeddings): no 350 MB pinned copy
+# sampling (--temp, min-p 0.05): the noise is a hash of (seed, KV slot, position), so speculative steps keep a draft
+# only where it equals the sample, and ids equal QE_NOSPEC=1's; batch sequence 0 equals the single stream, a batch
+# equals its stepwise run, another seed or the greedy run give other ids (on an open-ended prompt: the repetitive ones
+# are near-certain at every token, so every seed samples their greedy ids)
+POEM = "Write a short poem about the sea."
+SAMP = ["--temp", "0.8", "--seed", "7"]
+ids1 = lambda out: next(l for l in out.splitlines() if l.startswith("ids:"))
+idsb = lambda out: [l.split(":", 1)[1] for l in out.splitlines() if l.startswith("ids[")]
+for i, p in [(0, PROMPTS[0]), (1, PROMPTS[1]), ("poem", POEM)]:
+    a, b = ids1(qe(p, 200, False, True, SAMP)), ids1(qe(p, 200, True, True, SAMP))
+    ta, tb = qe(p, 200, False, False, SAMP), qe(p, 200, True, False, SAMP)
+    ok = a == b and ta == tb and len(a) > 100
+    if p == POEM: ok = ok and a != ids1(qe(p, 200, False, True)) and a != ids1(qe(p, 200, False, True, ["--temp", "0.8", "--seed", "8"]))
+    fails += not ok
+    print(f"prompt {i} --temp 0.8: speculative == plain (ids and text){', != greedy, != seed 8' if p == POEM else ''}: {'ok' if ok else 'FAIL'}")
+bat = idsb(qe(POEM, 64, False, True, SAMP + ["--batch", "4", "-p", PROMPTS[1]]))
+old_env = setenv(QE_STEPWISE="1")
+stp = idsb(qe(POEM, 64, False, True, SAMP + ["--batch", "4", "-p", PROMPTS[1]]))
+restore(old_env)
+one = ids1(qe(POEM, 64, False, True, SAMP)).split(":", 1)[1]
+ok = len(bat) == 4 and bat == stp and bat[0] == one and bat[0] != bat[2]
+fails += not ok
+print(f"--temp 0.8 --batch 4: sequence 0 == single stream, == stepwise, same prompt in slot 2 sampled apart: {'ok' if ok else 'FAIL'}")
 import json
 j = json.loads(subprocess.run([os.path.join(ROOT, "qe"), "-p", PROMPTS[3], "-n", "16", "--bench", "--json"] + sys.argv[1:],
                               capture_output=True, text=True, cwd=ROOT, check=True).stdout.strip().splitlines()[-1])
