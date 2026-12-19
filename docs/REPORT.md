@@ -444,7 +444,9 @@ The first of those is done for the rmsnorm before gate/up: `ordmv_gun` (tools/ge
 gate/up launch, as `ordmv_mixn` already did for q/k/v. It is bit-identical (test_gemm, the 8B's 12,288 × 4,096 and a
 random 3,072 × 1,024 Q4_K pair). It is used up to dim 1,024 (`QE_GUNORM`): the 0.6B alone goes 545 → 566 tok/s
 (3 runs each, same ids). The 8B would lose 1.1% (80.1 → 79.2), as measured before. `--draft` on the bench prompts:
-133.1 / 150.9 / 118.8 → 134.6 / 152.5 / 119.2 tok/s (2 runs each, same ids).
+133.1 / 150.9 / 118.8 → 134.6 / 152.5 / 119.2 tok/s (2 runs each, same ids). The same fusion for the output head's
+rmsnorm (`ordmv_mixn` with one Q6_K segment of 151,936 rows) gains nothing: 0.6B 566 → 564, 8B 80.0 → 79.9 tok/s.
+Each of its 1,187 CTAs normalizes x again, and that costs about what the separate launch saved. Not used.
 
 ## Full trained context: `--kv4` (int8 K, 4-bit V, 2026-12-18)
 
