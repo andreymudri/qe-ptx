@@ -30,7 +30,7 @@ Ceilings are the Lean theorems in `proofs/Roofline.lean`. "Needed" is 1000 × Ol
 | Start → first token (spawn, warm page cache) | 4.358 s | **0.490 s** | 8.9× faster | ≥ 46.6 ms | 94× | **No** (needs 4.4 ms) | `startup_floor`, `startup_not_1000x` |
 | VRAM (per process) | 4,744 MiB (ctx 512/slot) | **4,598 MiB** (ctx sized per request) | 0.97× | 1000× less forces ≤ 3.44 tok/s | n/a | **No** at ≥ 1/10 of Ollama's speed | `vram_1000x_ceiling`, `vram_not_1000x` |
 | Longest context fully on the GPU (one sequence) | 24,576 with a q4_0 KV cache (28,672 already runs 9% on the CPU; measured 2026-12-10, vault note on Ollama with CUDA on this card) | **40,960**, the model's trained maximum (`--kv4`, or automatic with no flag; f16 18,586, `--kv8` 34,317); 43,737 with `--kv4 --yarn 1.34` (YaRN, opt-in) | 1.67× (1.78× with YaRN) | 40,960 (`QE_CTX_MAX`, trained context) | 1.67× | n/a | n/a |
-| Host RSS | 1.02 GB | **130 MB** single-stream (one hardware work queue, `CUDA_DEVICE_MAX_CONNECTIONS=1` set by qe before `cuInit`: 223 → 130 MB, the driver's context 193 → 98 MB, load −45 ms, decode and batched unchanged; the upload staging buffers are unmapped after load, 248 → 232 MB; tokenizer pieces in one blob and its hash tables at ~0.58 load, 232 → 223 MB; a bare CUDA context alone was 193 MB with the driver's default queues; token_embd rows read from the file per position; also batches ≤ 8: 589 → 249 MB at B = 4, 602 → 272 MB at B = 8; larger batches keep the 350 MB table pinned: 596–608 MB; all about 93 MB lower now, B = 8 164 MB, B = 32 487 MB) | 7.8× smaller | no proof (mostly the CUDA driver context) | n/a | not decided | n/a |
+| Host RSS | 1.02 GB | **130 MB** single-stream (one hardware work queue, `CUDA_DEVICE_MAX_CONNECTIONS=1` set by qe before `cuInit`: 223 → 130 MB, the driver's context 193 → 98 MB, load −45 ms, decode and batched unchanged; the upload staging buffers are unmapped after load, 248 → 232 MB; tokenizer pieces in one blob and its hash tables at ~0.58 load, 232 → 223 MB; a bare CUDA context alone was 193 MB with the driver's default queues; token_embd rows read from the file per position; also batches ≤ 8: 589 → 249 MB at B = 4, 602 → 272 MB at B = 8; larger batches kept the 350 MB table pinned: 596–608 MB; all about 93 MB lower with one hardware queue, B = 8 164 MB, B = 32 487 MB; larger batches now move the table to VRAM when it fits after the cache: B = 16 and 32 141 MB) | 7.8× smaller | no proof (mostly the CUDA driver context) | n/a | not decided | n/a |
 | Binary + libraries | 703.5 MB | **642.3 KB** | **1,095× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
 
 Batched sweep (aggregate tok/s and tok/J, same 3 prompts cycled, 256 tokens each; run-to-run spread ~1.5%; N = 1 is
@@ -321,7 +321,11 @@ A batch of ≤ 8 that feeds itself on the device (`QE_NOSPEC`, `QE_STEPWISE`, on
 first and re-captures its graphs. Larger batches feed themselves on the device; host-feeding them too (one readback
 of the new tokens, staged rows and a state upload between steps) gave identical ids but cost 0.3–0.5% (B = 8 516.5 →
 514.1, B = 16 800.1 → 797.2, B = 32 1178.5 → 1174.7 tok/s, 5 interleaved runs), so they and `--serve` keep the 350 MB table, read
-into host memory from t = 0 and pinned once the context exists (`QE_PINEMBD=1` forces that for any batch);
+into host memory from t = 0 and pinned once the context exists (`QE_PINEMBD=1` forces that for any batch). Once the
+cache is allocated, `engine_ctx` copies that table to VRAM if 256 MB stay free beyond it (27 ms) and drops the
+host copy: interleaved, 5 runs each, B = 16 936.7 → 942.3 tok/s, B = 32 1236.9 → 1243.3, load 0.57–0.61 → 0.54–0.56 s,
+RSS 475 → 141 MB, +334 MiB of process VRAM (the table) (`tests/test_spec.py` checks the same ids and the RSS against
+`QE_PINEMBD=1`);
 `tests/test_engine.py` fails if a staged row is the wrong token's or one position off, and `tests/test_spec.py` checks
 the single-stream RSS;
 weight upload 0.365 s (4.672 GB = 4.35 GiB at 12.8 GB/s: 98% of the 13.0 GB/s that 2 MB DMA copies reach alone, peak

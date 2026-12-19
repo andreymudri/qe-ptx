@@ -2,7 +2,7 @@
 """Speculative (prompt-lookup) single-stream decode must give exactly the plain greedy output: ids with --bench, and
 the streamed text (on_token, stop at EOS) without it, against QE_NOSPEC=1. The prompts make the model repeat itself,
 so 2-, 4- and 8-row verification steps run with both accepted and rejected drafts, and tree leaves are taken. Extra arguments go to qe (e.g. --kv8, --kv4)."""
-import os, subprocess, sys
+import json, os, subprocess, sys
 QUANT = "--kv8" in sys.argv[1:] or "--kv4" in sys.argv[1:]   # int8 / int8-K 4-bit-V cache
 KV4 = "--kv4" in sys.argv[1:]   # (tensor-core attention only: no QE_FA=0 checks)
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -126,6 +126,15 @@ if not QUANT:
     ok = a == b and len(a) == 16 and all(len(l.split()) == 97 for l in a)
     fails += not ok
     print(f"--batch 16 plain long-context steps from position 60, ctx 1024, ids: {'ok' if ok else 'FAIL'}")
+    # batches > 8 read token_embd on the device: in VRAM when it fits after the cache (default), else (QE_PINEMBD=1)
+    # mapped pinned host memory; the same ids, and the VRAM table keeps the host RSS low
+    c = run(dict(os.environ, QE_PINEMBD="1"))
+    jr = lambda env: json.loads(subprocess.run([os.path.join(ROOT, "qe"), "--batch", "16", "-n", "8", "--bench", "--json"] + sum([["-p", p] for p in BP16], []) + sys.argv[1:],
+                                               capture_output=True, text=True, cwd=ROOT, check=True, env=env).stdout.strip().splitlines()[-1])["rss_kb"]
+    rv, rp = jr(dict(os.environ)), jr(dict(os.environ, QE_PINEMBD="1"))
+    ok = c == b and rv < 400000 and rp - rv > 250000
+    fails += not ok
+    print(f"--batch 16 token_embd pinned in host memory: the same ids; RSS {rv // 1024} MiB in VRAM vs {rp // 1024} MiB pinned: {'ok' if ok else 'FAIL'}")
 # the embedded n-gram table loads and its drafts are taken and accepted on ordinary prose (not only on repeats); its
 # fallback section loads and drafts when nothing else does
 o = subprocess.run([os.path.join(ROOT, "qe"), "-p", PROMPTS[3], "-n", "200", "--bench"] + sys.argv[1:], capture_output=True,

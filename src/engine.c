@@ -376,6 +376,11 @@ static void *embd_fill(void *a) {
 }
 // a batch whose steps feed themselves (no speculative steps: QE_NOSPEC, QE_STEPWISE, one token) needs the whole table:
 // read and pin it now, and drop the graphs (they hold the staging buffer's address)
+static void graphs_drop(Engine *e) {   // the captured step and prefill graphs (they hold buffer addresses)
+    for (int i = 0; i < QE_NGRAPH; i++) if (e->step[i]) { CK(cuGraphExecDestroy(e->step[i])); e->step[i] = 0; }
+    for (int m = 0; m < 2; m++) for (int i = 0; i < QE_NGRAPH; i++) if (e->lstep[m][i]) { CK(cuGraphExecDestroy(e->lstep[m][i])); e->lstep[m][i] = 0; }
+    for (int i = 0; i < 10; i++) if (e->pre[i]) { CK(cuGraphExecDestroy(e->pre[i])); e->pre[i] = 0; }
+}
 static void hring_free(Engine *e) {
     int nb = e->bmax * ((e->hring + 255) / 256);
     for (int i = 0; i < nb && e->hev; i++) CK(cuEventDestroy(e->hev[i]));
@@ -392,9 +397,7 @@ static void hfed_off(Engine *e) {
     cu_thp_pin(e->embd_host, t->nbytes, 1);
     CK(cuStreamSynchronize(e->cu.st)); CK(cuMemFree(e->embd)); CK(cuMemFreeHost(e->estage)); e->estage = NULL; hring_free(e);
     CK(cuMemHostGetDevicePointer(&e->embd, e->embd_host, 0));
-    for (int i = 0; i < QE_NGRAPH; i++) if (e->step[i]) { CK(cuGraphExecDestroy(e->step[i])); e->step[i] = 0; }
-    for (int m = 0; m < 2; m++) for (int i = 0; i < QE_NGRAPH; i++) if (e->lstep[m][i]) { CK(cuGraphExecDestroy(e->lstep[m][i])); e->lstep[m][i] = 0; }
-    for (int i = 0; i < 10; i++) if (e->pre[i]) { CK(cuGraphExecDestroy(e->pre[i])); e->pre[i] = 0; }
+    graphs_drop(e);
     close(e->efd); e->hfed = 0;
 }
 
@@ -964,6 +967,15 @@ int engine_ctx(Engine *e, int ctx) {
         e->embd = cu_alloc((size_t)(bmax * e->ering + 1) * e->erowb); CK(cuMemAllocHost((void **)&e->estage, (size_t)(bmax * e->hring + 1) * e->erowb));
         int nb = bmax * ((e->hring + 255) / 256); e->hgen = malloc(sizeof(int) * nb); e->hev = malloc(sizeof(CUevent) * nb);
         for (int i = 0; i < nb; i++) { e->hgen[i] = -1; CK(cuEventCreate(&e->hev[i], CU_EVENT_DISABLE_TIMING)); }
+    }
+    // token_embd in mapped pinned host memory (batches > 8, a draft model): moved to VRAM when it fits after the
+    // cache with 256 MB to spare (B = 32: host RSS -350 MB); the step graphs hold its address, so they are dropped
+    size_t fr, tot;
+    if (!e->hfed && e->embd_host && !getenv("QE_PINEMBD") && !getenv("QE_DRAFT_PIN") && !cuMemGetInfo(&fr, &tot) && fr > e->w.embd->nbytes + ((size_t)256 << 20)) {
+        CUdeviceptr d = cu_alloc(e->w.embd->nbytes);
+        CK(cuStreamSynchronize(e->cu.st)); CK(cuMemcpyHtoD(d, e->embd_host, e->w.embd->nbytes));
+        CK(cuMemHostUnregister(e->embd_host)); munmap(e->embd_host, e->w.embd->nbytes); e->embd_host = NULL; e->embd = d;
+        graphs_drop(e);
     }
     graph_for(e, 1);
     return 0;
