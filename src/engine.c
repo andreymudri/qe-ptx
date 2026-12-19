@@ -1015,13 +1015,15 @@ static int draft_run(Engine *e, const int *h, int len, int *d, int k) {
     return k;
 }
 
-int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eos, int *out,
+int engine_generate(Engine *e, const int *prompt, int np0, int np, int n_gen, int stop_eos, int *out,
                     double *t_prefill, double *t_decode, void (*on_token)(Engine *, int)) {
     if (np < 1 || n_gen < 1 || np + n_gen > e->ctx) {
         fprintf(stderr, "prompt+gen exceeds ctx %d\n", e->ctx);
         engine_upload_join(e);   // pipelined load: the upload threads must not outlive the caller's exit
         return 0;
     }
+    if (np0 > np - 1) np0 = np - 1;   // the last prompt token always runs as the first step
+    if (np0 < 0) np0 = 0;
     Cu *cu = &e->cu;
     CUgraphExec g = graph_for(e, 1);
     int st[4] = {embd_at(e, prompt[np - 1], 0, np - 1), np - 1, 0, np};
@@ -1029,8 +1031,8 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
     cu_h2d(e->state, st, 16);
     // pipelined load: the last prompt token rides in the first prefill chunk, so the first token waits for the last
     // layer and the head after the upload, not for a whole decode pass (prefill rows are bit-identical to steps)
-    int fold = e->up && np <= PF_PIPE * PF_ROWS && !getenv("QE_PROFILE") && !getenv("QE_NOFOLD");
-    if (!fold) prefill_capture(e, np - 1);
+    int fold = e->up && !np0 && np <= PF_PIPE * PF_ROWS && !getenv("QE_PROFILE") && !getenv("QE_NOFOLD");
+    if (!fold) prefill_capture(e, np - 1 - np0);
     if (getenv("QE_PROFILE")) engine_upload_join(e);
     if (getenv("QE_PROFILE")) { cu_h2d(e->state, st, 16); prof_step(e, 1); cu_h2d(e->state, st, 16); }
     CUevent ev0, ev1, ev2; CK(cuEventCreate(&ev0, 0)); CK(cuEventCreate(&ev1, 0)); CK(cuEventCreate(&ev2, 0));
@@ -1042,7 +1044,7 @@ int engine_generate(Engine *e, const int *prompt, int np, int n_gen, int stop_eo
         mm(e, 1, e->t_out, e->out, c->vocab, c->dim, e->logits, 0);
         k_argmax_step(cu, 1, e->ctx, e->logits, c->vocab, e->state, e->prompt, e->hist, e->invt, e->lminp, e->seed, e->topk, e->topp);
     } else {
-        prefill(e, 1, &prompt, &np, NULL, NULL);            // KV of positions 0..np-2
+        prefill(e, 1, &prompt, &np, &np0, NULL);            // KV of positions np0..np-2
         embd_at(e, prompt[np - 1], 0, np - 1);   // again: the prefill staged position np - 1 - ering into its ring row
         engine_upload_join(e);                  // np = 1: no prefill ran; the step below needs every weight
         CK(cuGraphLaunch(g, cu->st));           // last prompt token -> hist[np] = first generated token

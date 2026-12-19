@@ -74,7 +74,10 @@ int engine_ctx(Engine *e, int ctx);
 void engine_upload_join(Engine *e);   // allocate / grow to ctx slots (<= QE_CTX_MAX)
 // Single sequence. Stops early at EOS if stop_eos. Returns number generated.
 // on_token (may be NULL) is called per generated token; it forces a per-token sync.
-int engine_generate(Engine *e, const int *prompt, int n_prompt, int n_gen, int stop_eos, int *out,
+// np0: slot 0 already holds the K/V of positions 0..np0-1 for these same prompt tokens (an earlier call's prompt and
+// output, all but its last token): only the rest is prefilled. Prefill rows equal steps bit for bit, so the output is
+// the one np0 = 0 gives.
+int engine_generate(Engine *e, const int *prompt, int np0, int n_prompt, int n_gen, int stop_eos, int *out,
                     double *t_prefill, double *t_decode, void (*on_token)(Engine *, int));
 // B independent sequences in lock-step (B <= bmax). out[s*n_gen + i] = i-th generated token of sequence s.
 // *t_total = GPU time of all steps (prefill + generation).

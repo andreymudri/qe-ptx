@@ -562,6 +562,31 @@ apart in another slot (keying the noise by row instead of slot fails 3 of those 
 
 Speculation gains less when sampling, since fewer drafts match a sample than the argmax.
 
+## Multi-turn chat with a kept KV cache (`--chat`, 2026-12-19)
+
+`qe --chat` holds a conversation: one user message per `-p`, or per stdin line without `-p`. Each turn renders the
+whole conversation in Qwen3's template (earlier replies as their text, without the empty think block, as the template
+renders history), tokenizes it, keeps the longest token prefix the KV cache already holds and prefills only the rest
+(`engine_generate`'s `np0`: `prefill()` starts each sequence at a given position). Prefill rows equal steps bit for bit,
+so a turn's reply is the one a fresh `--raw` run of the rendered conversation gives, token for token. The context
+(`--ctx`, default 4,096; the f16 → int8 → 4-bit fallback applies) holds the whole conversation, and a turn that no longer
+fits ends it with a message. `--draft`, `--batch` and `--bench` are not combined with it.
+
+Measured with a 4,555-token first message (the first 12 KB of this report) and two short follow-ups, 60 tokens each:
+
+| Turn | Prompt tokens | Reused from the cache | Prefill (time to first token) |
+|---|---|---|---|
+| 1 | 4,555 | 0 | 3.213 s |
+| 2 | 4,630 | 4,551 | 0.080 s |
+| 3 | 4,709 | 4,626 | 0.092 s |
+
+Each reply is re-prefilled once from its text (the cache holds it after the empty think block, the template without
+it), so a follow-up costs its reply plus the new message, not the conversation. Ollama's runner also reuses a cached
+prompt prefix, so this is parity for chat use, not a new margin. `tests/test_prefill.py` runs three turns after a
+150-word message (166 and 281 tokens reused; the second turn prefills 118 rows from position 166, so pair graphs run
+from an offset), greedy and at T 0.8, and requires every turn's ids, each a full 40 tokens or ending in `<|im_end|>`, to
+equal a fresh run of its rendered conversation, under all three attention configurations of `make test`. Starting the prefill one position late (stale K/V at the boundary) fails both checks.
+
 ## Energy: clocks and power limits (`bench/power_sweep.sh`, `results/power.json`)
 
 At stock settings the card runs at its 200 W cap even for single-stream decode. Locking the SM clock

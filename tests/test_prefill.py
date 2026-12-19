@@ -131,5 +131,31 @@ r = subprocess.run([QE, "--raw", "-n", "1", "--kv4", "--yarn", "1.3", "--ctx", "
 ok = ok and r.returncode == 0
 fails += not ok
 print(f"ctx 41,000: refused without --yarn and with --yarn 1.25, runs with --yarn 1.3 --kv4: {'ok' if ok else 'FAIL'}")
+# --chat keeps the KV cache between turns and prefills from the longest cached prefix (here past a 150-word first
+# message, so the rest starts mid-chunk): every turn's ids must equal a fresh --raw run of the conversation the turn
+# rendered (earlier replies as printed, without the empty think block), greedy and sampled.
+USER = [text(150) + " Summarize that in one sentence.", "Now in French, and also translate this: " + text(60),
+        "Which word did you translate first?"]   # turn 2 prefills > 64 rows from an offset: pair graphs
+def chat_turns(extra):
+    r = subprocess.run([QE, "--chat", "--ids", "-n", "40"] + extra + [a for u in USER for a in ("-p", u)],
+                       capture_output=True, check=True)
+    turns, rest = [], r.stdout   # per turn: reply bytes + b"\n" + b"ids: ...\n"
+    for _ in USER:
+        m = re.match(rb"(.*?)\nids:([^\n]*)\n", rest, re.S); turns.append((m.group(1), m.group(2).split())); rest = rest[m.end():]
+    return turns, [int(x) for x in re.findall(rb"\((\d+) reused\)", r.stderr)], [int(x) for x in re.findall(rb"prompt (\d+) tok \(", r.stderr)]
+for extra in ([], ["--temp", "0.8", "--seed", "7"]):
+    turns, reused, prompts = chat_turns(extra)
+    ok, conv = len(reused) == 3 and reused[1] > 150 and reused[2] > reused[1], b""
+    for u, (reply, got) in zip(USER, turns):
+        conv += b"<|im_start|>user\n" + u.encode() + b"<|im_end|>\n<|im_start|>assistant\n"
+        r = subprocess.run([QE, "--raw", "-n", "40", "--bench", "--ids", "-p", conv + b"<think>\n\n</think>\n\n"] + extra,
+                           capture_output=True, check=True)
+        fresh = next(l for l in r.stdout.splitlines() if l.startswith(b"ids:")).split()[1:]
+        ok = ok and (len(got) == 40 or got[-1] == b"151645") and got == fresh[:len(got)]   # full length or <|im_end|>
+        conv += reply + b"<|im_end|>\n"
+    fails += not ok
+    rows = [b - 1 - a for a, b in zip(reused, prompts)]
+    ok = ok and max(rows[1:]) >= 64
+    print(f"--chat {' '.join(extra) or 'greedy'}: 3 turns, {rows} rows prefilled, {reused} tokens reused, each == a fresh run of its conversation: {'ok' if ok else 'FAIL'}")
 print("prefill test:", "PASS" if not fails else "FAIL")
 sys.exit(fails != 0)

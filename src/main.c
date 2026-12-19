@@ -1,6 +1,6 @@
 // qe: qwen3 inference with hand-written PTX kernels.
 //   qe [-m model.gguf] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8 | --kv4] [--yarn F]
-//      [--temp T [--top-k K] [--top-p Q] [--min-p P] [--seed S]] [--exact] [--eco[=MHz]] [--serve | --attach]
+//      [--temp T [--top-k K] [--top-p Q] [--min-p P] [--seed S]] [--exact] [--eco[=MHz]] [--serve | --attach] [--chat]
 // Batched decode is token-identical to single-stream: every matmul sums in the same fp32 order at every B
 // (--exact is accepted and ignored, for scripts written when it was not).
 // --kv8: int8 KV cache (per-32 f16 scales, ~47% less KV memory; attention numerics differ slightly from f16)
@@ -17,6 +17,7 @@
 // wait for SIGINT/SIGTERM (keeps ~4.7 GB of VRAM). --attach: map a running server's weights instead of uploading them
 // (same model file and qe build, else a normal load with a warning); the output is identical. Stop the server only
 // when no attached client is running.
+// --chat: a multi-turn conversation that keeps the KV cache between turns (chat_run below).
 // --eco[=MHz]: lock the GPU core clock to <= MHz (default 1200) for this run with `sudo -n nvidia-smi -lgc 300,MHz`
 // and reset it with `nvidia-smi -rgc` on exit or on a fatal signal. Decode is DRAM-bound, so the lower clock costs
 // little speed and saves a lot of power (results/power.json: 1200 MHz single 91.2 tok/s at 0.798 tok/J vs 99.1 at
@@ -78,9 +79,62 @@ static char *chat(const char *p, int raw) {
     return t;
 }
 
+// --chat: a conversation, one user message per -p or, without -p, per stdin line. Each turn renders the whole
+// conversation in Qwen3's template (earlier replies as their text, without the empty think block), keeps the longest
+// token prefix the KV cache already holds and prefills only the rest: a turn's reply is the one a fresh run of the
+// rendered conversation gives (--raw), token for token. The context (--ctx, default 4,096) holds the conversation.
+static void sappend(char **b, size_t *n, size_t *cap, const char *p, size_t l) {
+    if (*n + l + 1 > *cap) { *cap = 2 * (*n + l + 1); *b = realloc(*b, *cap); }
+    memcpy(*b + *n, p, l); *n += l; (*b)[*n] = 0;
+}
+static int chat_run(Engine *e, const char *const *msgs, int nmsg, int n, int ctx, int ids) {
+    if (engine_ctx(e, ctx)) return 1;
+    ctx = e->ctx;
+    int *p = malloc(sizeof(int) * ctx), *kv = malloc(sizeof(int) * ctx), *out = malloc(sizeof(int) * (n + 1)), nkv = 0;
+    char *conv = NULL, *line = NULL; size_t cl = 0, cc = 0, lcap = 0;
+    sappend(&conv, &cl, &cc, "", 0);
+    for (int t = 0;; t++) {
+        const char *u;
+        if (nmsg) { if (t == nmsg) break; u = msgs[t]; }
+        else {
+            fprintf(stderr, "> "); ssize_t r = getline(&line, &lcap, stdin);
+            if (r <= 0) break;
+            while (r && (line[r - 1] == '\n' || line[r - 1] == '\r')) line[--r] = 0;
+            if (!r) { t--; continue; }
+            u = line;
+        }
+        const char *pre = "<|im_start|>user\n", *post = "<|im_end|>\n<|im_start|>assistant\n";
+        size_t base = cl;
+        sappend(&conv, &cl, &cc, pre, strlen(pre)); sappend(&conv, &cl, &cc, u, strlen(u)); sappend(&conv, &cl, &cc, post, strlen(post));
+        size_t hist = cl;   // the conversation without the empty think block, which only the open turn carries
+        sappend(&conv, &cl, &cc, "<think>\n\n</think>\n\n", 19);
+        int np = tok_encode(e->tok, conv, 1, p, ctx);
+        int gen = n < ctx - np ? n : ctx - np;
+        if (gen < 1) { fprintf(stderr, "[qe] --chat: the conversation fills the context (%d tokens; raise --ctx)\n", ctx); cl = base; conv[cl] = 0; break; }
+        int np0 = 0; while (np0 < nkv && np0 < np && kv[np0] == p[np0]) np0++;
+        double tp, td;
+        int got = engine_generate(e, p, np0, np, gen, 1, out, &tp, &td, print_tok);
+        if (!got) return 1;
+        printf("\n");
+        if (ids) { printf("ids:"); for (int i = 0; i < got; i++) printf(" %d", out[i]); printf("\n"); }
+        fflush(stdout);
+        // K/V now holds the prompt and every generated token but the last (it was never fed back)
+        memcpy(kv, p, sizeof(int) * np); memcpy(kv + np, out, sizeof(int) * (got - 1)); nkv = np + got - 1;
+        cl = hist; conv[cl] = 0;
+        for (int i = 0; i < got; i++) {
+            if (tok_is_special(e->tok, out[i])) continue;
+            int l; const char *s = tok_piece(e->tok, out[i], &l); sappend(&conv, &cl, &cc, s, l);
+        }
+        sappend(&conv, &cl, &cc, "<|im_end|>\n", 11);
+        fprintf(stderr, "[qe] turn %d: prompt %d tok (%d reused), prefill %.3f s | gen %d tok, %.2f tok/s\n",
+                t + 1, np, np0, tp, got, got > 1 ? (got - 1) / td : 0);
+    }
+    return 0;
+}
+
 int main(int argc, char **argv) {
     const char *model = DEFAULT_MODEL, *prompts[64]; int nprompts = 0;
-    double yarn = 0, temp = 0, minp = 0.05, topp = 0.95; int topk = 40; unsigned seed = 0; int seeded = 0; int n = 256, ctx = 0, raw = 0, bench = 0, ids = 0, json = 0, batch = 1, kv8 = 0, exact = 0, eco = 0, serve = 0;
+    double yarn = 0, temp = 0, minp = 0.05, topp = 0.95; int topk = 40; unsigned seed = 0; int seeded = 0; int n = 256, ctx = 0, raw = 0, chatm = 0, bench = 0, ids = 0, json = 0, batch = 1, kv8 = 0, exact = 0, eco = 0, serve = 0;
     const char *draft = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "-m") && i + 1 < argc) model = argv[++i];
@@ -90,6 +144,7 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--draft") && i + 1 < argc) draft = argv[++i];
         else if (!strcmp(argv[i], "--batch") && i + 1 < argc) batch = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--raw")) raw = 1;
+        else if (!strcmp(argv[i], "--chat")) chatm = 1;
         else if (!strcmp(argv[i], "--bench")) bench = 1;
         else if (!strcmp(argv[i], "--ids")) ids = 1;
         else if (!strcmp(argv[i], "--json")) json = 1;
@@ -107,11 +162,12 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--attach")) qe_resident = 2;
         else if (!strncmp(argv[i], "--eco=", 6) && atoi(argv[i] + 6) >= 300) eco = atoi(argv[i] + 6);
         else {
-            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8 | --kv4] [--yarn F] [--temp T [--top-k K] [--top-p Q] [--min-p P] [--seed S]] [--exact] [--eco[=MHz]] [--serve | --attach] [--draft model]\n", argv[0]);
+            fprintf(stderr, "usage: %s [-m model] [-p prompt]... [-n tokens] [--raw] [--ctx N] [--batch B] [--bench] [--ids] [--json] [--kv8 | --kv4] [--yarn F] [--temp T [--top-k K] [--top-p Q] [--min-p P] [--seed S]] [--exact] [--eco[=MHz]] [--serve | --attach] [--draft model] [--chat]\n", argv[0]);
             return 2;
         }
     }
-    if (!nprompts) prompts[nprompts++] = "Hello! Who are you?";
+    if (chatm && (batch > 1 || raw || draft || bench)) { fprintf(stderr, "--chat excludes --batch, --raw, --draft and --bench\n"); return 2; }
+    if (!nprompts && !chatm) prompts[nprompts++] = "Hello! Who are you?";
     if (minp < 0 || minp > 1) { fprintf(stderr, "--min-p must be in 0..1\n"); return 2; }
     if (topk < 0 || !(topp > 0 && topp <= 1)) { fprintf(stderr, "--top-k must be >= 0 and --top-p in (0, 1]\n"); return 2; }
     if (batch < 1 || batch > 64) { fprintf(stderr, "--batch must be 1..64\n"); return 2; }
@@ -137,6 +193,7 @@ int main(int argc, char **argv) {
     }
     const int cap = yarn * QE_YARN_ORIG > QE_CTX_MAX ? (int)(yarn * QE_YARN_ORIG) : QE_CTX_MAX;
     size_t fr, tot;
+    if (chatm) return chat_run(&e, prompts, nprompts, n, ctx ? ctx : 4096, ids);
     if (batch == 1 && nprompts == 1) {
         int *p = malloc(sizeof(int) * cap), *out = malloc(sizeof(int) * (n + 1));
         char *text = chat(prompts[0], raw);
@@ -169,7 +226,7 @@ int main(int argc, char **argv) {
         }
         double tp, td;
         if (getenv("QE_TOP2") || getenv("QE_LOGITS")) setenv("QE_NOSPEC", "1", 1);   // the logits buffer then holds the last token's row
-        int got = engine_generate(&e, p, np, n, !bench, out, &tp, &td, bench ? NULL : print_tok);
+        int got = engine_generate(&e, p, 0, np, n, !bench, out, &tp, &td, bench ? NULL : print_tok);
         if (!got) return 1;
         if (bench) for (int i = 0; i < got; i++) print_tok(&e, out[i]);
         printf("\n");
