@@ -194,10 +194,10 @@ theorem startup_not_1000x {t D : Nat} (reads : 4655319296 ≤ D) (bw : D ≤ 100
   omega
 
 /-- Binary size has no lower bound beyond the code: decided by a constructive witness.
-    qe (642,328 B, results/engine.json `binary_bytes`: the build with the HTTP server, tools, JSON mode and
-    schemas, 2026-12-19) is ≥ 1000 × smaller than Ollama's
+    qe (634,136 B: the build with the HTTP server, tools, JSON mode and schemas, without the 64-token GEMM
+    kernels, 2026-12-19; results/engine.json `binary_bytes` is the 642,328 B build before) is ≥ 1000 × smaller than Ollama's
     binary + libraries. -/
-theorem binary_1000x_witness : 642328 * 1000 ≤ 41123760 + 662383402 := by decide
+theorem binary_1000x_witness : 634136 * 1000 ≤ 41123760 + 662383402 := by decide
 
 /-! ## 5. The measured engine is consistent with the ceilings -/
 

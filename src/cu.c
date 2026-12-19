@@ -69,8 +69,8 @@ void cu_modules(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv
 #undef F
     r = cuModuleLoadDataEx(&cu->mod_mma, ptx_mma, 3, o, v);
     if (r != CUDA_SUCCESS) { fprintf(stderr, "PTX JIT (mma) failed:\n%s\n", log); exit(1); }
-    const int nts[4] = {1, 2, 4, 8};
-    for (int i = 0; i < 4; i++) {
+    const int nts[3] = {1, 2, 4};   // 8, 16, 32 tokens (64: two 32-token launches)
+    for (int i = 0; i < 3; i++) {
         char n[32];
         for (int k = 0; k < 2; k++) {
             snprintf(n, sizeof n, "gemm_q%dk_nt%d", k ? 6 : 4, nts[i]); CK(cuModuleGetFunction(&cu->gemm[k][i], cu->mod_mma, n));
@@ -358,7 +358,7 @@ void k_gemm(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf
         k_gemm(cu, type, w, rows, cols, 32, x2, y + (size_t)32 * rows * 4, acc);
         return;
     }
-    int i = ntok == 8 ? 0 : ntok == 16 ? 1 : ntok == 32 ? 2 : ntok == 64 ? 3 : -1;
+    int i = ntok == 8 ? 0 : ntok == 16 ? 1 : ntok == 32 ? 2 : -1;
     int rc = (int)cu->gemm_rows[type == GT_Q6_K][i < 0 ? 0 : i];
     if (i < 0 || rows % rc || (type != GT_Q4_K && type != GT_Q6_K)) { fprintf(stderr, "k_gemm: bad shape/type\n"); exit(1); }
     unsigned r = rows, nb = cols / 256, a = acc;

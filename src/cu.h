@@ -32,8 +32,8 @@ typedef struct {
     CUfunction qk_norm_rope_kv4, attn_fa_kv4, attn_fa_w_kv4;   // --kv4 cache (tools/gen_kv4.py, gen_fa.py)
     int kv8;                 // 1: the KV cache is int8 rows of n_kv*136 bytes (see tools/gen_kv8.py), 2: K as 1, V in
                              // 4-bit rows of n_kv*72 bytes (tools/gen_kv4.py; tensor-core attention only), 0: f16
-    CUfunction gemm[2][4];   // [0]=Q4_K [1]=Q6_K ; tiles of 8,16,32,64 tokens
-    unsigned gemm_rows[2][4];   // weight rows per CTA of each gemm kernel (its <name>_rows global)
+    CUfunction gemm[2][3];   // [0]=Q4_K [1]=Q6_K ; tiles of 8, 16, 32 tokens (64: two 32-token launches)
+    unsigned gemm_rows[2][3];   // weight rows per CTA of each gemm kernel (its <name>_rows global)
     CUfunction gemm_gu[3];      // gate + up + silu*up + q8 for 8, 16, 32 tokens (Q4_K, 64 rows per CTA)
     CUfunction splitk_reduce;
     CUfunction ordmv_mix[3], ordmv_gu[3], ordmv_mixn, ordmv_gun;   // up to 3 Q4_K/Q6_K matrices on the same x in one launch; fused gate/up/q8 [1,2,4 tokens]
