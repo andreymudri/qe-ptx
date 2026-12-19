@@ -632,6 +632,10 @@ disconnects, the generation ends after the current step. `--ctx` (default 8,192)
 Stop strings (`options.stop`, OpenAI's `stop` as a string or an array, up to 16) end the reply before their first
 occurrence, with done_reason / finish_reason `stop`. When streaming, a tail that could still become one is held back.
 Tokens that a speculative step accepted after the stop are dropped. Stop strings apply to text before a tool call.
+Large contexts (2026-12-19): `qe --listen PORT --kv4 --ctx 40960` serves the model's whole trained context. A
+27,822-token needle prompt (6,000 numbered words around one code) prefilled in 28.8 s (967 tok/s) and answered
+"PINEAPPLE-42" at 94.5 tok/s; the follow-up reused 27,818 tokens and answered in 0.2 s. A prompt longer than `--ctx` gets
+a 400 ("the prompt fills the context"); Ollama truncates it instead.
 `"think": true` on `/api/chat` and `/api/generate` (Qwen3's thinking mode) ends the prompt at
 `<|im_start|>assistant\n`, with no empty think block. The text between the `<think>` and `</think>` tokens comes back
 as `thinking` (streamed as thinking chunks), with its newlines trimmed as the template does. The content follows with
