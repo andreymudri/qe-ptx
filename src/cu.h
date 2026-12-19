@@ -11,7 +11,7 @@ typedef struct {
     CUcontext ctx;
     CUstream st;
     CUmodule mod, mod_mma, mod_mv;
-    CUfunction embed_q4k, embed_q6k, rmsnorm_q8, q8_act, qk_norm_rope, attn_decode, argmax_step, sample_step, penalize;
+    CUfunction embed_q4k, embed_q6k, rmsnorm_q8, q8_act, qk_norm_rope, attn_decode, argmax_step, sample_step, penalize, mask_logits;
     CUfunction attn_prefill_r2w2, attn_prefill_r2w2_kv8; // two rows x two heads per CTA, shared K/V loads (tools/gen_attnr.py)
     CUfunction attn_decode_w2;   // two heads of a kv group per CTA (tools/gen_attnw.py)
     CUfunction attn_decode_w1, attn_decode_kv8_w1, attn_decode_leaf_w1, attn_prefill_r2, attn_prefill_r2_kv8;   // dynamic shared scores: ctx > 4096
@@ -114,5 +114,7 @@ void k_attn(Cu *cu, int B, int ctx, CUdeviceptr q, CUdeviceptr kc, CUdeviceptr v
 // Repetition penalties on rows 0..B-1 of logits (llama.cpp's order; see penalize in kernels.ptx): row b's window of w
 // tokens at win + 4 * b * w (-1: none), w <= 256.
 void k_penalize(Cu *cu, int B, CUdeviceptr logits, int n, CUdeviceptr win, int w, float rep, float freq, float pres);
+// Rows 0..B-1 of logits: -inf where bit i of bits (n bits) is clear (qe --listen "format": "json")
+void k_mask_logits(Cu *cu, int B, CUdeviceptr logits, int n, CUdeviceptr bits);
 void k_argmax_step(Cu *cu, int B, int ctx, CUdeviceptr logits, int n, CUdeviceptr state, CUdeviceptr prompt, CUdeviceptr hist,
                    float invt, float lminp, unsigned seed, unsigned topk, float topp);

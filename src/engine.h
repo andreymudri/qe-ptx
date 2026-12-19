@@ -31,6 +31,8 @@ typedef struct {
     // --top-p (>= 1 off), --top-k (0 off), --seed)
     float prep, pfreq, ppres; int pwin; CUdeviceptr penw;   // repetition penalties (single stream; pwin = window, 0 off):
     // --repeat-penalty, --frequency-penalty, --presence-penalty over the last pwin tokens; penw: each row's window
+    int masked; CUdeviceptr maskd; uint32_t *mask;   // token mask (engine_mask): the logits of tokens whose bit in mask
+    // (vocab bits, host) is clear are -inf; uploaded before every step, so on_token can set the next step's mask
     volatile int halt;   // set (e.g. by on_token) to end engine_generate after the current step
     double yarn;   // YaRN RoPE scaling factor (--yarn F; 0: off): ctx up to F x QE_YARN_ORIG
     int kv_auto;   // no --kv8 / --kv4: engine_ctx takes int8, then int8 K / 4-bit V, when the f16 cache does not fit
@@ -86,6 +88,9 @@ int engine_generate(Engine *e, const int *prompt, int np0, int n_prompt, int n_g
 // single-stream calls; drops the step graphs when anything changed.
 void engine_sampling(Engine *e, float invt, float lminp, unsigned seed, unsigned topk, float topp, int pwin, float rep,
                      float freq, float pres);
+// A token mask for the next single-stream calls (qe --listen "format"): with on, every step's logits outside e->mask
+// are -inf, one step at a time (no speculation); drops the step graphs when it changes.
+void engine_mask(Engine *e, int on);
 // B independent sequences in lock-step (B <= bmax). out[s*n_gen + i] = i-th generated token of sequence s.
 // *t_total = GPU time of all steps (prefill + generation).
 void engine_generate_batch(Engine *e, int B, const int *const *prompts, const int *n_prompt, int n_gen, int *out,

@@ -398,10 +398,23 @@ void engine_sampling(Engine *e, float invt, float lminp, unsigned seed, unsigned
     e->invt = invt; e->lminp = lminp; e->seed = seed; e->topk = topk; e->topp = topp;
     e->pwin = pwin; e->prep = rep; e->pfreq = freq; e->ppres = pres;
     if (pwin && !e->penw) e->penw = cu_alloc(4 * (size_t)spec_rmax(e->bmax) * 256);
-    e->cu.leaf = e->bmax == 1 && !e->cu.kv8 && !e->cu.fa && !invt && !pwin && !getenv("QE_NOTREE");
+    e->cu.leaf = e->bmax == 1 && !e->cu.kv8 && !e->cu.fa && !invt && !pwin && !e->masked && !getenv("QE_NOTREE");
     CK(cuStreamSynchronize(e->cu.st));
     for (int i = 0; i < QE_NGRAPH; i++) if (e->step[i]) { CK(cuGraphExecDestroy(e->step[i])); e->step[i] = 0; }
     for (int m = 0; m < 2; m++) for (int i = 0; i < QE_NGRAPH; i++) if (e->lstep[m][i]) { CK(cuGraphExecDestroy(e->lstep[m][i])); e->lstep[m][i] = 0; }
+}
+
+void engine_mask(Engine *e, int on) {
+    if (on && !e->mask) { size_t nb = 4 * (size_t)((e->w.c.vocab + 31) / 32); e->mask = calloc(1, nb); e->maskd = cu_alloc(nb); }
+    if (e->masked == on) return;
+    e->masked = on;
+    e->cu.leaf = e->bmax == 1 && !e->cu.kv8 && !e->cu.fa && !e->invt && !e->pwin && !on && !getenv("QE_NOTREE");
+    CK(cuStreamSynchronize(e->cu.st));
+    for (int i = 0; i < QE_NGRAPH; i++) if (e->step[i]) { CK(cuGraphExecDestroy(e->step[i])); e->step[i] = 0; }
+    for (int m = 0; m < 2; m++) for (int i = 0; i < QE_NGRAPH; i++) if (e->lstep[m][i]) { CK(cuGraphExecDestroy(e->lstep[m][i])); e->lstep[m][i] = 0; }
+}
+static void mask_upload(Engine *e) {
+    if (e->masked) CK(cuMemcpyHtoDAsync(e->maskd, e->mask, 4 * (size_t)((e->w.c.vocab + 31) / 32), e->cu.st));
 }
 
 // y[B][rows] (+)= W x. The int8 tensor-core GEMM for B in {8, 16, 32, 64}, the ordered lane-per-row matvec otherwise;
@@ -552,6 +565,7 @@ static void enqueue_body(Engine *e, int B, CUdeviceptr state, int head) {
     mm(e, B, e->t_out, e->out, c->vocab, D, e->logits, 0);
     prof(e, "mm_output");
     if (e->pwin) k_penalize(cu, B, e->logits, c->vocab, e->penw, e->pwin, e->prep, e->pfreq, e->ppres);
+    if (e->masked) k_mask_logits(cu, B, e->logits, c->vocab, e->maskd);
     k_argmax_step(cu, B, e->ctx, e->logits, c->vocab, state, e->prompt, e->hist, e->invt, e->lminp, e->seed, e->topk, e->topp);
     prof(e, "argmax");
 }
@@ -1063,6 +1077,7 @@ int engine_generate(Engine *e, const int *prompt, int np0, int np, int n_gen, in
     cu_h2d(e->prompt, prompt, sizeof(int) * np);
     cu_h2d(e->state, st, 16);
     if (e->pwin) pen_upload(e, prompt, np - 1, NULL, 0, 1);   // the first generated token's row: the last prompt token
+    mask_upload(e);   // the first generated token's mask (the caller's)
     // pipelined load: the last prompt token rides in the first prefill chunk, so the first token waits for the last
     // layer and the head after the upload, not for a whole decode pass (prefill rows are bit-identical to steps)
     int fold = e->up && !np0 && np <= PF_PIPE * PF_ROWS && !getenv("QE_PROFILE") && !getenv("QE_NOFOLD");
@@ -1077,6 +1092,7 @@ int engine_generate(Engine *e, const int *prompt, int np0, int np, int n_gen, in
         k_rmsnorm_q8(cu, 1, e->pf_last, e->out_norm, c->dim, c->eps, e->hq);
         mm(e, 1, e->t_out, e->out, c->vocab, c->dim, e->logits, 0);
         if (e->pwin) k_penalize(cu, 1, e->logits, c->vocab, e->penw, e->pwin, e->prep, e->pfreq, e->ppres);
+        if (e->masked) k_mask_logits(cu, 1, e->logits, c->vocab, e->maskd);
         k_argmax_step(cu, 1, e->ctx, e->logits, c->vocab, e->state, e->prompt, e->hist, e->invt, e->lminp, e->seed, e->topk, e->topp);
     } else {
         prefill(e, 1, &prompt, &np, &np0, NULL);            // KV of positions np0..np-2
@@ -1104,7 +1120,7 @@ int engine_generate(Engine *e, const int *prompt, int np0, int np, int n_gen, in
     CK(cuEventSynchronize(ev1));                // first token ready: wall-clock mark for startup measurements
     { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); e->first_token_unix = ts.tv_sec + ts.tv_nsec * 1e-9; }
     if (e->pbuf) { CK(cuMemFree(e->pbuf)); e->pbuf = 0; }   // pipelined prefill's extra chunks (idle: ev1 passed)
-    int n = 1, spec = !getenv("QE_NOSPEC") && n_gen > 1;
+    int n = 1, spec = !getenv("QE_NOSPEC") && n_gen > 1 && !e->masked;
     ng_off = getenv("QE_NONGRAM") != NULL; ng_fb = 1; int ng_steps = 0, ng_acc = 0, fb_steps = 0, fb_acc = 0, l_steps = 0, l_acc = 0, t_rows = 0, t_hits = 0, t_steps = 0; double t_host = 0;
     if (spec) {
         int *h = malloc(sizeof(int) * (size_t)(np + n_gen + SPEC_LONG)), d[SPEC_LONG], st4[4 * SPEC_LONG], a[SPEC_LONG];
@@ -1199,7 +1215,7 @@ int engine_generate(Engine *e, const int *prompt, int np0, int np, int n_gen, in
         if (getenv("QE_SPECSTAT") && e->draft) fprintf(stderr, "[qe] draft model: %d steps, %d drafts, %d accepted, %.1f ms drafting; rates %.1f (n-gram) %.1f (draft) tok/s\n", d_steps, d_drafts, d_acc, 1e3 * d_time, b_rate[0], b_rate[1]);
         if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] 8-row steps: %d, %d drafts accepted\n", l_steps, l_acc);
         if (getenv("QE_SPECSTAT")) fprintf(stderr, "[qe] tree leaves: %d, %d taken; host drafting %.1f us per step\n", t_rows, t_hits, 1e6 * t_host / (t_steps ? t_steps : 1));
-    } else if (on_token || stop_eos || e->hfed || e->pwin) {   // host-fed embeddings: the host stages every token's row
+    } else if (on_token || stop_eos || e->hfed || e->pwin || e->masked) {   // host-fed embeddings: the host stages every token's row
         CK(cuStreamSynchronize(cu->st));
         int t; cu_d2h(&t, e->hist + 4 * np, 4); out[0] = t;
         if (on_token) on_token(e, t);
@@ -1208,6 +1224,7 @@ int engine_generate(Engine *e, const int *prompt, int np0, int np, int n_gen, in
         while (n < n_gen && !(stop_eos && t == tok_eos(e->tok)) && !e->halt) {
             if (e->hfed) { int s4[4] = {embd_at(e, t, 0, np + n - 1), np + n - 1, 0, np}; CK(cuMemcpyHtoDAsync(e->state, s4, 16, cu->st)); }
             if (hh) pen_upload(e, hh, np + n - 1, NULL, 0, 1);
+            mask_upload(e);   // on_token set it for this step
             CK(cuGraphLaunch(g, cu->st));
             CK(cuMemcpyDtoHAsync(&t, e->hist + 4 * (np + n), 4, cu->st));
             CK(cuStreamSynchronize(cu->st));
@@ -1221,7 +1238,7 @@ int engine_generate(Engine *e, const int *prompt, int np0, int np, int n_gen, in
     }
     CK(cuEventRecord(ev2, cu->st));
     CK(cuEventSynchronize(ev2));
-    if (!on_token && !stop_eos && !spec && !e->hfed && !e->pwin) cu_d2h(out, e->hist + 4 * np, sizeof(int) * n);
+    if (!on_token && !stop_eos && !spec && !e->hfed && !e->pwin && !e->masked) cu_d2h(out, e->hist + 4 * np, sizeof(int) * n);
     float a, b; CK(cuEventElapsedTime(&a, ev0, ev1)); CK(cuEventElapsedTime(&b, ev1, ev2));
     if (e->pipe_waited) {   // prefill time without the device's waits for the upload (they belong to the load)
         for (int l = 0; l < e->w.c.n_layer; l++) { float w; CK(cuEventElapsedTime(&w, e->wev[2 * l], e->wev[2 * l + 1])); a -= w; }

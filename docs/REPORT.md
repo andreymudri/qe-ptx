@@ -641,6 +641,29 @@ for the smallest i that fits, found by bisection (fewer messages, fewer tokens).
 and a 400 remains when even that does not fit. The log names the cut (`context: kept messages i.. of n`). Tested
 with `--ctx 512` and an 18-message conversation: it keeps 11.. (489 tokens, 512 with one more), the prompt equals the
 template's for the kept messages and the reply the CLI's; an over-cautious fit test fails it.
+JSON mode (2026-12-19): Ollama's `"format": "json"` and OpenAI's `"response_format": {"type": "json_object"}` (not JSON
+schemas; not with `think` or tools). Before every step the host builds a bit mask over the vocabulary: the tokens
+whose bytes keep the reply a valid prefix of one JSON object under llama.cpp's json grammar (root an object; ws ::=
+nothing, one space, or a newline and up to 20 spaces or tabs; strings of whole UTF-8 characters without control
+bytes or DEL; numbers capped at 16 + 16 digits and a 3-digit exponent so a reply cannot run on), and EOS once the
+object is closed. A new kernel, `mask_logits`, sets the others
+to −inf between the penalties and the sampler. Masked requests decode one step at a time (no speculation, no tree
+leaf), the host's `on_token` stepping the automaton and the next mask uploaded before each step. Tokens are indexed
+by first byte, and inside a string, between characters, every token of whole plain characters is allowed without
+simulating it, so only the few thousand tokens holding a quote, backslash, control byte or a partial character are
+simulated there. That took masked decoding from
+64.8–72.4 to 80.1–82.9 tok/s, the single-stream rate without speculation. "Tell me a joke." comes back as
+`{"joke": "Why don't skeletons fight each other? Because they don't have the guts!"}` instead of prose with an emoji;
+asked for the capital of France as JSON, the model's own greedy reply (a fenced block) becomes the bare object.
+`tests/test_jsonmask.py` compiles the automaton alone from `src/server.c` and checks it against Python's `json`
+module: 1,500 valid objects (compact, spaced, indented; escapes, UTF-8) are accepted and complete, their 44,019
+proper prefixes accepted and not complete, 1,500 mutated objects complete exactly when Python parses an object
+(outside what the grammar excludes on purpose), and 35 hand-written cases pin each rule; accepting a trailing comma
+before `}` fails it.
+Tests: where the model writes such JSON anyway, the masked reply equals the CLI's byte for byte (nothing removed);
+on prose, one object ends by EOS, greedy and with Ollama's default sampling, streamed equals non-streamed, and `/v1`
+gives the same text; an unmasked request afterwards equals the CLI again; schemas, `think` and tools with a format
+are refused. Skipping the mask kernel, or never letting a string close, fails them.
 `"think": true` on `/api/chat` and `/api/generate` (Qwen3's thinking mode) ends the prompt at
 `<|im_start|>assistant\n`, with no empty think block. The text between the `<think>` and `</think>` tokens comes back
 as `thinking` (streamed as thinking chunks), with its newlines trimmed as the template does. The content follows with

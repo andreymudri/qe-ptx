@@ -36417,3 +36417,39 @@ PZ_APPLY:
 PZ_DONE:
 	ret;
 }
+
+// mask_logits (qe --listen, "format": "json"): logits[b][i] = -inf where bit i of bits is clear (the host's set of
+// tokens that keep the reply a valid JSON prefix); grid (ceil(n / 256), B), 256 threads
+.visible .entry mask_logits(
+	.param .u64 p_logits, .param .u32 p_n, .param .u64 p_bits)
+{
+	.reg .pred %p<2>;
+	.reg .b32  %r<10>;
+	.reg .b64  %rd<8>;
+	ld.param.u64 %rd1, [p_logits];
+	ld.param.u32 %r1, [p_n];
+	ld.param.u64 %rd2, [p_bits];
+	mov.u32 %r2, %ctaid.x;
+	mov.u32 %r3, %tid.x;
+	mad.lo.u32 %r4, %r2, 256, %r3;
+	setp.ge.u32 %p0, %r4, %r1;
+	@%p0 bra MDONE;
+	shr.u32 %r5, %r4, 5;
+	mul.wide.u32 %rd3, %r5, 4;
+	add.u64 %rd3, %rd2, %rd3;
+	ld.global.u32 %r6, [%rd3];
+	and.b32 %r7, %r4, 31;
+	shr.u32 %r6, %r6, %r7;
+	and.b32 %r6, %r6, 1;
+	setp.ne.u32 %p1, %r6, 0;
+	@%p1 bra MDONE;
+	mov.u32 %r8, %ctaid.y;
+	mul.wide.u32 %rd4, %r8, %r1;
+	cvt.u64.u32 %rd5, %r4;
+	add.u64 %rd4, %rd4, %rd5;
+	shl.b64 %rd4, %rd4, 2;
+	add.u64 %rd4, %rd1, %rd4;
+	st.global.f32 [%rd4], 0fFF800000;
+MDONE:
+	ret;
+}

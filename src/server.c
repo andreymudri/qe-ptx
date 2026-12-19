@@ -5,10 +5,11 @@
 // prefills only the rest; replies stream as NDJSON (chunked) unless "stream": false. Options follow Ollama's defaults
 // (temperature 0.8, top_k 40, top_p 0.9, min_p 0, repeat_penalty 1.1 over repeat_last_n 64, seed random, num_predict
 // -1 = until EOS or the context is full); temperature 0 is greedy. "think": true (Ollama's endpoints) returns the
-// reasoning as "thinking". Not supported: images,
-// "format", "context" and num_ctx (the context is --ctx, default 8,192).
+// reasoning as "thinking"; "format": "json" masks every step to valid JSON. Not supported: images, JSON schemas,
+// "context" and num_ctx (the context is --ctx, default 8,192).
 #include "engine.h"
 #include <arpa/inet.h>
+#include <ctype.h>
 #include <errno.h>
 #include <math.h>
 #include <netinet/in.h>
@@ -213,6 +214,7 @@ static struct {
     Buf text; size_t sent; char id[40]; long created;
     char *stop[16]; int nstop, hit;   // stop strings; hit: one was found (the text ends before it, generation halted)
     int think, phase, lstrip; Buf thk; size_t tsent;   // "think": phase 0 before <think>, 1 inside, 2 after (content)
+    int fmt; struct JFs *jf;   // "format": "json": the automaton of the reply so far (the next step's mask follows it)
 } S;
 static void now_iso(char *t, size_t n) {
     struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); struct tm tm; gmtime_r(&ts.tv_sec, &tm);
@@ -241,6 +243,150 @@ static void emit(const char *s, size_t l) {   // streamed reply text
     else { bstr(&b, "\"response\":"); bjson(&b, s, l); bstr(&b, ",\"done\":false}"); }
     send_obj(&b); free(b.p);
 }
+// ---- "format": "json": a byte-level JSON automaton (root: one object) for the token mask ----
+// Modes: what the next significant byte may be. Lexer states for strings, numbers and literals.
+enum { JV, JOBJ_FIRST, JOBJ_KEY, JCOLON, JAFTER, JARR_FIRST, JDONE };
+enum { LX_NONE, LX_STR, LX_ESC, LX_U, LX_NUM, LX_LIT };
+enum { N_MINUS, N_ZERO, N_INT, N_DOT, N_FRAC, N_E, N_ESIGN, N_EXP };
+typedef struct JFs {
+    unsigned char mode, lx, key, sub, cnt, ws, depth, u8; char lit;   // key: the string is an object key; lit: 't', 'f',
+    // 'n'; u8: continuation bytes a string's UTF-8 character still needs
+    unsigned char stack[64];   // 'o' / 'a'
+} JF;
+static int jf_end_value(JF *f) {   // a value is complete: back to its container (or done)
+    if (!f->depth) { f->mode = JDONE; return 1; }
+    f->mode = JAFTER; return 1;
+}
+static int jf_byte(JF *f, unsigned char c);
+static int jf_num_end(JF *f, unsigned char c) {   // c does not continue the number: end it (if it may end) and redo c
+    if (f->sub != N_ZERO && f->sub != N_INT && f->sub != N_FRAC && f->sub != N_EXP) return 0;
+    f->lx = LX_NONE; jf_end_value(f); return jf_byte(f, c);
+}
+static int jf_byte(JF *f, unsigned char c) {
+    switch (f->lx) {
+    case LX_STR:   // whole UTF-8 characters, no control bytes or DEL (llama.cpp's grammar works on code points)
+        if (f->u8) { if ((c & 0xC0) != 0x80) return 0; f->u8--; return 1; }
+        if (c == '"') { f->lx = LX_NONE; if (f->key) { f->mode = JCOLON; return 1; } return jf_end_value(f); }
+        if (c == '\\') { f->lx = LX_ESC; return 1; }
+        if (c < 0x20 || c == 0x7F) return 0;
+        if (c < 0x80) return 1;
+        f->u8 = c >= 0xC2 && c <= 0xDF ? 1 : c >= 0xE0 && c <= 0xEF ? 2 : c >= 0xF0 && c <= 0xF4 ? 3 : 0;
+        return f->u8 != 0;
+    case LX_ESC:
+        if (c == 'u') { f->lx = LX_U; f->cnt = 0; return 1; }
+        if (!strchr("\"\\/bfnrt", c) || !c) return 0;
+        f->lx = LX_STR; return 1;
+    case LX_U:
+        if (!isxdigit(c)) return 0;
+        if (++f->cnt == 4) f->lx = LX_STR;
+        return 1;
+    case LX_LIT: {
+        const char *w = f->lit == 't' ? "true" : f->lit == 'f' ? "false" : "null";
+        if (c != (unsigned char)w[f->cnt]) return 0;
+        if (!w[++f->cnt]) { f->lx = LX_NONE; return jf_end_value(f); }
+        return 1;
+    }
+    case LX_NUM: {
+        int d = c >= '0' && c <= '9';
+        switch (f->sub) {
+        case N_MINUS: if (c == '0') { f->sub = N_ZERO; return 1; } if (d) { f->sub = N_INT; f->cnt = 1; return 1; } return 0;
+        case N_ZERO: if (c == '.') { f->sub = N_DOT; return 1; } if (c == 'e' || c == 'E') { f->sub = N_E; return 1; } if (d) return 0; return jf_num_end(f, c);
+        case N_INT: if (d) return ++f->cnt <= 16; if (c == '.') { f->sub = N_DOT; return 1; } if (c == 'e' || c == 'E') { f->sub = N_E; return 1; } return jf_num_end(f, c);
+        case N_DOT: if (d) { f->sub = N_FRAC; f->cnt = 1; return 1; } return 0;
+        case N_FRAC: if (d) return ++f->cnt <= 16; if (c == 'e' || c == 'E') { f->sub = N_E; return 1; } return jf_num_end(f, c);
+        case N_E: if (c == '+' || c == '-') { f->sub = N_ESIGN; return 1; } if (d) { f->sub = N_EXP; f->cnt = 1; return 1; } return 0;
+        case N_ESIGN: if (d) { f->sub = N_EXP; f->cnt = 1; return 1; } return 0;
+        case N_EXP: if (d) return ++f->cnt <= 3; return jf_num_end(f, c);
+        }
+        return 0;
+    }
+    }
+    // whitespace as llama.cpp's json grammar: ws ::= | " " | "\n" [ \t]{0,20}, none before the root (ws: 0 none yet,
+    // 1 a space, 2 + k a newline and k spaces or tabs)
+    if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
+        if (!f->depth && f->mode == JV) return 0;
+        if (c == '\n') { if (f->ws) return 0; f->ws = 2; return 1; }
+        if (c == ' ' && !f->ws) { f->ws = 1; return 1; }
+        if (c == '\r' || f->ws < 2) return 0;
+        return ++f->ws <= 22;
+    }
+    f->ws = 0;
+    switch (f->mode) {
+    case JDONE: return 0;
+    case JCOLON: if (c == ':') { f->mode = JV; return 1; } return 0;
+    case JOBJ_FIRST: if (c == '}') { f->depth--; return jf_end_value(f); } /* fall through */
+    case JOBJ_KEY: if (c == '"') { f->lx = LX_STR; f->key = 1; return 1; } return 0;
+    case JAFTER:
+        if (c == ',') { f->mode = f->stack[f->depth - 1] == 'o' ? JOBJ_KEY : JV; return 1; }
+        if (c == (f->stack[f->depth - 1] == 'o' ? '}' : ']')) { f->depth--; return jf_end_value(f); }
+        return 0;
+    case JARR_FIRST: if (c == ']') { f->depth--; return jf_end_value(f); } /* fall through */
+    case JV:
+        if (!f->depth && c != '{') return 0;   // the root is an object
+        if (c == '{' || c == '[') {
+            if (f->depth == sizeof f->stack) return 0;
+            f->stack[f->depth++] = c == '{' ? 'o' : 'a'; f->mode = c == '{' ? JOBJ_FIRST : JARR_FIRST; return 1;
+        }
+        if (c == '"') { f->lx = LX_STR; f->key = 0; return 1; }
+        if (c == '-') { f->lx = LX_NUM; f->sub = N_MINUS; return 1; }
+        if (c == '0') { f->lx = LX_NUM; f->sub = N_ZERO; return 1; }
+        if (c >= '1' && c <= '9') { f->lx = LX_NUM; f->sub = N_INT; f->cnt = 1; return 1; }
+        if (c == 't' || c == 'f' || c == 'n') { f->lx = LX_LIT; f->lit = c; f->cnt = 1; return 1; }
+        return 0;
+    }
+    return 0;
+}
+static void jf_init(JF *f) { memset(f, 0, sizeof *f); f->mode = JV; }
+static int jf_done(const JF *f) { return f->mode == JDONE && f->lx == LX_NONE; }
+// the mask of tokens that keep the text a valid prefix (EOS once the object is complete); tokens grouped by first byte,
+// so a rejected first byte skips its group
+static int *jf_tok, jf_off[257], *jf_odd, jf_nodd;   // jf_odd: tokens with a '"', '\\' or control byte
+static uint32_t *jf_plain;   // tokens of whole string characters (no quote, backslash, control byte): valid inside any
+// string between characters, whatever else holds
+static void jf_index(Engine *e) {
+    if (jf_tok) return;
+    int n = tok_n_vocab(e->tok), cnt[257] = {0};
+    jf_tok = malloc(sizeof(int) * n); jf_odd = malloc(sizeof(int) * n); jf_plain = calloc((n + 31) / 32, 4);
+    for (int i = 0; i < n; i++) {
+        int l, plain = 1; const unsigned char *p = (const unsigned char *)tok_piece(e->tok, i, &l);
+        if (tok_is_special(e->tok, i) || l <= 0) continue;
+        JF g; jf_init(&g); g.lx = LX_STR;
+        for (int k = 0; k < l && plain; k++) plain = p[k] != '"' && p[k] != '\\' && jf_byte(&g, p[k]);
+        plain = plain && g.lx == LX_STR && !g.u8;
+        if (plain) jf_plain[i >> 5] |= 1u << (i & 31); else jf_odd[jf_nodd++] = i;
+    }
+    for (int i = 0; i < n; i++) { int l; const char *p = tok_piece(e->tok, i, &l); if (!tok_is_special(e->tok, i) && l > 0) cnt[(unsigned char)p[0] + 1]++; }
+    for (int b = 0; b < 256; b++) cnt[b + 1] += cnt[b];
+    memcpy(jf_off, cnt, sizeof jf_off);
+    for (int i = 0; i < n; i++) { int l; const char *p = tok_piece(e->tok, i, &l); if (!tok_is_special(e->tok, i) && l > 0) jf_tok[cnt[(unsigned char)p[0]]++] = i; }
+}
+static int jf_ok(Engine *e, const JF *f, int id) {
+    int l; const char *p = tok_piece(e->tok, id, &l); JF h = *f;
+    for (int i = 0; i < l; i++) if (!jf_byte(&h, (unsigned char)p[i])) return 0;
+    return 1;
+}
+static void jf_mask(Engine *e, const JF *f) {
+    uint32_t *m = e->mask; int n = tok_n_vocab(e->tok);
+    if (f->lx == LX_STR && !f->u8) {   // in a string, between characters: every plain token, and those of the rest that fit
+        memcpy(m, jf_plain, 4 * (size_t)((n + 31) / 32));
+        for (int k = 0; k < jf_nodd; k++) if (jf_ok(e, f, jf_odd[k])) m[jf_odd[k] >> 5] |= 1u << (jf_odd[k] & 31);
+        return;
+    }
+    memset(m, 0, 4 * (size_t)((n + 31) / 32));
+    for (int b = 0; b < 256; b++) {
+        if (jf_off[b] == jf_off[b + 1]) continue;
+        JF g = *f; if (!jf_byte(&g, (unsigned char)b)) continue;
+        for (int k = jf_off[b]; k < jf_off[b + 1]; k++) {
+            int id = jf_tok[k], l; const char *p = tok_piece(e->tok, id, &l);
+            JF h = g; int ok = 1;
+            for (int i = 1; i < l && ok; i++) ok = jf_byte(&h, (unsigned char)p[i]);
+            if (ok) m[id >> 5] |= 1u << (id & 31);
+        }
+    }
+    int t = tok_eos(e->tok);
+    if (jf_done(f) && t >= 0) m[t >> 5] |= 1u << (t & 31);
+}
+
 static void emit_thinking(const char *s, size_t l) {   // streamed reasoning ("think": true)
     Buf b = {0}; head(&b);
     if (S.api == OLLAMA_CHAT) { bstr(&b, "\"message\":{\"role\":\"assistant\",\"content\":\"\",\"thinking\":"); bjson(&b, s, l); bstr(&b, "},\"done\":false}"); }
@@ -253,6 +399,10 @@ static size_t thk_end(void) {   // the reasoning without its trailing newlines (
 static void on_tok(Engine *e, int t) {
     if (S.hit) return;   // tokens a speculative step accepted after a stop string
     int l; const char *p = tok_piece(e->tok, t, &l);
+    if (S.fmt && !tok_is_special(e->tok, t)) {   // advance the automaton (the mask allowed only valid tokens) and mask the next step
+        for (int i = 0; i < l; i++) jf_byte(S.jf, (unsigned char)p[i]);
+        jf_mask(e, S.jf);
+    }
     if (S.think && S.phase < 2) {   // Qwen3's <think> and </think> are single user-defined tokens
         int sp = tok_is_special(e->tok, t);
         if (S.phase == 0 && sp && l == 7 && !memcmp(p, "<think>", 7)) { S.phase = 1; return; }
@@ -454,10 +604,15 @@ static void handle(int fd, const char *method, const char *path, const char *bod
     if (strcmp(method, "POST") || api < 0) { reply_error(fd, 404, "not found"); return; }
     J *req = jparse(body);
     if (!req || req->t != 5) { jfree(req); reply_error(fd, 400, "invalid JSON body"); return; }
-    if (given(jget(req, "images")) || given(jget(req, "format")) || given(jget(req, "response_format"))) {
-        jfree(req); reply_error(fd, 400, "qe --listen: images and format are not supported"); return;
+    if (given(jget(req, "images"))) { jfree(req); reply_error(fd, 400, "qe --listen: images are not supported"); return; }
+    // JSON mode: Ollama's "format": "json", OpenAI's "response_format": {"type": "json_object"} (no JSON schemas)
+    J *fm = jget(req, "format"), *rf = jget(req, "response_format"); const char *rft = jstr(rf, "type");
+    int fmt = (fm && fm->t == 3 && !strcmp(fm->s, "json")) || (rft && !strcmp(rft, "json_object"));
+    if ((given(fm) && !fmt) || (given(rf) && !fmt && !(rft && !strcmp(rft, "text")))) {
+        jfree(req); reply_error(fd, 400, "format: only \"json\" (json_object) is supported, not a JSON schema"); return;
     }
     int think = jbool(req, "think", 0);   // Qwen3's thinking mode: the reasoning comes back as "thinking"
+    if (fmt && (think || given(jget(req, "tools")))) { jfree(req); reply_error(fd, 400, "format: not with think or tools"); return; }
     if (think && api == OPENAI_CHAT) { jfree(req); reply_error(fd, 400, "think: use /api/chat or /api/generate"); return; }
     J *tools = jget(req, "tools");
     if (api == OLLAMA_GEN && given(tools)) { jfree(req); reply_error(fd, 400, "/api/generate: tools need /api/chat"); return; }
@@ -537,6 +692,8 @@ static void handle(int fd, const char *method, const char *path, const char *bod
     int np0 = 0; while (np0 < S.nkv && np0 < np - 1 && S.kv[np0] == S.p[np0]) np0++;   // the last prompt token always runs
     S.fd = fd; S.stream = stream; S.failed = 0; S.text.n = 0; S.sent = 0; S.model = mcopy; S.api = api; S.tpos = -1; S.nstop = nstop; S.hit = 0;
     S.think = think; S.phase = 0; S.lstrip = 0; S.thk.n = 0; S.tsent = 0; if (S.thk.p) S.thk.p[0] = 0;
+    static JF jfs; S.fmt = fmt; S.jf = &jfs; engine_mask(S.e, fmt);
+    if (fmt) { jf_index(S.e); jf_init(&jfs); jf_mask(S.e, &jfs); }   // the first token's mask
     S.created = (long)time(NULL); snprintf(S.id, sizeof S.id, "chatcmpl-%08x%06x", (unsigned)rand(), (unsigned)S.created & 0xffffff);
     if (S.text.p) S.text.p[0] = 0;
     if (stream) {

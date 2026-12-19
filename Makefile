@@ -72,6 +72,7 @@ test: qe build/test_tokenizer build/test_kernels build/test_gemm ptxcheck
 	python3 -I tests/test_resident.py
 	QE_DRAFT_MODEL=$(DRAFT) python3 -I tests/test_draft.py
 	QE_DRAFT_MODEL=$(DRAFT) python3 -I tests/test_penalty.py
+	python3 -I tests/test_jsonmask.py
 	QE_DRAFT_MODEL=$(DRAFT) python3 -I tests/test_server.py
 
 test-ref: build/test_ref
