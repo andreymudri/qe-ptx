@@ -135,6 +135,16 @@ static void run_gu(Cu *cu, const GTensor *g, const GTensor *u, int ntok) {
     cu_d2h(a, h0.s, n / 8); cu_d2h(b, h1.s, n / 8); ok &= !memcmp(a, b, n / 8);
     printf("ffn_gu B=%d %dx%d bit-identical to 2x matvec + q8_act: %s\n", ntok, F, D, ok ? "yes ok" : "NO FAIL");
     fails += !ok;
+    if (ntok == 1) {   // k_ffn_gu_norm (rmsnorm inside the launch) == k_rmsnorm_q8 + k_ffn_gu
+        Q8Buf h2 = cu_q8_alloc(F); int ok2 = 1;
+        CK(cuMemsetD8(h2.q, 0xAB, F)); k_ffn_gu_norm(cu, wg, wu, F, D, xd, nw, g_eps, h2); CK(cuStreamSynchronize(cu->st));
+        cu_d2h(a, h1.q, F); cu_d2h(b, h2.q, F); ok2 &= !memcmp(a, b, F);
+        cu_d2h(a, h1.d, F / 8); cu_d2h(b, h2.d, F / 8); ok2 &= !memcmp(a, b, F / 8);
+        cu_d2h(a, h1.s, F / 8); cu_d2h(b, h2.s, F / 8); ok2 &= !memcmp(a, b, F / 8);
+        printf("ffn_gu_norm %dx%d bit-identical to rmsnorm_q8 + ffn_gu: %s\n", F, D, ok2 ? "yes ok" : "NO FAIL");
+        fails += !ok2;
+        cuMemFree(h2.q); cuMemFree(h2.d); cuMemFree(h2.s);
+    }
     free(a); free(b);
     cuMemFree(xd); cuMemFree(nw); cuMemFree(wg); cuMemFree(wu); cuMemFree(yg); cuMemFree(yu);
     Q8Buf all[3] = {q, h0, h1}; for (int i = 0; i < 3; i++) { cuMemFree(all[i].q); cuMemFree(all[i].d); cuMemFree(all[i].s); }
@@ -241,6 +251,16 @@ int main(int argc, char **argv) {
     int lv6 = 0; while (lv6 < w.c.n_layer && w.L[lv6].v->type != 14) lv6++;   // a layer whose attn_v is Q6_K
     const GTensor *qkv6[3] = {w.L[lv6].q, w.L[lv6].k, w.L[lv6].v}, *mix[3] = {w.L[lv6].v, w.L[lv6].q, w.L[lv6].v};
     for (int b = 1; b <= 7; b++) run_gu(&cu, w.L[0].gate, w.L[0].up, b);
+    {   // the draft model's shape (Qwen3-0.6B: 3072 x 1024): random Q4_K blocks (f16 d, dmin in 2^-10..2^-7)
+        enum { SF = 3072, SD = 1024 }; size_t nb = (size_t)SF * SD / 256 * 144; uint8_t *bg = malloc(nb), *bu = malloc(nb);
+        for (size_t i = 0; i < nb; i++) bg[i] = rand(), bu[i] = rand();
+        for (size_t i = 0; i < nb; i += 144) for (int k = 0; k < 4; k += 2) {
+            uint16_t h = 0x1400 + rand() % 0xC00; memcpy(bg + i + k, &h, 2); h = 0x1400 + rand() % 0xC00; memcpy(bu + i + k, &h, 2);
+        }
+        GTensor sg = {"syn.gate", 12, 2, {SD, SF}, nb, bg}, su = {"syn.up", 12, 2, {SD, SF}, nb, bu};
+        run_gu(&cu, &sg, &su, 1); run_gu(&cu, &sg, &su, 2);
+        free(bg); free(bu);
+    }
     for (int b = 8; b <= 32; b *= 2) run_gemm_gu(&cu, w.L[0].gate, w.L[0].up, b);
     for (int b = 1; b <= 5; b++) { run_multi(&cu, 3, qkv, b); run_multi(&cu, 3, qkv6, b); run_multi(&cu, 3, mix, b); run_multi(&cu, 2, gu, b); }
     int ms[] = {1, 2, 3, 4, 7, 16};

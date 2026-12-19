@@ -36,7 +36,7 @@ typedef struct {
     unsigned gemm_rows[2][4];   // weight rows per CTA of each gemm kernel (its <name>_rows global)
     CUfunction gemm_gu[3];      // gate + up + silu*up + q8 for 8, 16, 32 tokens (Q4_K, 64 rows per CTA)
     CUfunction splitk_reduce;
-    CUfunction ordmv_mix[3], ordmv_gu[3], ordmv_mixn;   // up to 3 Q4_K/Q6_K matrices on the same x in one launch; fused gate/up/q8 [1,2,4 tokens]
+    CUfunction ordmv_mix[3], ordmv_gu[3], ordmv_mixn, ordmv_gun;   // up to 3 Q4_K/Q6_K matrices on the same x in one launch; fused gate/up/q8 [1,2,4 tokens]
     CUfunction ordmv[2][3];  // matvecs in the GEMM's float order [Q4_K,Q6_K][1,2,4 tokens per lane]
     CUstream st2[4]; CUevent evf[2], evj[4];   // side branches of a captured step (enqueue_layer), two sets
     int set;                                 // the set in use (1: the second chunk of a prefill pair)
@@ -98,6 +98,7 @@ void k_gemm(Cu *cu, int type, CUdeviceptr w, int rows, int cols, int ntok, Q8Buf
 // h = q8(silu(Wg x) * (Wu x)), Q4_K Wg/Wu with split_for(F) == 1, x must not alias h; bit-identical to two
 // k_matvec_nt + k_q8_act op 1
 void k_ffn_gu(Cu *cu, int ntok, CUdeviceptr wg, CUdeviceptr wu, int F, int D, Q8Buf x, Q8Buf h);
+void k_ffn_gu_norm(Cu *cu, CUdeviceptr wg, CUdeviceptr wu, int F, int D, CUdeviceptr xf, CUdeviceptr nw, float eps, Q8Buf h);
 // ntok in {8, 16, 32}, Q4_K gate and up: h = q8(silu(x Wg^T) * (x Wu^T)) in one GEMM launch, bit-identical to two k_gemm
 // + k_q8_act op 1. x must not alias h.
 void k_gemm_gu(Cu *cu, CUdeviceptr wg, CUdeviceptr wu, int F, int D, int ntok, Q8Buf x, Q8Buf h);

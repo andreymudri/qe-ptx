@@ -440,6 +440,11 @@ draft run's time at 1.92 ms per draft token. The 0.6B step profiled without grap
 q/k/v 14.7, down 11.9, o 9.0 per layer (1–3.5 MB matvecs at 150–240 GB/s, latency-bound), the Q6_K head 313 µs
 (128 MB at 408 GB/s, 14%), rmsnorm 7.9 µs × 29. What is left there is fusing small kernels or a lighter head
 format for the draft only. The earlier truncated-vocabulary head was slower end to end.
+The first of those is done for the rmsnorm before gate/up: `ordmv_gun` (tools/gen_ord.py) runs it inside the
+gate/up launch, as `ordmv_mixn` already did for q/k/v. It is bit-identical (test_gemm, the 8B's 12,288 × 4,096 and a
+random 3,072 × 1,024 Q4_K pair). It is used up to dim 1,024 (`QE_GUNORM`): the 0.6B alone goes 545 → 566 tok/s
+(3 runs each, same ids). The 8B would lose 1.1% (80.1 → 79.2), as measured before. `--draft` on the bench prompts:
+133.1 / 150.9 / 118.8 → 134.6 / 152.5 / 119.2 tok/s (2 runs each, same ids).
 
 ## Full trained context: `--kv4` (int8 K, 4-bit V, 2026-12-18)
 

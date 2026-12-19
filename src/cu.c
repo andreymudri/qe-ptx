@@ -91,6 +91,7 @@ void cu_modules(Cu *cu, const char *ptx, const char *ptx_mma, const char *ptx_mv
             if (!k) { snprintf(n, sizeof n, "ordmv_mix_t%d", 1 << i); CK(cuModuleGetFunction(&cu->ordmv_mix[i], cu->mod_mv, n)); }
             if (!k) { snprintf(n, sizeof n, "ordmv_gu_t%d", 1 << i); CK(cuModuleGetFunction(&cu->ordmv_gu[i], cu->mod_mv, n)); }
             if (!k && !i) CK(cuModuleGetFunction(&cu->ordmv_mixn, cu->mod_mv, "ordmv_mixn_t1"));
+            if (!k && !i) CK(cuModuleGetFunction(&cu->ordmv_gun, cu->mod_mv, "ordmv_gun_t1"));
         }
     }
     cu->ws_bytes = (size_t)4 << 20;    // split-K partials: split * ntok * rows floats; max over the model's shapes = 4 MiB
@@ -320,6 +321,14 @@ void k_ffn_gu(Cu *cu, int ntok, CUdeviceptr wg, CUdeviceptr wu, int F, int D, Q8
         CK(cuLaunchKernel(cu->ordmv_gu[i], F / 128, 1, 1, 128, 1, 1, 0, cu->st, args, NULL));
         t0 += T;
     }
+}
+// k_ffn_gu for one token on rmsnorm_q8(xf, nw, eps), every CTA normalizing x itself (ordmv_gun; bit-identical to
+// k_rmsnorm_q8 + k_ffn_gu; D <= 4096)
+void k_ffn_gu_norm(Cu *cu, CUdeviceptr wg, CUdeviceptr wu, int F, int D, CUdeviceptr xf, CUdeviceptr nw, float eps, Q8Buf h) {
+    unsigned nb = D / 256, r = F, z = 0; CUdeviceptr nul = 0;
+    if (F % 128 || D % 256 || D > 4096 || split_for(F, nb) != 1) { fprintf(stderr, "k_ffn_gu_norm: bad shape\n"); exit(1); }
+    void *args[] = {&wg, &xf, &nw, &eps, &h.q, &r, &nb, &z, &nb, &nul, &nul, &wu, &h.d, &h.s};
+    CK(cuLaunchKernel(cu->ordmv_gun, F / 128, 1, 1, 128, 1, 1, 0, cu->st, args, NULL));
 }
 void k_matvec(Cu *cu, int type, CUdeviceptr w, int rows, int cols, Q8Buf x, CUdeviceptr y, int acc) {
     k_matvec_nt(cu, type, w, rows, cols, 1, x, y, acc);

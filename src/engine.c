@@ -480,9 +480,13 @@ static void enqueue_layer(Engine *e, int B, CUdeviceptr state, int head, int l, 
     if (B < 8 && L->tg == GT_Q4_K && L->tu == GT_Q4_K && split_for(F, D / 256) == 1 && !getenv("QE_NOMULTI")) {
         // gate, up, silu*up and q8 in one launch; the normed x goes to a second q8 view of hq (after 8 * F)
         Q8Buf hx = {e->hq.q + (size_t)8 * F, e->hq.d + (size_t)F, e->hq.s + (size_t)F};
-        k_rmsnorm_q8(cu, B, x, L->ffn_norm, D, c->eps, hx);
-        prof(e, "rmsnorm");
-        k_ffn_gu(cu, B, L->gate, L->up, F, D, hx, e->hq);
+        static int gun = -1; if (gun < 0) gun = getenv("QE_GUNORM") ? atoi(getenv("QE_GUNORM")) : 1024;   // largest dim (0.6B: 545 -> 566 tok/s; 8B, 4096: 80.1 -> 79.2)
+        if (B == 1 && D <= gun) k_ffn_gu_norm(cu, L->gate, L->up, F, D, x, L->ffn_norm, c->eps, e->hq);   // rmsnorm inside
+        else {
+            k_rmsnorm_q8(cu, B, x, L->ffn_norm, D, c->eps, hx);
+            prof(e, "rmsnorm");
+            k_ffn_gu(cu, B, L->gate, L->up, F, D, hx, e->hq);
+        }
         prof(e, "ffn_gu");
     } else if ((B == 8 || B == 16 || B == 32) && B <= gu_max && L->tg == GT_Q4_K && L->tu == GT_Q4_K && split_for(F, D / 256) == 1) {
         // gate, up, silu*up and q8 in one GEMM launch (k_gemm_gu): x's q8 goes to hx, h to hq

@@ -240,15 +240,16 @@ def gen_mix(T, norm=False):
     return L
 
 
-def gen_gu(T):
+def gen_gu(T, norm=False):
     """ordmv_gu(wg, xq, xd, xs, hq, F, nb, 0, kc = nb, 0, 0, wu, hd, hs): no split; a CTA runs the Q4_K loop for its 128
     gate rows, then for the same 128 up rows (same float chains as ordmv_q4k), then h = silu(g) * u quantized to q8
     with q8_act op 1's exact instructions: a warp's 32 lanes are one 32-element q8 block. Token t's h goes to
-    hq + t*F, hd/hs + t*F/32 floats. x must not alias hq (the CTAs that still stage x would read h). (A variant that
-    normalizes x itself, like ordmv_mix, was 3 us slower per launch than rmsnorm_q8 + this kernel: every CTA of a
-    split-1 matrix quantizes all of x.)"""
-    L = head("ordmv_gu", T, Q4_REGS + ["\t.reg .b64 %wu, %hd, %hs;", "\t.reg .f32 " + ", ".join(f"%g{t}" for t in range(T)) + ";"],
-             gu=True)
+    hq + t*F, hd/hs + t*F/32 floats. x must not alias hq (the CTAs that still stage x would read h). ordmv_gun (norm,
+    T = 1) normalizes x itself, like ordmv_mixn: on the 8B (dim 4,096) that is slower than rmsnorm_q8 + this kernel
+    (80.1 -> 79.2 tok/s: every CTA of a split-1 matrix quantizes all of x), on the 0.6B draft (dim 1,024) faster (545 ->
+    566 tok/s), so the engine uses it up to dim 1,024 (QE_GUNORM)."""
+    L = head("ordmv_gun" if norm else "ordmv_gu", T, Q4_REGS + ["\t.reg .b64 %wu, %hd, %hs;", "\t.reg .f32 " + ", ".join(f"%g{t}" for t in range(T)) + ";"],
+             gu=True, norm=norm)
     L += ["\tld.param.u64 %wu, [p_wu];", "\tld.param.u64 %hd, [p_hd];", "\tld.param.u64 %hs, [p_hs];"]
     hl = len(head("x", T, Q4_REGS))
     L += [l.replace("bra EPI", "bra MID") for l in body(gen_q4k(T), hl, "G")]
@@ -451,7 +452,7 @@ def main():
            ".version 8.0", ".target sm_75", ".address_size 64", REPACK] + gen_repack_q6k()
     for T in (1, 2, 4):
         out += gen_q4k(T) + gen_q6k(T) + gen_mix(T) + gen_gu(T)
-    out += gen_mix(1, norm=True)
+    out += gen_mix(1, norm=True) + gen_gu(1, norm=True)
     open(OUT, "w").write("\n".join(out) + "\n")
 
 
