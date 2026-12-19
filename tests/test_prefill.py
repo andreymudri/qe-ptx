@@ -9,7 +9,7 @@ logits (compared with QE_TOP2 against QE_NOPAIR=1; the ids of this repeated phra
 Batched prefill with prefix sharing (a sequence copies the K/V of an earlier one's common prompt prefix, in levels):
 every sequence of `qe --raw --batch 8` over prompts that nest (20 < 45 < 70 words: levels 0, 1, 2), one unrelated
 prompt and four repeats must equal the same batch under QE_STEPWISE."""
-import os, re, subprocess, sys
+import os, re, subprocess, sys, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QE = os.path.join(ROOT, "qe")
 WORDS = ("the quick brown fox jumps over a lazy dog while seven wizards quietly judge boxing matches near "
@@ -133,8 +133,12 @@ r = subprocess.run([QE, "--raw", "-n", "1", "--ctx", "41000", "-p", "hi"], captu
 ok = r.returncode != 0 and "--yarn" in r.stderr
 r = subprocess.run([QE, "--raw", "-n", "1", "--kv4", "--yarn", "1.25", "--ctx", "41000", "-p", "hi"], capture_output=True, text=True)
 ok = ok and r.returncode != 0 and "--yarn F allows" in r.stderr   # 1.25 x 32,768 = 40,960
-r = subprocess.run([QE, "--raw", "-n", "1", "--kv4", "--yarn", "1.3", "--ctx", "41000", "-p", "hi"], capture_output=True,
-                   text=True, env=dict(os.environ, QE_FA="1"))   # --kv4 needs the tensor-core attention
+for _ in range(10):   # 41,000 positions need ~2.7 GB beside the weights: within ~40 MiB of what this card has free
+    # next to the desktop, whose own use moves; a refusal for free VRAM (and only that) is tried again
+    r = subprocess.run([QE, "--raw", "-n", "1", "--kv4", "--yarn", "1.3", "--ctx", "41000", "-p", "hi"], capture_output=True,
+                       text=True, env=dict(os.environ, QE_FA="1"))   # --kv4 needs the tensor-core attention
+    if r.returncode == 0 or "MiB of VRAM free" not in r.stderr: break
+    time.sleep(3)
 ok = ok and r.returncode == 0
 fails += not ok
 print(f"ctx 41,000: refused without --yarn and with --yarn 1.25, runs with --yarn 1.3 --kv4: {'ok' if ok else 'FAIL'}")
