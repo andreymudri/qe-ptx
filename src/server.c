@@ -215,6 +215,7 @@ static struct {
     Buf text; size_t sent; char id[40]; long created;
     char *stop[16]; int nstop, hit;   // stop strings; hit: one was found (the text ends before it, generation halted)
     int think, phase, lstrip; Buf thk; size_t tsent;   // "think": phase 0 before <think>, 1 inside, 2 after (content)
+    int *stk, nst; void *st; size_t stash_max;   // the prompt stash: K/V of positions 0..nst-1 (tokens stk) in host memory
     int fmt; struct JFs *jf;   // "format": "json": the automaton of the reply so far (the next step's mask follows it)
 } S;
 static void now_iso(char *t, size_t n) {
@@ -919,6 +920,30 @@ static void handle(int fd, const char *method, const char *path, const char *bod
     int room = S.ctx - np, gen_n = np_ > 0 && np_ < room ? np_ : room;
     if (gen_n < 1) { free(mcopy); reply_error(fd, 400, "the prompt fills the context (raise --ctx)"); return; }
     int np0 = 0; while (np0 < S.nkv && np0 < np - 1 && S.kv[np0] == S.p[np0]) np0++;   // the last prompt token always runs
+    if (S.stash_max) {   // the prompt stash: one long cached prefix survives a request on another history (an agent's
+        // system prompt across its title requests and sessions); restored when it covers more of the prompt
+        int ns = 0; while (ns < S.nst && ns < np - 1 && S.stk[ns] == S.p[ns]) ns++;
+        int keep_cur = S.nkv >= 512 && np0 < S.nkv / 2 && engine_kv_bytes(S.e, S.nkv) <= S.stash_max;
+        struct timespec a, z; clock_gettime(CLOCK_MONOTONIC, &a);
+        if (ns >= np0 + 256) {
+            void *old = S.st, *cur = keep_cur ? malloc(engine_kv_bytes(S.e, S.nkv)) : NULL; int nsv = S.nst, ncur = S.nkv;
+            if (cur) engine_kv_save(S.e, S.nkv, cur);   // a swap: the live prefix goes to the stash
+            engine_kv_load(S.e, ns, nsv, old); free(old);
+            int *t = S.kv; S.kv = S.stk; S.stk = t;     // the token arrays swap too (both ctx long)
+            S.nkv = np0 = ns; S.st = cur; S.nst = cur ? ncur : 0;
+            clock_gettime(CLOCK_MONOTONIC, &z);
+            fprintf(stderr, "[qe] prompt stash: restored %d positions (%.3f s)%s\n", ns, (z.tv_sec - a.tv_sec) + (z.tv_nsec - a.tv_nsec) * 1e-9,
+                    cur ? ", stashed the live ones" : "");
+        } else if (keep_cur) {
+            void *b = realloc(S.st, engine_kv_bytes(S.e, S.nkv));
+            if (b) {
+                S.st = b; engine_kv_save(S.e, S.nkv, S.st); memcpy(S.stk, S.kv, sizeof(int) * S.nkv); S.nst = S.nkv;
+                clock_gettime(CLOCK_MONOTONIC, &z);
+                fprintf(stderr, "[qe] prompt stash: kept %d positions (%zu MiB, %.3f s)\n", S.nst, engine_kv_bytes(S.e, S.nst) >> 20,
+                        (z.tv_sec - a.tv_sec) + (z.tv_nsec - a.tv_nsec) * 1e-9);
+            }
+        }
+    }
     S.fd = fd; S.stream = stream; S.failed = 0; S.text.n = 0; S.sent = 0; S.model = mcopy; S.api = api; S.tpos = -1; S.nstop = nstop; S.hit = 0;
     S.think = think; S.phase = 0; S.lstrip = 0; S.thk.n = 0; S.tsent = 0; if (S.thk.p) S.thk.p[0] = 0;
     static JF jfs; S.fmt = fmt; S.jf = &jfs; engine_mask(S.e, fmt);
@@ -1014,7 +1039,8 @@ int serve_http(Engine *e, const char *addr) {
     else port = atoi(addr);
     if (port <= 0 || port > 65535) { fprintf(stderr, "--listen: bad port in %s\n", addr); return 2; }
     engine_upload_join(e);
-    S.e = e; S.ctx = e->ctx; S.p = malloc(sizeof(int) * S.ctx); S.kv = malloc(sizeof(int) * S.ctx); S.out = malloc(sizeof(int) * (S.ctx + 1));
+    S.e = e; S.ctx = e->ctx; S.p = malloc(sizeof(int) * S.ctx); S.kv = malloc(sizeof(int) * S.ctx); S.stk = malloc(sizeof(int) * S.ctx);
+    { const char *m = getenv("QE_STASH_MB"); long mb = m ? atol(m) : 4096; S.stash_max = mb > 0 ? (size_t)mb << 20 : 0; } S.out = malloc(sizeof(int) * (S.ctx + 1));
     int s = socket(AF_INET, SOCK_STREAM, 0), one = 1;
     setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     struct sockaddr_in a = {.sin_family = AF_INET, .sin_port = htons(port)};

@@ -648,6 +648,16 @@ first request (the session title, 555 tokens) took 0.36 s of prefill; the agent'
 list prefilled in 11.6 s (1,221 tok/s); the turn after the tool results reused 14,124 tokens (0.25 s of prefill) and
 decoded at 63 tok/s; 64 s for the whole run. Clients also probe `GET /` ("Ollama is running"), `HEAD /` and
 `POST /api/show` (the context length and capabilities), which the server answers.
+Prompt stash (2026-12-19): an agent's sessions each begin with a short title request, which overwrote the cached
+14k-token system prompt, so every session's first turn prefilled it again (11.6 s). Before a request that keeps less
+than half of a cached prefix of ≥ 512 positions, the server copies those positions' K/V (slot 0's first rows of each
+layer, in every cache kind) to host memory (`engine_kv_save`, 0.15 s for 2,209 f16 positions, 310 MiB); a later prompt
+that matches the stash by ≥ 256 more tokens than the live cache gets it back (`engine_kv_load`, 0.047 s; with a long
+live cache the two swap). The draft model's K/V is reset after a restore. `QE_STASH_MB` caps it (default 4096; 0 turns
+it off). A continued 2,223-token conversation after an unrelated one: prefill 1.44 → 0.038 s, the same reply.
+`tests/test_server.py` runs long conversation A, long unrelated B, A continued (a swap) and B continued on the f16, the
+`--draft` and the `--kv4` server; both continuations reuse > 1,000 tokens and equal the CLI. The first version loaded
+n of the ns stored positions with n-position strides, garbage from the first V row on; this test caught it.
 JSON mode (2026-12-19): Ollama's `"format": "json"` and OpenAI's `"response_format": {"type": "json_object"}` (not
 with `think` or tools; JSON schemas below). Before every step the host builds a bit mask over the vocabulary: the tokens
 whose bytes keep the reply a valid prefix of one JSON object under llama.cpp's json grammar (root an object; ws ::=

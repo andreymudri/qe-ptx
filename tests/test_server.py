@@ -138,6 +138,26 @@ CLI = {"greedy": [], "sampled": ["--temp", "0.8", "--seed", "7"],
        "penalties": ["--repeat-penalty", "1.3", "--presence-penalty", "0.5", "--frequency-penalty", "0.2"]}
 OPTS = {"greedy": GREEDY, "sampled": SAMPLED, "penalties": PEN}
 
+def stash_case(s, label, extra=()):   # the prompt stash: conversation A (long), conversation B (long, unrelated: its
+    # prefill overwrites A's rows and stashes A), A continued (restores A, stashes B: a swap), B continued (restores the
+    # B the swap stashed). Both continuations reuse > 1,000 tokens and equal the CLI's replies
+    base = len(re.findall(r"prompt stash: restored", s.stderr()))
+    def post(m):
+        st, b = s.post("/api/chat", {"messages": m, "stream": False, "options": dict(GREEDY, num_predict=20)})
+        return json.loads(b)["message"]["content"] if st == 200 else None
+    la = [{"role": "system", "content": "You are a helpful assistant. " + " ".join(f"Rule {i}: answer topic {i} in one line." for i in range(150))},
+          {"role": "user", "content": "Name a fruit."}]
+    lb = [{"role": "system", "content": "You are a quiz host. " + " ".join(f"Fact {i}: item {i} weighs {3 * i + 1} grams." for i in range(170))},
+          {"role": "user", "content": "Name a colour."}]
+    ra, rb = post(la), post(lb)
+    la2 = la + [{"role": "assistant", "content": ra or ""}, {"role": "user", "content": "Name another one."}]
+    lb2 = lb + [{"role": "assistant", "content": rb or ""}, {"role": "user", "content": "Name another one."}]
+    ra2, rb2 = post(la2), post(lb2)
+    log = s.stderr(); rs = re.findall(r"prompt stash: restored \d+ positions \([\d.]+ s\)(, stashed the live ones)?", log)[base:]
+    ru = [tuple(map(int, x)) for x in re.findall(r"prompt (\d+) tok \((\d+) reused\)", log)[-2:]]
+    ok = len(rs) == 2 and rs[0] != "" and all(r > 1000 for _, r in ru)
+    expect(f"{label}prompt stash: A continued after B (a swap; {ru[0][1]} of {ru[0][0]} reused): == the CLI", render(la2), list(extra), 20, ra2, ok)
+    expect(f"{label}prompt stash: B continued (the swapped-out B restored; {ru[1][1]} of {ru[1][0]} reused): == the CLI", render(lb2), list(extra), 20, rb2, ok)
 s = Server()
 try:
     # options alternate between requests; every reply equals the CLI's
@@ -393,6 +413,7 @@ try:
     check(f"format enum root ({r.get('response')!r}): one of its values, done stop", r.get("response") in ('"yes"', '"no"') and r.get("done_reason") == "stop")
     # the mask off again (graphs re-captured without it, speculation and the tree leaf back): == the CLI; and
     # response_format "text" is plain text
+    stash_case(s, "")
     st, b = s.post("/v1/chat/completions", {"messages": msgs, "response_format": {"type": "text"}, "temperature": 0, "repeat_penalty": 1, "max_tokens": 60})
     expect("after JSON mode, an unmasked request (response_format text): == the CLI", render(msgs), [], 60,
            json.loads(b)["choices"][0]["message"]["content"] if st == 200 else None, st == 200)
@@ -449,6 +470,7 @@ if os.path.exists(DRAFT):
         m = [{"role": "user", "content": "Write a Python function that prints a 5x5 multiplication table."}]
         st, b = s.post("/api/chat", {"messages": m, "stream": False, "options": dict(GREEDY, num_predict=120)})
         expect("--draft: == the CLI", render(m), [], 120, json.loads(b)["message"]["content"])
+        stash_case(s, "--draft, ")   # a restore with a draft attached (its K/V reset only changes acceptance, not the reply)
         # a stop string while a speculative step accepts several tokens: the tokens after it are dropped
         R = json.loads(b)["message"]["content"]; stp = R[40:46]
         st, b = s.post("/api/chat", {"messages": m, "stream": False, "options": dict(GREEDY, num_predict=120, stop=[stp])})
@@ -457,6 +479,11 @@ if os.path.exists(DRAFT):
                r["done_reason"] == "stop" and r["message"]["content"] == R[:R.find(stp)], lambda want, got, stp=stp: want[:want.find(stp)] == got)
     finally:
         s.stop()
+s = Server(["--kv4"])   # the stash with int8 K / 4-bit V rows (other row sizes than f16); the CLI oracle runs --kv4 too
+try:
+    stash_case(s, "--kv4, ", ["--kv4"])
+finally:
+    s.stop()
 for name, conv, extra, n, got, other, cmp in PENDING:   # the server has stopped: the CLI can load the model
     want = cli(conv, extra, n)
     check(name, other and (cmp(want, got) if cmp else got == want))

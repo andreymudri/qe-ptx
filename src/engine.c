@@ -413,6 +413,32 @@ void engine_mask(Engine *e, int on) {
     for (int i = 0; i < QE_NGRAPH; i++) if (e->step[i]) { CK(cuGraphExecDestroy(e->step[i])); e->step[i] = 0; }
     for (int m = 0; m < 2; m++) for (int i = 0; i < QE_NGRAPH; i++) if (e->lstep[m][i]) { CK(cuGraphExecDestroy(e->lstep[m][i])); e->lstep[m][i] = 0; }
 }
+// Slot 0's K/V of positions 0..n-1 to / from host memory (qe --listen's prompt stash). Every cache kind stores one row
+// per position (f16: 2 KVD bytes; int8: KVD + KVD / 16; 4-bit V: KVD / 2 + KVD / 16), slot 0 first, so a prefix is
+// the first n rows of each layer's K and V. Loading makes the draft model's K/V stale (it holds another history): its
+// window is prefilled again on the next call.
+size_t engine_kv_bytes(const Engine *e, int n) {
+    size_t kvd = (size_t)e->w.c.n_kv * e->w.c.head_dim;
+    size_t rk = e->cu.kv8 ? kvd + kvd / 16 : 2 * kvd, rv = e->cu.kv8 == 2 ? kvd / 2 + kvd / 16 : rk;
+    return (size_t)n * (rk + rv) * e->w.c.n_layer;
+}
+static void kv_copy(Engine *e, int n, int ns, void *h, int load) {   // positions 0..n-1; h holds ns >= n per layer
+    size_t kvd = (size_t)e->w.c.n_kv * e->w.c.head_dim;
+    size_t rk = e->cu.kv8 ? kvd + kvd / 16 : 2 * kvd, rv = e->cu.kv8 == 2 ? kvd / 2 + kvd / 16 : rk;
+    char *p = h;
+    cu_use(&e->cu); CK(cuStreamSynchronize(e->cu.st));
+    for (int l = 0; l < e->w.c.n_layer; l++) {
+        if (load) { CK(cuMemcpyHtoD(e->kc[l], p, n * rk)); CK(cuMemcpyHtoD(e->vc[l], p + ns * rk, n * rv)); }
+        else { CK(cuMemcpyDtoH(p, e->kc[l], n * rk)); CK(cuMemcpyDtoH(p + ns * rk, e->vc[l], n * rv)); }
+        p += ns * (rk + rv);
+    }
+    if (load) CK(cuCtxSynchronize());   // a pageable copy may return before its DMA lands; cu.st does not wait for it
+}
+void engine_kv_save(Engine *e, int n, void *h) { kv_copy(e, n, n, h, 0); }
+void engine_kv_load(Engine *e, int n, int ns, const void *h) {   // the first n of the ns positions h holds
+    kv_copy(e, n, ns, (void *)h, 1);
+    if (e->draft) ((Engine *)e->draft)->dpos = 0;
+}
 static void mask_upload(Engine *e) {
     if (e->masked) CK(cuMemcpyHtoDAsync(e->maskd, e->mask, 4 * (size_t)((e->w.c.vocab + 31) / 32), e->cu.st));
 }

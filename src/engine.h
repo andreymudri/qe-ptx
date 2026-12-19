@@ -91,6 +91,10 @@ void engine_sampling(Engine *e, float invt, float lminp, unsigned seed, unsigned
 // A token mask for the next single-stream calls (qe --listen "format"): with on, every step's logits outside e->mask
 // are -inf, one step at a time (no speculation); drops the step graphs when it changes.
 void engine_mask(Engine *e, int on);
+// slot 0's K/V of positions 0..n-1 to / from host memory (engine_kv_bytes(e, n) bytes); loading resets the draft's
+size_t engine_kv_bytes(const Engine *e, int n);   // K/V (its window is prefilled again)
+void engine_kv_save(Engine *e, int n, void *h);
+void engine_kv_load(Engine *e, int n, int ns, const void *h);   // the first n of the ns positions h holds
 // B independent sequences in lock-step (B <= bmax). out[s*n_gen + i] = i-th generated token of sequence s.
 // *t_total = GPU time of all steps (prefill + generation).
 void engine_generate_batch(Engine *e, int B, const int *const *prompts, const int *n_prompt, int n_gen, int *out,
