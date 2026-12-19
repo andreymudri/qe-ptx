@@ -194,15 +194,15 @@ theorem startup_not_1000x {t D : Nat} (reads : 4655319296 ≤ D) (bw : D ≤ 100
   omega
 
 /-- Binary size has no lower bound beyond the code: decided by a constructive witness.
-    qe (629,944 B: the build with the HTTP server, tools and JSON mode, 2026-12-19; the 551,848 B in
-    results/engine.json `binary_bytes` is the earlier CLI-only build) is ≥ 1000 × smaller than Ollama's
+    qe (642,328 B, results/engine.json `binary_bytes`: the build with the HTTP server, tools, JSON mode and
+    schemas, 2026-12-19) is ≥ 1000 × smaller than Ollama's
     binary + libraries. -/
-theorem binary_1000x_witness : 629944 * 1000 ≤ 41123760 + 662383402 := by decide
+theorem binary_1000x_witness : 642328 * 1000 ≤ 41123760 + 662383402 := by decide
 
 /-! ## 5. The measured engine is consistent with the ceilings -/
 
-/-- qe (results/engine.json): single-stream one pass per token 79.12 tok/s ≤ 96.26, 0.3981 tok/J ≤ 4.315; with exact
-speculative decoding 99.82 tok/s ≤ 9661 and 0.5155 tok/J ≤ 161; batched 1263.7 tok/s ≤ 9661. -/
-theorem measured_within : 7912 ≤ 9626 ∧ 3981 ≤ 43150 ∧ 9982 ≤ 966100 ∧ 5155 ≤ 1610000 ∧ 12637 ≤ 96610 := by decide
+/-- qe (results/engine.json): single-stream one pass per token 79.54 tok/s ≤ 96.26, 0.3998 tok/J ≤ 4.315; with exact
+speculative decoding 100.18 tok/s ≤ 9661 and 0.5152 tok/J ≤ 161; batched 1265.6 tok/s ≤ 9661. -/
+theorem measured_within : 7954 ≤ 9626 ∧ 3998 ≤ 43150 ∧ 10018 ≤ 966100 ∧ 5152 ≤ 1610000 ∧ 12656 ≤ 96610 := by decide
 
 end Roofline

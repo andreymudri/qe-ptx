@@ -24,14 +24,14 @@ Measured on a Ryzen 7 5700X and an RTX 2060 SUPER (8 GiB, 200 W), against Ollama
 
 | Metric | Ollama | **qe** | qe / Ollama | Proven ceiling | 1000× possible? |
 |---|---:|---:|---:|---:|:---:|
-| Single-stream tok/s | 63.9 | **99.8** | **1.56×** | 9,661 (any schedule) | ❌ |
-| Single-stream tok/s, one pass per token | 63.9 | **79.1** | 1.24× | 96.3 (82% reached) | ❌ |
-| Batched tok/s (best N) | 427.4 | **1,263.7** | **2.96×** | 9,661 | ❌ |
-| Batched tok/J | 2.25 | **6.42** | 2.86× | 161 | ❌ |
-| Spawn → first token | 4.36 s | **0.54 s** | **8.1× faster** | ≥ 46.6 ms | ❌ |
+| Single-stream tok/s | 63.9 | **100.2** | **1.57×** | 9,661 (any schedule) | ❌ |
+| Single-stream tok/s, one pass per token | 63.9 | **79.5** | 1.24× | 96.3 (83% reached) | ❌ |
+| Batched tok/s (best N) | 427.4 | **1,265.6** | **2.96×** | 9,661 | ❌ |
+| Batched tok/J | 2.25 | **6.39** | 2.84× | 161 | ❌ |
+| Spawn → first token | 4.36 s | **0.49 s** | **8.9× faster** | ≥ 46.6 ms | ❌ |
 | Longest context on the GPU | 24,576 | **40,960** (full trained ctx) | 1.67× | 40,960 | n/a |
-| Host RSS | 1.02 GB | **223 MB** | 4.6× smaller | n/a | n/a |
-| Binary + libraries | 703.5 MB | **630 KB** | **1,117× smaller** | witness | ✅ |
+| Host RSS | 1.02 GB | **130 MB** | 7.8× smaller | n/a | n/a |
+| Binary + libraries | 703.5 MB | **642 KB** | **1,095× smaller** | witness | ✅ |
 
 Each ❌ is a Lean theorem. For example, batch-1 decode has to stream about 4.67 GB of weights per token, and the card's DRAM moves at most 448 GB/s. On those constants, 1000× Ollama's single-stream speed would need 63,930 tok/s, and no schedule gets past 9,661. The full derivation is in [docs/REPORT.md](docs/REPORT.md#where-the-ceilings-come-from).
 
