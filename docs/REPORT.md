@@ -8,8 +8,8 @@ Date: 2026-12-17. Raw data: `results/*.json`.
 
 1000× over Ollama is **not physically reachable on this GPU for any throughput or energy metric**.
 `proofs/Roofline.lean` proves this from constants measured on this machine (table below). The only
-metric that reaches 1000× is binary size: `qe` is 634,136 B (kernels and an n-gram draft table embedded LZMA-compressed; 572,336 B before the HTTP server), against
-703,507,162 B for Ollama's binary and libraries (1,109×). The engine beats Ollama single-stream by 1.57× (1.24× at
+metric that reaches 1000× is binary size: `qe` is 628,728 B (kernels and an n-gram draft table embedded LZMA-compressed; 572,336 B before the HTTP server), against
+703,507,162 B for Ollama's binary and libraries (1,119×). The engine beats Ollama single-stream by 1.57× (1.24× at
 one pass per token, without its exact speculative decoding),
 batched by 2.96× (best vs best; 2.66× without prompt-prefix sharing), starts 8.9× faster (0.49 s spawn → first token), uses less VRAM
 (4,598 vs 4,744 MiB) and 7.8× less host memory single-stream (130 MB vs 1.02 GB RSS), reaching 83% of the one-pass-per-token bandwidth ceiling single-stream. Batched output is token-identical
@@ -31,7 +31,7 @@ Ceilings are the Lean theorems in `proofs/Roofline.lean`. "Needed" is 1000 × Ol
 | VRAM (per process) | 4,744 MiB (ctx 512/slot) | **4,598 MiB** (ctx sized per request) | 0.97× | 1000× less forces ≤ 3.44 tok/s | n/a | **No** at ≥ 1/10 of Ollama's speed | `vram_1000x_ceiling`, `vram_not_1000x` |
 | Longest context fully on the GPU (one sequence) | 24,576 with a q4_0 KV cache (28,672 already runs 9% on the CPU; measured 2026-12-10, vault note on Ollama with CUDA on this card) | **40,960**, the model's trained maximum (`--kv4`, or automatic with no flag; f16 19,134, `--kv8` 35,631); 46,355 with `--kv4 --yarn 1.42` (YaRN, opt-in) | 1.67× (1.89× with YaRN) | 40,960 (`QE_CTX_MAX`, trained context) | 1.67× | n/a | n/a |
 | Host RSS | 1.02 GB | **130 MB** single-stream (one hardware work queue, `CUDA_DEVICE_MAX_CONNECTIONS=1` set by qe before `cuInit`: 223 → 130 MB, the driver's context 193 → 98 MB, load −45 ms, decode and batched unchanged; the upload staging buffers are unmapped after load, 248 → 232 MB; tokenizer pieces in one blob and its hash tables at ~0.58 load, 232 → 223 MB; a bare CUDA context alone was 193 MB with the driver's default queues; token_embd rows read from the file per position; also batches ≤ 8: 589 → 249 MB at B = 4, 602 → 272 MB at B = 8; larger batches kept the 350 MB table pinned: 596–608 MB; all about 93 MB lower with one hardware queue, B = 8 164 MB, B = 32 487 MB; larger batches now move the table to VRAM when it fits after the cache: B = 16 and 32 141 MB) | 7.8× smaller | no proof (mostly the CUDA driver context) | n/a | not decided | n/a |
-| Binary + libraries | 703.5 MB | **634.1 KB** | **1,109× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
+| Binary + libraries | 703.5 MB | **628.7 KB** | **1,119× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
 
 Batched sweep (aggregate tok/s and tok/J, same 3 prompts cycled, 256 tokens each; run-to-run spread ~1.5%; N = 1 is
 the single-stream path with speculative decoding, prompt 0 only, prefill included):
@@ -1095,7 +1095,7 @@ cd proofs && lake build                       # Lean 4 theorems (Lean v4.37.1, p
   rows are the same bits (each row's result does not depend on the batch; `tests/test_batch.py` checks B = 64 against
   single-stream). One prompt × 256 tokens, two interleaved runs: B = 64 1173–1196 → 1276–1289 tok/s (+8%), B = 48
   880–904 → 976–984 (+10%). B = 32 (1,335 on this prompt) stays the best batch: a 64-row step still reads the weights
-  twice. The `nt8` (64-token) GEMM kernels are no longer built: binary 642,328 → 634,136 B.
+  twice. The `nt8` (64-token) GEMM kernels are no longer built: binary 642,328 → 634,136 B; link-time optimization with `-fno-plt -fno-ident` (`QEFLAGS`) then 628,728 B.
   `gemm_gu` at B = 32 (36% of a step) is not short of warps: its loop is 1,013 SASS instructions per block, 576 of
   them FP32 (the float operations the exact matvec order fixes), so the FMA pipe alone needs ~1,150 cycles per
   warp-block, about as long as the 56.6 MB of gate/up take from memory. 4-warp CTAs (32 rows, 166 registers, 3 CTAs

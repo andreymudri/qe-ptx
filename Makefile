@@ -23,7 +23,7 @@ ngram: qe
 	python3 -I tools/gen_ngram.py data/ngram.bin build/ngram_corpus.txt
 
 # host code is size-optimized: it only parses, tokenizes and enqueues (startup and tok/s within noise of -O2, 20 KB smaller)
-QEFLAGS ?= -Os -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables
+QEFLAGS ?= -Os -flto=1 -fno-plt -fno-ident -ffunction-sections -fdata-sections -fno-asynchronous-unwind-tables
 QELDFLAGS ?= -Wl,--gc-sections -Wl,-z,noseparate-code -Wl,--build-id=none
 qe: $(SRC) src/*.h build/kernels.lz
 	$(CC) $(CFLAGS) $(QEFLAGS) -I$(CUDA)/include $(SRC) -o $@ $(QELDFLAGS) -lcuda -lm -lpthread
