@@ -25,8 +25,9 @@ typedef struct {
     DevLayer *L;
     CUdeviceptr arena; void *embd_host;
     CUdeviceptr embd, out_norm, out; int t_out;
-    // single stream (bmax 1): token_embd stays in the file; the row of the token at position p is read into estage[p]
-    // and copied to embd[p] (embd_at), and state[0] holds p (not the token id). Else embd is all of token_embd.
+    // host-fed (hfed: batches <= 8 with speculative steps): token_embd stays in the file; the row of the token at
+    // position p is read into a host staging row (a ring, embd_row) and copied to a device ring row, and state[0] holds
+    // that device row (not the token id). Else embd is all of token_embd.
     float invt, lminp, topp; unsigned seed, topk;   // sampling (--temp: invt = 1 / T, 0 greedy; --min-p: lminp = ln P;
     // --top-p (>= 1 off), --top-k (0 off), --seed)
     float prep, pfreq, ppres; int pwin; CUdeviceptr penw;   // repetition penalties (single stream; pwin = window, 0 off):
@@ -37,6 +38,7 @@ typedef struct {
     double yarn;   // YaRN RoPE scaling factor (--yarn F; 0: off): ctx up to F x QE_YARN_ORIG
     int kv_auto;   // no --kv8 / --kv4: engine_ctx takes int8, then int8 K / 4-bit V, when the f16 cache does not fit
     int hfed, efd, ering; size_t eoff, erowb; uint8_t *estage;   // ering: device staging rows per slot
+    int hring, *hgen; CUevent *hev;   // host staging rows per slot (a ring); per 256-row block: its wrap count, last copy
     // activations, token-major [bmax][...]
     CUdeviceptr x, q, k, v, att, gbuf, ubuf, logits;
     Q8Buf hq;

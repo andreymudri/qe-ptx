@@ -311,6 +311,12 @@ startup 0.528 → 0.517 s (A/B, 15 runs each), no-speculation decode 80.60 → 8
 start unchanged (1.60 s, the weights' disk read). Batches of up to 8 (4 until 2026-12-18) stage rows the same way, one row per (KV slot, position), since their speculative steps
 return to the host anyway: RSS at B = 4 589 → 249 MB, B = 2 167.8 vs 167.9 and B = 4 309.3 vs 309.5 tok/s (5
 interleaved runs); a mutation that keys the rows by position only fails every `--batch` check of `tests/test_spec.py`.
+The host side of that staging was one pinned 2.3 KB row per (slot, position), 94 MB at ctx 40,960; it is now a
+ring of 4,096 rows per slot (9.4 MB), each 256-row block fenced by an event after its last copy, so the host waits
+only when it reuses a block whose copy has not run (a prefill staging far ahead of the GPU). `qe --listen --kv4 --ctx
+40960` idle: 211 → 128 MB RSS; a 10,826-token prompt at ctx 12,000: 183 → 166 MB, ids identical (f16, `--kv4`, no
+speculation, and a batch of 2), prefill 8.64 vs 8.63 s (4 interleaved runs each). `tests/test_prefill.py` runs a
+1,200-word prompt through a 100-row ring (`QE_HRING`), single and batched; without the event wait its ids change.
 A batch of ≤ 8 that feeds itself on the device (`QE_NOSPEC`, `QE_STEPWISE`, one token) reads and pins the whole table
 first and re-captures its graphs. Larger batches feed themselves on the device; host-feeding them too (one readback
 of the new tokens, staged rows and a state upload between steps) gave identical ids but cost 0.3–0.5% (B = 8 516.5 →

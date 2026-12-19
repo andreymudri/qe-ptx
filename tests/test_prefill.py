@@ -87,6 +87,13 @@ bout, _ = run(["--batch", "2", "-p", text(k), "-p", text(k) + " zebras"], dict(o
 ok = np_ > 1024 + 24 and single == ids(bout)[0].split(":", 1)[1].split() and ids(bat) == ids(bout) and len(single) == 24
 fails += not ok
 print(f"{k} words -> {np_} prompt tokens (past the staging ring), single and batch == stepwise: {'ok' if ok else 'FAIL'}")
+# the host side of the staging is a ring too (4,096 rows per slot; QE_HRING for tests): a 100-row ring (one part-filled
+# 256-row block) wraps 12 times in this prompt, and one prefill launch stages up to 256 positions, so the host reuses
+# rows whose copies have not run unless it waits on the block's event (without the wait: other ids), single and batched
+hr = dict(os.environ, QE_HRING="100")
+ok = run(["-p", text(k)], hr)[0] == out and ids(run(["--batch", "2", "-p", text(k), "-p", text(k) + " zebras"], hr)[0]) == ids(bat)
+fails += not ok
+print(f"{k} words, a 100-row host staging ring (wraps 12 times): the same ids, single and batch: {'ok' if ok else 'FAIL'}")
 # no cache flag and an f16 cache that cannot fit on this card (4 x 7,000 positions: 4.1 GB; ~2.9 GB free next to the
 # weights): the engine takes the int8 one, says so, and gives --kv8's ids
 auto, aerr = run(["--batch", "4", "--ctx", "7000"] + ps)

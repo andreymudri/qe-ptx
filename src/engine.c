@@ -339,18 +339,25 @@ static void *pf_thread(void *arg) {
     free(buf); return NULL;
 }
 
-// host-fed embeddings (e->hfed): stage token tok's row for position pos of KV slot seq (host row seq * ctx + pos of
-// estage, row bmax * ctx: a tree leaf's); returns state[0], the device row. Every (slot, position) has its own host
-// row, so the host never overwrites a row whose copy has not run. The device keeps a ring of e->ering rows per slot
+// host-fed embeddings (e->hfed): stage token tok's row for position pos of KV slot seq (row seq * ctx + pos; row
+// bmax * ctx: a tree leaf's, with its own host and device row); returns state[0], the device row. The device keeps a ring of e->ering rows per slot
 // (position mod e->ering): every copy and every step is on cu.st, so the copy of position p + ering runs after the
 // steps that read position p, and one launch reads at most PF_PIPE * PF_ROWS = 256 consecutive positions of a slot
 // (prefill), far below the ring (2.3 KB of VRAM per position less: --kv8 fits ~2.8% more ctx).
-static int embd_row(Engine *e, int tok, int row) {   // token_embd row of tok staged into host staging row row
+// The host rows are a ring of e->hring rows per slot (all of ctx up to 4,096: 9.4 MB, not 94 MB at ctx 40,960): position p
+// of a slot uses host row p mod hring. Each 256-row block remembers which wrap of the ring wrote it last and an event after its last copy;
+// staging a position of a later wrap waits for that event first (only a prefill more than hring positions ahead of
+// the GPU ever waits). Rewriting a position of the same wrap (a rewind) is ordered by the step syncs, as before.
+static int embd_row(Engine *e, int tok, int row) {   // token_embd row of tok staged for row (slot * ctx + position)
     if (!e->hfed) return tok;
-    uint8_t *h = e->estage + (size_t)row * e->erowb;
+    int leaf = row == e->bmax * e->ctx, s = row / e->ctx, p = row % e->ctx, hr = leaf ? e->bmax * e->hring : s * e->hring + p % e->hring;
+    int blk = leaf ? -1 : s * ((e->hring + 255) / 256) + p % e->hring / 256, gen = p / e->hring;
+    if (blk >= 0 && e->hgen[blk] != gen) { if (e->hgen[blk] >= 0) CK(cuEventSynchronize(e->hev[blk])); e->hgen[blk] = gen; }
+    uint8_t *h = e->estage + (size_t)hr * e->erowb;
     if (pread(e->efd, h, e->erowb, e->eoff + (size_t)tok * e->erowb) != (ssize_t)e->erowb) { perror("pread token_embd row"); exit(1); }
-    int dr = row == e->bmax * e->ctx ? e->bmax * e->ering : row / e->ctx * e->ering + row % e->ctx % e->ering;
+    int dr = leaf ? e->bmax * e->ering : s * e->ering + p % e->ering;
     CK(cuMemcpyHtoDAsync(e->embd + (size_t)dr * e->erowb, h, e->erowb, e->cu.st));
+    if (blk >= 0) CK(cuEventRecord(e->hev[blk], e->cu.st));
     return dr;
 }
 static int embd_at(Engine *e, int tok, int seq, int pos) { return embd_row(e, tok, seq * e->ctx + pos); }
@@ -369,6 +376,11 @@ static void *embd_fill(void *a) {
 }
 // a batch whose steps feed themselves (no speculative steps: QE_NOSPEC, QE_STEPWISE, one token) needs the whole table:
 // read and pin it now, and drop the graphs (they hold the staging buffer's address)
+static void hring_free(Engine *e) {
+    int nb = e->bmax * ((e->hring + 255) / 256);
+    for (int i = 0; i < nb && e->hev; i++) CK(cuEventDestroy(e->hev[i]));
+    free(e->hev); free(e->hgen); e->hev = NULL; e->hgen = NULL;
+}
 static void hfed_off(Engine *e) {
     const GTensor *t = e->w.embd;
     e->embd_host = cu_thp_alloc(t->nbytes);
@@ -378,7 +390,7 @@ static void hfed_off(Engine *e) {
         got += r;
     }
     cu_thp_pin(e->embd_host, t->nbytes, 1);
-    CK(cuStreamSynchronize(e->cu.st)); CK(cuMemFree(e->embd)); CK(cuMemFreeHost(e->estage)); e->estage = NULL;
+    CK(cuStreamSynchronize(e->cu.st)); CK(cuMemFree(e->embd)); CK(cuMemFreeHost(e->estage)); e->estage = NULL; hring_free(e);
     CK(cuMemHostGetDevicePointer(&e->embd, e->embd_host, 0));
     for (int i = 0; i < QE_NGRAPH; i++) if (e->step[i]) { CK(cuGraphExecDestroy(e->step[i])); e->step[i] = 0; }
     for (int m = 0; m < 2; m++) for (int i = 0; i < QE_NGRAPH; i++) if (e->lstep[m][i]) { CK(cuGraphExecDestroy(e->lstep[m][i])); e->lstep[m][i] = 0; }
@@ -945,10 +957,13 @@ int engine_ctx(Engine *e, int ctx) {
     size_t hb = spec_rmax(bmax);   // argmax_step row r uses prompt/hist r (speculative steps)
     e->prompt = cu_alloc(4 * hb * ctx); e->hist = cu_alloc(4 * hb * ctx);
     if (e->pwin && !e->penw) e->penw = cu_alloc(4 * hb * 256);
-    if (e->hfed) {   // one staged token_embd row per (KV slot, position)
-        if (e->estage) { CK(cuMemFree(e->embd)); CK(cuMemFreeHost(e->estage)); }
-        e->ering = ctx < 1024 ? ctx : 1024;
-        e->embd = cu_alloc((size_t)(bmax * e->ering + 1) * e->erowb); CK(cuMemAllocHost((void **)&e->estage, (size_t)(bmax * ctx + 1) * e->erowb));
+    if (e->hfed) {   // staged token_embd rows: a device ring of ering and a host ring of hring rows per KV slot (embd_row)
+        if (e->estage) { CK(cuStreamSynchronize(e->cu.st)); CK(cuMemFree(e->embd)); CK(cuMemFreeHost(e->estage)); hring_free(e); }
+        e->ering = ctx < 1024 ? ctx : 1024; e->hring = getenv("QE_HRING") ? atoi(getenv("QE_HRING")) : 4096;   // tests: a smaller ring
+        if (e->hring < 1 || e->hring > ctx) e->hring = ctx;
+        e->embd = cu_alloc((size_t)(bmax * e->ering + 1) * e->erowb); CK(cuMemAllocHost((void **)&e->estage, (size_t)(bmax * e->hring + 1) * e->erowb));
+        int nb = bmax * ((e->hring + 255) / 256); e->hgen = malloc(sizeof(int) * nb); e->hev = malloc(sizeof(CUevent) * nb);
+        for (int i = 0; i < nb; i++) { e->hgen[i] = -1; CK(cuEventCreate(&e->hev[i], CU_EVENT_DISABLE_TIMING)); }
     }
     graph_for(e, 1);
     return 0;
