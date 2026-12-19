@@ -894,8 +894,10 @@ int engine_ctx(Engine *e, int ctx) {
     for (int kv0 = e->cu.kv8;;) {   // the KV cache must fit in what is free (after freeing the old one): say how far it can go
         // K + V bytes per position and layer: f16; int8 + an f16 scale per 32 (--kv8); int8 K, 4-bit V (--kv4)
         size_t fr, tot, row = e->cu.kv8 == 2 ? (size_t)(KVD + KVD / 16) + (KVD / 2 + KVD / 16) : e->cu.kv8 ? (size_t)2 * (KVD + KVD / 16) : (size_t)4 * KVD, per = (size_t)c->n_layer * row * bmax;
-        if (lng) per += 4 * arows * c->n_head;   // + the attention scores of every activation row
-        // (attn_fa: a 528-byte partial per 256 positions, ~2.1 B per position)
+        // + the attention scores of every activation row: fp32 kernels 4 B per position; attn_fa a 528-byte partial per
+        // 2,048 positions (cu.asc), and as much again for the prefill pairs (p2.asc, PF_ROWS + 4 rows; allocated later).
+        // Counting attn_fa at 4 B per position held back ~150 MiB at ctx 40,960 (~2,400 positions of --kv4)
+        if (lng) per += fa ? ((size_t)528 * (arows + PF_ROWS + 4) * c->n_head + 2047) / 2048 : (size_t)4 * arows * c->n_head;
         per += (size_t)4 * HD + 8 * (size_t)spec_rmax(bmax);   // rope, prompt/hist (token_embd staging: in the reserve)
         CK(cuMemGetInfo(&fr, &tot));
         // + fixed buffers, graphs and the allocations after this check: 160 MiB, measured (at the limit this gives,

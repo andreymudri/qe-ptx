@@ -56,7 +56,7 @@ Optimisations in qe never change the tokens it generates:
   - A prompt stash in host RAM: a long cached prompt, such as an agent's system prompt, survives unrelated requests. A new OpenCode session's first turn drops from 11.6 s to 0.19 s.
 - **Interactive chat** (`--chat`). The KV cache is kept between turns.
 - **Sampling** with temperature, top-k, top-p, min-p, a seed and repeat, presence and frequency penalties.
-- **Long context**: f16 KV (about 18.6k tokens), `--kv8` (int8, about 34k) or `--kv4` (int8 K + 4-bit V). `--kv4` fits the model's full 40,960-token trained context in 8 GiB. YaRN is available as an opt-in.
+- **Long context**: f16 KV (about 19.1k tokens), `--kv8` (int8, about 35.6k) or `--kv4` (int8 K + 4-bit V). `--kv4` fits the model's full 40,960-token trained context in 8 GiB. YaRN is available as an opt-in, and with it `--kv4` reaches about 46k tokens.
 - **Batching** up to 64 sequences on int8 tensor cores (`mma.sync` s8×u8).
 - **Power modes** (`--eco`) that trade clock speed for tokens per joule.
 

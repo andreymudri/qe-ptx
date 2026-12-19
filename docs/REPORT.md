@@ -29,7 +29,7 @@ Ceilings are the Lean theorems in `proofs/Roofline.lean`. "Needed" is 1000 × Ol
 | Batched tok/J (best N) | 2.246 (N=16) | **6.388** (N=32) | 2.84× | 161 | 72× | **No** (needs 2,246) | `batched_energy_not_1000x` |
 | Start → first token (spawn, warm page cache) | 4.358 s | **0.490 s** | 8.9× faster | ≥ 46.6 ms | 94× | **No** (needs 4.4 ms) | `startup_floor`, `startup_not_1000x` |
 | VRAM (per process) | 4,744 MiB (ctx 512/slot) | **4,598 MiB** (ctx sized per request) | 0.97× | 1000× less forces ≤ 3.44 tok/s | n/a | **No** at ≥ 1/10 of Ollama's speed | `vram_1000x_ceiling`, `vram_not_1000x` |
-| Longest context fully on the GPU (one sequence) | 24,576 with a q4_0 KV cache (28,672 already runs 9% on the CPU; measured 2026-12-10, vault note on Ollama with CUDA on this card) | **40,960**, the model's trained maximum (`--kv4`, or automatic with no flag; f16 18,586, `--kv8` 34,317); 43,737 with `--kv4 --yarn 1.34` (YaRN, opt-in) | 1.67× (1.78× with YaRN) | 40,960 (`QE_CTX_MAX`, trained context) | 1.67× | n/a | n/a |
+| Longest context fully on the GPU (one sequence) | 24,576 with a q4_0 KV cache (28,672 already runs 9% on the CPU; measured 2026-12-10, vault note on Ollama with CUDA on this card) | **40,960**, the model's trained maximum (`--kv4`, or automatic with no flag; f16 19,134, `--kv8` 35,631); 46,355 with `--kv4 --yarn 1.42` (YaRN, opt-in) | 1.67× (1.89× with YaRN) | 40,960 (`QE_CTX_MAX`, trained context) | 1.67× | n/a | n/a |
 | Host RSS | 1.02 GB | **130 MB** single-stream (one hardware work queue, `CUDA_DEVICE_MAX_CONNECTIONS=1` set by qe before `cuInit`: 223 → 130 MB, the driver's context 193 → 98 MB, load −45 ms, decode and batched unchanged; the upload staging buffers are unmapped after load, 248 → 232 MB; tokenizer pieces in one blob and its hash tables at ~0.58 load, 232 → 223 MB; a bare CUDA context alone was 193 MB with the driver's default queues; token_embd rows read from the file per position; also batches ≤ 8: 589 → 249 MB at B = 4, 602 → 272 MB at B = 8; larger batches kept the 350 MB table pinned: 596–608 MB; all about 93 MB lower with one hardware queue, B = 8 164 MB, B = 32 487 MB; larger batches now move the table to VRAM when it fits after the cache: B = 16 and 32 141 MB) | 7.8× smaller | no proof (mostly the CUDA driver context) | n/a | not decided | n/a |
 | Binary + libraries | 703.5 MB | **642.3 KB** | **1,095× smaller** | witness | n/a | **Yes** | `binary_1000x_witness` |
 
@@ -522,10 +522,16 @@ Past the trained context: `--yarn F` (YaRN RoPE scaling, as Qwen documents it fo
 times are kept, a linear ramp between, and cos and sin are scaled by 1 + 0.1 ln F (on q and k). It allows a ctx up
 to max(40,960, F × 32,768), F ≤ 64. Only the table changes, so every kernel and the exactness checks are unchanged
 (`tests/test_prefill.py`: the table equals HF's formula recomputed in Python to 6e-8, `--yarn 1.5` prefill ==
-stepwise, ctx 41,000 refused without it and with `--yarn 1.25`, run with `--yarn 1.3`). On this card `--kv4` fits ctx ≤ 43,737 (2,861 MiB free
-after the weights), so `--yarn 1.34` is enough: a 43,597-token prompt (the 40,517-token needle text extended to
+stepwise, ctx 41,000 refused without it and with `--yarn 1.25`, run with `--yarn 1.3`). On this card `--kv4` fitted ctx ≤ 43,737 (2,861 MiB free
+after the weights; 46,355 since the fit check counts `attn_fa`'s scores at their size, below), so `--yarn 1.34` was enough: a 43,597-token prompt (the 40,517-token needle text extended to
 4,060 lines) prefills in 57.4 s (760 tok/s) and answers both the secret word ~43k tokens back and line 4,000's
-number; `--yarn 2` answers both too (55.4 s). The scaling is static (every position, as in llama.cpp), so it costs
+number; `--yarn 2` answers both too (55.4 s). The fit check had counted the attention scores at the fp32
+kernels' 4 B per position and activation row (4.2 KB per position) also for `attn_fa`, whose partials take 528 B per
+2,048 positions per row (and the prefill pairs' as many again, allocated later and not counted): it held back ~150
+MiB at ctx 40,960. Counting them at their size, the limits with 2,860 MiB free after the weights go f16 18,675 →
+19,134, `--kv8` 34,065 → 35,631 and `--kv4` 43,704 → 46,355 (the 160 MiB reserve unchanged). Each was filled
+through the server (`/api/generate`, raw): f16 at ctx 19,050 with 17,945 prompt tokens, `--kv8` at 35,400 with
+33,365 and `--kv4 --yarn 1.45` at 46,000 with 43,422, all 32 tokens generated, peak process VRAM 7,288–7,308 MiB. The scaling is static (every position, as in llama.cpp), so it costs
 some accuracy on short texts; next-token KL against the default on the 6,565-token text above:
 
 | RoPE | KL mean | KL max | Top-1 = default |
