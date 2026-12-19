@@ -1,5 +1,5 @@
-// qe --listen [HOST:]PORT: an Ollama-compatible HTTP API (POST /api/chat, POST /api/generate, GET /api/tags,
-// GET /api/version) and OpenAI's POST /v1/chat/completions and GET /v1/models, on one single-stream engine, one
+// qe --listen [HOST:]PORT: an Ollama-compatible HTTP API (POST /api/chat, POST /api/generate, POST /api/show, GET
+// /api/tags, /api/ps and /api/version, GET and HEAD /) and OpenAI's POST /v1/chat/completions and GET /v1/models, on one single-stream engine, one
 // request at a time. Tools (function calling) follow Qwen3's template: <tool_call> JSON in the reply becomes tool_calls. Each request renders its conversation in
 // Qwen3's chat template (non-thinking unless "think"), keeps the longest token prefix the KV cache already holds (as --chat does) and
 // prefills only the rest; replies stream as NDJSON (chunked) unless "stream": false. Options follow Ollama's defaults
@@ -808,15 +808,23 @@ static int tool_calls(Buf *b, const char *t, int openai) {
 static void handle(int fd, const char *method, const char *path, const char *body) {
     int api = !strcmp(path, "/api/chat") ? OLLAMA_CHAT : !strcmp(path, "/api/generate") ? OLLAMA_GEN :
               !strcmp(path, "/v1/chat/completions") ? OPENAI_CHAT : -1;
+    if (!strcmp(method, "HEAD") && !strcmp(path, "/")) { reply(fd, 200, "text/plain", ""); return; }   // the ollama CLI's heartbeat
     if (!strcmp(method, "GET")) {
         Buf b = {0};
-        if (!strcmp(path, "/")) { reply(fd, 200, "text/plain", "qe is running"); return; }
+        if (!strcmp(path, "/")) { reply(fd, 200, "text/plain", "Ollama is running"); return; }   // what clients probe for
         if (!strcmp(path, "/api/version")) bstr(&b, "{\"version\":\"0.0.0-qe\"}");
         else if (!strcmp(path, "/api/tags") || !strcmp(path, "/api/ps"))
-            bfmt(&b, "{\"models\":[{\"name\":\"qe\",\"model\":\"qe\",\"size\":%zu,\"details\":{\"family\":\"qwen3\",\"quantization_level\":\"Q4_K_M\",\"context_length\":%d}}]}",
+            bfmt(&b, "{\"models\":[{\"name\":\"qe\",\"model\":\"qe\",\"modified_at\":\"1970-01-01T00:00:00Z\",\"digest\":\"\",\"size\":%zu,\"details\":{\"family\":\"qwen3\",\"quantization_level\":\"Q4_K_M\",\"context_length\":%d}}]}",
                  S.e->weight_bytes, S.ctx);
         else if (!strcmp(path, "/v1/models")) bstr(&b, "{\"object\":\"list\",\"data\":[{\"id\":\"qe\",\"object\":\"model\",\"created\":0,\"owned_by\":\"qe\"}]}");
         if (b.p) { reply(fd, 200, "application/json", b.p); free(b.p); return; }
+    }
+    if (!strcmp(method, "POST") && !strcmp(path, "/api/show")) {   // what clients read for the context size and features
+        Buf b = {0};
+        bfmt(&b, "{\"modelfile\":\"\",\"parameters\":\"\",\"template\":\"\",\"details\":{\"format\":\"gguf\",\"family\":\"qwen3\","
+                 "\"families\":[\"qwen3\"],\"parameter_size\":\"8.2B\",\"quantization_level\":\"Q4_K_M\"},\"model_info\":{"
+                 "\"general.architecture\":\"qwen3\",\"qwen3.context_length\":%d},\"capabilities\":[\"completion\",\"tools\",\"thinking\"]}", S.ctx);
+        reply(fd, 200, "application/json", b.p); free(b.p); return;
     }
     if (strcmp(method, "POST") || api < 0) { reply_error(fd, 404, "not found"); return; }
     J *req = jparse(body);

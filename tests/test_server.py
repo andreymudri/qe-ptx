@@ -410,6 +410,16 @@ try:
     check("bad JSON 400, images 400, unknown path 404, tools on /api/generate 400, response_format json_schema 400, think on /v1 400", (st1, st2, st3, st4, st5, st6) == (400, 400, 404, 400, 400, 400))
     c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=10); c.request("GET", "/v1/models"); r = c.getresponse(); ms = json.loads(r.read())
     check("GET /v1/models", r.status == 200 and ms["object"] == "list" and len(ms["data"]) == 1)
+    # what Ollama clients probe: GET / (the exact text), HEAD / (the CLI's heartbeat), /api/show (context length and
+    # capabilities), /api/tags with modified_at
+    def get(method, path, body=None):
+        c = http.client.HTTPConnection("127.0.0.1", s.port, timeout=10); c.request(method, path, body); r = c.getresponse(); return r.status, r.read()
+    g1, g2, g3 = get("GET", "/"), get("HEAD", "/"), get("POST", "/api/show", json.dumps({"model": "qe"}))
+    sh = json.loads(g3[1]) if g3[0] == 200 else {}
+    tg = json.loads(get("GET", "/api/tags")[1])["models"][0]
+    check("GET / 'Ollama is running', HEAD / 200, /api/show context_length and capabilities, /api/tags modified_at",
+          g1 == (200, b"Ollama is running") and g2[0] == 200 and sh.get("model_info", {}).get("qwen3.context_length") == 8192
+          and "tools" in sh.get("capabilities", []) and tg.get("modified_at", "").startswith("1970"))
 finally:
     s.stop()
 # a conversation longer than the context: the oldest messages are dropped (system messages kept), as Ollama does; the
