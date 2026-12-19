@@ -641,6 +641,13 @@ for the smallest i that fits, found by bisection (fewer messages, fewer tokens).
 and a 400 remains when even that does not fit. The log names the cut (`context: kept messages i.. of n`). Tested
 with `--ctx 512` and an 18-message conversation: it keeps 11.. (489 tokens, 512 with one more), the prompt equals the
 template's for the kept messages and the reply the CLI's; an over-cautious fit test fails it.
+OpenCode (1.19.6, 2026-12-19) against `qe --listen 127.0.0.1:PORT --kv4 --ctx 40960` as an `@ai-sdk/openai-compatible`
+provider (isolated config under `build/oc/`, bash and edit denied): asked which files a folder holds and what
+`notes.txt` says, it called `glob` and `read` in one step and answered right ("main.py, notes.txt … alpha"). Its
+first request (the session title, 555 tokens) took 0.36 s of prefill; the agent's 14,128-token system prompt and tool
+list prefilled in 11.6 s (1,221 tok/s); the turn after the tool results reused 14,124 tokens (0.25 s of prefill) and
+decoded at 63 tok/s; 64 s for the whole run. Clients also probe `GET /` ("Ollama is running"), `HEAD /` and
+`POST /api/show` (the context length and capabilities), which the server answers.
 JSON mode (2026-12-19): Ollama's `"format": "json"` and OpenAI's `"response_format": {"type": "json_object"}` (not
 with `think` or tools; JSON schemas below). Before every step the host builds a bit mask over the vocabulary: the tokens
 whose bytes keep the reply a valid prefix of one JSON object under llama.cpp's json grammar (root an object; ws ::=
